@@ -72,9 +72,6 @@ impl AppState {
             unidtk_api::log(format!("mp3-player: crossfade apply failed: {error}"));
         }
         let sync = SyncManager::new(db.clone(), config.clone());
-        if config.get().auto_update_enabled {
-            tauri::async_runtime::spawn(spawn_auto_update(config.clone()));
-        }
         let state = Self {
             config,
             db,
@@ -82,42 +79,54 @@ impl AppState {
             sync,
             audio: Arc::new(Mutex::new(None)),
         };
-        let visualizer = state.config.get().visualizer_enabled;
-        if let Err(error) = state.set_visualizer_enabled(visualizer) {
-            unidtk_api::log(format!("mp3-player: visualizer start failed: {error}"));
-        }
         Ok(state)
     }
 
-    /// Module background jobs (auto-sync, auto-update): started from `Module::init`;
-    /// the kernel does not touch the module's bootstrap.
+    /// Module background jobs (auto-sync, auto-update, visualizer): started from
+    /// `Mp3PlayerModule::start` once shutdown and suspend checks pass.
     pub fn start_background_jobs(&self) {
         let sync = self.sync.clone();
         let config = self.config.clone();
-        tauri::async_runtime::spawn(spawn_auto_playlist_sync(sync, config));
+        tauri::async_runtime::spawn(spawn_auto_playlist_sync(sync, config.clone()));
+        if config.get().auto_update_enabled && !should_stop_background() {
+            tauri::async_runtime::spawn(spawn_auto_update(config));
+        }
+        if !should_stop_background() {
+            let visualizer = self.config.get().visualizer_enabled;
+            if let Err(error) = self.set_visualizer_enabled(visualizer) {
+                unidtk_api::log(format!("mp3-player: visualizer start failed: {error}"));
+            }
+        }
     }
 
-    /// Live enable/disable of spectrum capture. The outer lock is held for the whole
-    /// check→start→store operation; otherwise bootstrap and the toggle could both start
-    /// a capture (two WASAPI loopback clients).
+    /// Live enable/disable of spectrum capture. The outer lock guards start/stop transitions
+    /// without holding the mutex while joining WASAPI threads on stop.
     fn set_visualizer_enabled(&self, enabled: bool) -> Result<(), String> {
-        let mut guard = self
-            .audio
-            .lock()
-            .map_err(|_| "visualizer lock poisoned".to_string())?;
-        if IS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
-        match (enabled, guard.is_some()) {
-            (true, false) => *guard = Some(crate::audio::start()),
-            (false, true) => {
-                if let Some(audio) = guard.as_ref() {
-                    audio.request_stop();
-                }
-                *guard = None;
+        let stopped = {
+            let mut guard = self
+                .audio
+                .lock()
+                .map_err(|_| "visualizer lock poisoned".to_string())?;
+            if IS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
             }
-            _ => {}
-        }
+            match (enabled, guard.is_some()) {
+                (true, false) => {
+                    *guard = Some(crate::audio::start());
+                    None
+                }
+                (false, true) => {
+                    if let Some(audio) = guard.as_ref() {
+                        audio.request_stop();
+                    }
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        // Join capture/FFT threads outside the mutex so concurrent toggles or status reads
+        // cannot block behind WASAPI teardown.
+        drop(stopped);
         Ok(())
     }
 
@@ -134,7 +143,7 @@ impl AppState {
         begin_shutdown();
         if let Ok(guard) = self.audio.lock() {
             if let Some(audio) = guard.as_ref() {
-                audio.request_stop();
+                audio.detach_for_shutdown();
             }
         }
         let _ = self.player.set_pause(true);
@@ -193,7 +202,12 @@ impl Mp3PlayerModule {
                                 let _ = state.set_visualizer_enabled(false);
                                 let _ = state.player.set_pause(true);
                             }
+                            let player = state.player.clone();
                             *guard = Some(state);
+                            // A listener can call back into `app_state` as soon as it sees the
+                            // initial `player-state`, so release the module lock first.
+                            drop(guard);
+                            player.publish_ready();
                             unidtk_api::log("mp3-player: ready (auto-sync armed)");
                         }
                     }
@@ -224,13 +238,14 @@ unidtk_api::module_commands! {
         write "save_config" "Save player settings" |this, config: crate::library::config::AppConfig| crate::commands::save_config(&this.app_state()?, config);
         read_only "list_tracks" "Library tracks" |this, search: Option<String>, sort_key: Option<String>, sort_dir: Option<String>| block(crate::commands::list_tracks(&this.app_state()?, search, sort_key, sort_dir));
         read_ui "get_track" "One track" |this, track_id: String| block(crate::commands::get_track(&this.app_state()?, track_id));
+        read_ui(long) "get_track_cover" "Local or cached cover art path for a track" |this, track_id: String, url: Option<String>| block(crate::commands::get_track_cover(&this.app_state()?, track_id, url));
         read_only "list_playlists" "Library playlists" |this| block(crate::commands::list_playlists(&this.app_state()?));
         read_ui "list_playlist_tracks" "Tracks of a playlist" |this, playlist_id: String, sort_key: Option<String>, sort_dir: Option<String>| block(crate::commands::list_playlist_tracks(&this.app_state()?, playlist_id, sort_key, sort_dir));
         write "sync_url" "Download a playlist or track from a URL" |this, url: String, name: Option<String>| block(crate::commands::sync_url(&this.app_state()?, url, name));
         write "sync_playlist" "Sync one playlist with its source" |this, playlist_id: String| block(crate::commands::sync_playlist(&this.app_state()?, playlist_id));
         write "sync_all" "Sync every playlist" |this| block(crate::commands::sync_all(&this.app_state()?));
         read_ui "sync_tasks" "Running and finished sync tasks" |this| block(crate::commands::sync_tasks(&this.app_state()?));
-        write "update_ytdlp" "Update yt-dlp" |this| block(crate::commands::update_ytdlp(&this.app_state()?));
+        write(long) "update_ytdlp" "Update yt-dlp" |this| block(crate::commands::update_ytdlp(&this.app_state()?));
         write "player_load_queue" "Play a list of tracks" |this, track_ids: Vec<String>, start_index: usize| block(crate::commands::player_load_queue(&this.app_state()?, track_ids, start_index));
         write "player_load_view_queue" "Play the tracks of a library view" |this, playlist_id: Option<String>, search: Option<String>, sort_key: Option<String>, sort_dir: Option<String>, start_index: usize| block(crate::commands::player_load_view_queue( &this.app_state()?, playlist_id, search, sort_key, sort_dir, start_index, ) );
         write "player_toggle_pause" "Pause or resume" |this| block(crate::commands::player_toggle_pause(&this.app_state()?));
@@ -247,10 +262,10 @@ unidtk_api::module_commands! {
         read_ui "get_crossfade_duration" "Crossfade length" |this| Ok(crate::commands::get_crossfade_duration(&this.app_state()?));
         write "set_crossfade_duration" "Set the crossfade length" |this, seconds: f64| crate::commands::set_crossfade_duration(&this.app_state()?, seconds);
         write "check_track_finished" "Advance when the track has ended" |this| block(crate::commands::check_track_finished(&this.app_state()?));
-        write "analyze_tracks" "Analyze tracks not analyzed yet" |this| block(crate::commands::analyze_tracks(&this.app_state()?));
-        write "reanalyze_tracks" "Analyze every track again" |this| block(crate::commands::reanalyze_tracks(&this.app_state()?));
+        write(long) "analyze_tracks" "Analyze tracks not analyzed yet" |this| block(crate::commands::analyze_tracks(&this.app_state()?));
+        write(long) "reanalyze_tracks" "Analyze every track again" |this| block(crate::commands::reanalyze_tracks(&this.app_state()?));
         read_ui "ai_dj_history" "AI DJ decisions so far" |this| Ok(crate::commands::ai_dj_history(&this.app_state()?));
-        read_ui "ai_dj_graph" "Similarity graph of the library" |this| block(crate::commands::ai_dj_graph(&this.app_state()?));
+        read_ui(long) "ai_dj_graph" "Similarity graph of the library" |this| block(crate::commands::ai_dj_graph(&this.app_state()?));
         write "ai_dj_undo" "Undo the last AI DJ step" |this| block(crate::commands::ai_dj_undo(&this.app_state()?));
         write "ai_dj_set_mode" "Set the AI DJ mode" |this, mode: String| block(crate::commands::ai_dj_set_mode(&this.app_state()?, mode));
         read_ui "ai_dj_get_mode" "AI DJ mode" |this| Ok(crate::commands::ai_dj_get_mode(&this.app_state()?));
@@ -623,6 +638,19 @@ pub async fn get_track(
     tauri::async_runtime::spawn_blocking(move || db.get_track(&track_id))
         .await
         .map_err(|e| e.to_string())?
+}
+
+pub async fn get_track_cover(
+    state: &AppState,
+    track_id: String,
+    url: Option<String>,
+) -> Result<Option<String>, String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::covers::resolve_track_cover(&db, &track_id, url.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn list_playlists(state: &AppState) -> Result<Vec<Playlist>, String> {
@@ -1009,6 +1037,16 @@ pub fn is_suspended() -> bool {
     SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Process exit has started: background workers must stop without waiting.
+pub(crate) fn is_shutting_down() -> bool {
+    IS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Either shutdown or module suspension is active: long background loops should stop.
+pub(crate) fn should_stop_background() -> bool {
+    is_shutting_down() || is_suspended()
+}
+
 /// Exit latch: stops the analysis loop without waiting for it (no joins at all —
 /// exit must fit within the Windows shutdown time budget).
 pub fn begin_shutdown() {
@@ -1034,10 +1072,12 @@ fn run_analysis_loop(
 
     let total = tracks.len();
     let mut analyzed = 0;
+    let mut interrupted = false;
     let mut last_emit = std::time::Instant::now();
 
     for (idx, track) in tracks.iter().enumerate() {
-        if IS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        if should_stop_background() {
+            interrupted = true;
             break;
         }
         let already_has = {
@@ -1076,6 +1116,10 @@ fn run_analysis_loop(
 
         match crate::ai::ai_dj::extract_analysis(path) {
             Ok((embedding, bpm, key)) => {
+                if should_stop_background() {
+                    interrupted = true;
+                    break;
+                }
                 let mut ai_dj_lock = player.ai_dj.lock().map_err(|e| e.to_string())?;
                 if let Some(dj) = ai_dj_lock.as_mut() {
                     let duration_ms = track.duration_s.map(|s| (s * 1000) as u64);
@@ -1103,8 +1147,9 @@ fn run_analysis_loop(
 
     unidtk_api::emit("ai-dj-progress", serde_json::json!({
         "is_analyzing": false,
-        "current": total,
+        "current": if interrupted { analyzed } else { total },
         "total": total,
+        "interrupted": interrupted,
         "track": null,
     }));
 
@@ -1114,6 +1159,9 @@ fn run_analysis_loop(
 }
 
 pub async fn analyze_tracks(state: &AppState) -> Result<usize, String> {
+    if should_stop_background() {
+        return Err("AI DJ: модуль приостановлен или завершает работу".to_string());
+    }
     let db = state.db.clone();
     let tracks = db.list_tracks(None)?;
     if tracks.is_empty() {
@@ -1168,6 +1216,9 @@ pub async fn analyze_tracks(state: &AppState) -> Result<usize, String> {
 }
 
 pub async fn reanalyze_tracks(state: &AppState) -> Result<usize, String> {
+    if should_stop_background() {
+        return Err("AI DJ: модуль приостановлен или завершает работу".to_string());
+    }
     let db = state.db.clone();
     let tracks = db.list_tracks(None)?;
     if tracks.is_empty() {
@@ -1211,6 +1262,7 @@ pub async fn reanalyze_tracks(state: &AppState) -> Result<usize, String> {
                 let mut new_dj =
                     crate::ai::ai_dj::AiDj::new(crate::ai::ai_dj::ai_dj_store()?);
                 let _ = new_dj.load();
+                new_dj.clear()?;
                 *ai_dj_lock = Some(new_dj);
             }
             let ai_dj = ai_dj_lock.as_mut().ok_or("AI DJ not initialized")?;

@@ -36,6 +36,15 @@ impl AudioState {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    /// Stops capture and detaches worker handles so dropping `AudioState` on
+    /// process shutdown never blocks on a stuck WASAPI thread.
+    pub fn detach_for_shutdown(&self) {
+        self.request_stop();
+        if let Ok(mut threads) = self.threads.lock() {
+            threads.clear();
+        }
+    }
+
     pub fn stop(&self) {
         self.request_stop();
         if let Ok(mut threads) = self.threads.lock() {

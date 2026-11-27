@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod audio;
 pub mod commands;
+pub mod covers;
 pub mod ffi;
 mod json_util;
 pub mod library;

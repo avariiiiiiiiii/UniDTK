@@ -549,6 +549,9 @@ fn run_chain(epoch: u64) -> Result<(), String> {
 
     let mut done_before = 0u64;
     for kind in FILE_ORDER {
+        if crate::commands::should_stop_background() {
+            return Err("загрузка модели остановлена".to_string());
+        }
         let file_name = file_for(kind);
         let final_path = final_path_for(&dir, kind);
         let part_path = part_path_of(&final_path);
@@ -629,7 +632,13 @@ fn fetch_file(
 
     let mut last_fail = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
+        if crate::commands::should_stop_background() {
+            return Err("загрузка модели остановлена".to_string());
+        }
         for transport in transports_for_attempt(attempt) {
+            if crate::commands::should_stop_background() {
+                return Err("загрузка модели остановлена".to_string());
+            }
             match download_attempt(
                 epoch,
                 done_before,
@@ -788,6 +797,9 @@ fn download_attempt(
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
 
     loop {
+        if crate::commands::should_stop_background() {
+            return Err(AttemptFail::Fatal("загрузка модели остановлена".to_string()));
+        }
         let read = reader.read(&mut buffer).map_err(|error| AttemptFail::Retryable {
             message: format!("обрыв при чтении на {offset}+{} байт: {error}", stream.written),
             reset_offset: false,

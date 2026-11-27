@@ -786,7 +786,7 @@ pub fn ytdlp_last_update(config: &ConfigStore) -> Option<u64> {
 /// AUTO_UPDATE_INTERVAL_SECS so we don't hit yt-dlp's GitHub release check
 /// (and add startup latency) on every single launch.
 pub async fn spawn_auto_update(config: ConfigStore) {
-    if !config.get().auto_update_enabled {
+    if !config.get().auto_update_enabled || crate::commands::should_stop_background() {
         return;
     }
     let marker = ytdlp_marker_path(&config);
@@ -801,8 +801,9 @@ pub async fn spawn_auto_update(config: ConfigStore) {
             }
         }
     }
-    let _ = update_yt_dlp(config).await;
-    let _ = fs::write(&marker, now.to_string());
+    if update_yt_dlp(config).await.is_ok() {
+        let _ = fs::write(&marker, now.to_string());
+    }
 }
 
 /// Delay before the first auto-sync pass so yt-dlp update / app attach settle.
@@ -818,8 +819,11 @@ pub async fn spawn_auto_playlist_sync(
     tokio::time::sleep(Duration::from_secs(AUTO_SYNC_STARTUP_DELAY_SECS)).await;
 
     loop {
+        if crate::commands::is_shutting_down() {
+            break;
+        }
         let cfg = config.get();
-        if cfg.auto_sync_enabled && !crate::commands::is_suspended() {
+        if cfg.auto_sync_enabled && !crate::commands::should_stop_background() {
             let max_age_secs = (cfg.auto_sync_interval_hours * 3600.0).round() as i64;
             match sync.start_stale(max_age_secs.max(1)) {
                 Ok(ids) if !ids.is_empty() => {
