@@ -30,6 +30,7 @@ mod menu_folders;
 mod menu_look;
 pub mod motion;
 mod protocol;
+mod redraw_probe;
 pub mod settings;
 mod settings_pane;
 mod shell;

@@ -46,6 +46,9 @@ pub struct Inspector {
     pub hwnd: AtomicIsize,
     pub input_count: AtomicU64,
     pub tree_seq: AtomicU64,
+    /// Finite diagnostic repaint probe; observed without asking the UI for its state.
+    pub(crate) probe_active: AtomicBool,
+    pub(crate) probe_ticks: AtomicU64,
     /// When a tool last read the element tree (ms since start, 0 never), and whether commits
     /// went by since without the tree being made (`tree_in_use`).
     pub tree_read_ms: AtomicU64,
@@ -81,6 +84,7 @@ impl Inspector {
         Ok(Arc::new(Self {
             snapshot: Mutex::new(Snapshot::default()), hwnd: AtomicIsize::new(0),
             input_count: AtomicU64::new(0), tree_seq: AtomicU64::new(0), window: Mutex::new(None),
+            probe_active: AtomicBool::new(false), probe_ticks: AtomicU64::new(0),
             tree_read_ms: AtomicU64::new(0), tree_stale: std::sync::atomic::AtomicBool::new(true), app: Mutex::new(None),
             stopping: AtomicBool::new(false), failure: Mutex::new(None), outbox: Mutex::new(None), wants_keyboard: AtomicBool::new(false),
             data_dir,
@@ -388,8 +392,48 @@ impl Inspector {
             }
             "click" => self.click(hwnd, args),
             "drag" => self.drag(hwnd, args),
+            "bench" => self.bench(hwnd, args),
             _ => unreachable!("authorize rejected unknown commands"),
         }
+    }
+
+    /// The write door starts a bounded probe on the UI thread; the UI never waits for a worker.
+    fn bench(&self, hwnd: isize, args: &Value) -> Result<Value, String> {
+        let seconds = args["seconds"].as_u64().filter(|s| *s <= protocol::MAX_PROBE_SECONDS)
+            .ok_or_else(|| format!("bench seconds must be an integer from 0 to {}", protocol::MAX_PROBE_SECONDS))?;
+        let app = self.app.lock().map_err(|e| e.to_string())?.clone().ok_or("host UI is not ready")?;
+        let (send, recv) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(1250);
+        app.update_if(move |state: &mut crate::Host, tx| {
+            if Instant::now() >= deadline { return false; }
+            let started = if seconds == 0 {
+                Ok(false)
+            } else if !state.window_shown {
+                Err("the desk is covered or hidden".to_string())
+            } else {
+                // The marker lies inside the menu button; refuse a measurement if that
+                // particular point is covered, even when some other part of the desk is seen.
+                let scale = crate::desktop_host::window_scale(hwnd);
+                let hit = crate::desktop_host::takes_point(hwnd, ((state.canvas.0 - 31.0) as f64 * scale).round() as i32, (23.0 * scale).round() as i32);
+                if hit["in_region"] != true || hit["on_screen_is_host"] != true {
+                    Err("the probe marker is covered; show the desktop first".to_string())
+                } else {
+                    state.start_redraw_probe(seconds).map(|()| true)
+                }
+            };
+            let reply = started.as_ref().map(|running| json!({ "active": running, "seconds": seconds, "hz": 30 })).map_err(Clone::clone);
+            if send.send(reply).is_err() {
+                // If the client went away before acknowledgement, undo a start immediately.
+                if matches!(started, Ok(true)) { state.stop_redraw_probe(); }
+                return false;
+            }
+            match started {
+                Ok(true) => { tx.wake_at(tx.clock()); true },
+                Ok(false) => state.stop_redraw_probe(),
+                Err(_) => false,
+            }
+        });
+        recv.recv_timeout(Duration::from_secs(2)).map_err(|_| "host did not acknowledge the probe within two seconds".to_string())?
     }
 
     /// One widget's position fields for a person at the CLI, as a `desk_apply` position
@@ -490,6 +534,7 @@ impl Inspector {
                 "outdated": s.totals.outdated,
             })),
             "cpu_ms": cpu_ms, "working_set_mb": working_set as f64 / 1048576.0, "private_mb": private as f64 / 1048576.0,
+            "redraw_probe": { "active": self.probe_active.load(Ordering::Acquire), "ticks": self.probe_ticks.load(Ordering::Relaxed) },
             "handles": handles, "gdi_objects": gdi_objects, "user_objects": user_objects,
             "gpu": gpu,
         }))

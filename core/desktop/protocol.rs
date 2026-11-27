@@ -14,6 +14,7 @@ pub const MAX_PNG: usize = 8 * 1024 * 1024;
 #[allow(dead_code)] // The CLI uses this half of the shared wire limits.
 pub const MAX_REPLY: usize = 12 * 1024 * 1024;
 pub const IO_DEADLINE: Duration = Duration::from_secs(3);
+pub const MAX_PROBE_SECONDS: u64 = 300;
 
 /// One newline-terminated message with an absolute deadline: a slow sender cannot
 /// keep a worker alive by sending a byte just before each socket timeout.
@@ -49,8 +50,8 @@ pub fn read_line_within(stream: &mut TcpStream, limit: usize, window: Duration) 
 pub fn authorize(cmd: &str, presented: Option<&str>, expected: &str) -> Result<(), String> {
     match cmd {
         "ping" | "tree" | "frames" | "png" | "hit" => Ok(()),
-        "click" | "drag" | "quit" | "desk" if presented == Some(expected) => Ok(()),
-        "click" | "drag" | "quit" | "desk" => Err(format!("{cmd} changes the host and requires its per-run token")),
+        "click" | "drag" | "quit" | "desk" | "bench" if presented == Some(expected) => Ok(()),
+        "click" | "drag" | "quit" | "desk" | "bench" => Err(format!("{cmd} changes the host and requires its per-run token")),
         _ => Err(format!("unknown host command: {cmd}")),
     }
 }
@@ -62,7 +63,7 @@ mod tests {
 
     #[test]
     fn write_commands_require_this_runs_token() {
-        for command in ["click", "drag", "quit", "desk"] {
+        for command in ["click", "drag", "quit", "desk", "bench"] {
             assert!(authorize(command, None, "secret").is_err());
             assert!(authorize(command, Some("old-token"), "secret").is_err());
             assert!(authorize(command, Some("secret"), "secret").is_ok());

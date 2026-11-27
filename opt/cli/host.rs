@@ -15,6 +15,15 @@ pub fn host_cmd(args: &[String]) -> Result<String, String> {
     let reply = match sub {
         "run" => return run(),
         "ping" | "tree" | "frames" => request(json!({ "cmd": sub }))?,
+        "bench" => {
+            if args.len() > 3 { return Err("usage: udtk host bench [0..300 seconds]".into()); }
+            let seconds = match args.get(2) {
+                Some(value) => value.parse::<u64>().ok().filter(|n| *n <= protocol::MAX_PROBE_SECONDS)
+                    .ok_or("bench seconds must be an integer from 0 to 300")?,
+                None => 60,
+            };
+            request_with_token(json!({ "cmd": "bench", "args": { "seconds": seconds } }))?
+        }
         "shot" => return shot(&[vec!["shot".to_string()], args.iter().skip(2).cloned().collect()].concat()),
         "click" | "hit" => {
             let number = |i: usize| -> Result<f64, String> {
@@ -27,7 +36,7 @@ pub fn host_cmd(args: &[String]) -> Result<String, String> {
         }
         "quit" => quit()?,
         "desk" => desk(&args[2..])?,
-        _ => return Err("usage: udtk host [run|ping|tree|frames|shot [path]|hit <x> <y>|click <x> <y> [--force]|desk <id> <field>=<value>...|quit]".into()),
+        _ => return Err("usage: udtk host [run|ping|tree|frames|bench [seconds]|shot [path]|hit <x> <y>|click <x> <y> [--force]|desk <id> <field>=<value>...|quit]".into()),
     };
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
 }

@@ -63,6 +63,8 @@ pub struct Host {
     pub(crate) inspector: Arc<Inspector>,
     /// The window is on screen (`App::on_visibility`); off screen no widget timer runs.
     pub(crate) window_shown: bool,
+    /// Present only during the bounded, explicitly requested redraw measurement.
+    pub(crate) redraw_probe: Option<crate::redraw_probe::RedrawProbe>,
     /// The latest desk received from the kernel, or the startup fallback.
     pub(crate) layout: Option<Layout>,
     /// Until the layout and both lists are available, or the one startup deadline passes.
@@ -151,6 +153,7 @@ impl Host {
             types,
             widgets: BTreeMap::new(),
             window_shown: true,
+            redraw_probe: None,
             sticky: HashMap::new(),
             wheel_carry: HashMap::new(),
             next_gen: 1,
@@ -814,7 +817,26 @@ impl Host {
         self.window_shown = shown;
         if shown {
             tx.wake_at(tx.clock());
+        } else {
+            // A probe must never keep a covered desk awake. It is not resumed automatically.
+            self.stop_redraw_probe();
         }
+    }
+
+    pub(crate) fn start_redraw_probe(&mut self, seconds: u64) -> Result<(), String> {
+        if !self.window_shown { return Err("the desk is covered or hidden".into()); }
+        if self.redraw_probe.is_some() { return Err("a redraw probe is already running".into()); }
+        let probe = crate::redraw_probe::RedrawProbe::new(Instant::now(), seconds).map_err(str::to_string)?;
+        self.inspector.probe_ticks.store(0, Ordering::Relaxed);
+        self.redraw_probe = Some(probe);
+        self.inspector.probe_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn stop_redraw_probe(&mut self) -> bool {
+        let stopped = self.redraw_probe.take().is_some();
+        self.inspector.probe_active.store(false, Ordering::Release);
+        stopped
     }
 
     /// A nested widget's compact form in its host's zone, `width` wide, in the host's ink.
@@ -1301,11 +1323,18 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
             ),
         );
     }
-    root.child(crate::toast::view(&look, &state.toasts, canvas, |state: &mut Host, tx: &mut Tx| {
+    root = root.child(crate::toast::view(&look, &state.toasts, canvas, |state: &mut Host, tx: &mut Tx| {
         if let Some(action) = state.toasts.take_action() {
             action(state, tx);
         }
-    }))
+    }));
+    if let Some(probe) = &state.redraw_probe {
+        // Inside the existing menu-button region, but no `hit:` key or input handler:
+        // changing this opaque marker changes actual pixels without moving the hit region.
+        let color = if probe.phase() { Color::WHITE } else { Color::BLACK };
+        root = root.child(el().key("redraw-probe").absolute(canvas.0 - 33.0, 21.0).size(4.0, 4.0).fill(color));
+    }
+    root
 }
 
 fn arrange_bar(state: &Host, theme: &Theme) -> Option<El> {
@@ -1541,6 +1570,26 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     let mut next = f64::INFINITY;
     let at = |instant: Instant, until: Instant, tx: &Tx| tx.clock() + until.saturating_duration_since(instant).as_secs_f64();
 
+    // r[shell.wake-schedule]: this is a finite diagnostic, disabled unless requested through
+    // the authenticated inspector. A hidden desk cancels it rather than scheduling a wake.
+    if state.window_shown {
+        if let Some(probe) = &mut state.redraw_probe {
+            match probe.advance(instant) {
+                Some(tick) => {
+                    if tick {
+                        state.inspector.probe_ticks.fetch_add(1, Ordering::Relaxed);
+                        tx.instant();
+                        changed = true;
+                    }
+                    next = next.min(at(instant, probe.due(), tx));
+                }
+                None => {
+                    changed |= state.stop_redraw_probe();
+                }
+            }
+        }
+    }
+
     // Each widget's wake: a tick when it is due, then its next wake, the earliest kept. Off
     // screen nothing is woken: a clock nobody sees does not tick the desk.
     let ids: Vec<String> = if state.window_shown { state.widgets.keys().cloned().collect() } else { Vec::new() };
@@ -1720,5 +1769,22 @@ mod redraw_tests {
         assert!(!host.deliver_event("nobody-listens", &serde_json::json!({}), false, &mut tx));
         host.widgets.insert("drawn".into(), Slot { gen: 2, ty: &PROBE, widget: Box::new(Probe { redraws: true }), visible: true, due: None });
         assert!(host.deliver_event("probe-event", &serde_json::json!({}), false, &mut tx));
+    }
+
+    #[test]
+    fn redraw_probe_is_opt_in_and_cancels_when_the_window_is_hidden() {
+        let mut host = Host::new(crate::inspector::Inspector::new().unwrap(), None, (800.0, 600.0), 1.0, Default::default(), TYPES);
+        let mut tx = Tx::default();
+        assert!(host.redraw_probe.is_none());
+        assert!(!host.inspector.probe_active.load(Ordering::Acquire));
+        host.start_redraw_probe(30).unwrap();
+        assert!(host.inspector.probe_active.load(Ordering::Acquire));
+        assert!(host.start_redraw_probe(30).is_err());
+        host.set_window_shown(false, &mut tx);
+        assert!(host.redraw_probe.is_none());
+        assert!(!host.inspector.probe_active.load(Ordering::Acquire));
+        assert!(host.start_redraw_probe(30).is_err());
+        host.set_window_shown(true, &mut tx);
+        assert!(host.redraw_probe.is_none(), "showing the desk must not silently restart a probe");
     }
 }

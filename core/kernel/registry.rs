@@ -267,7 +267,7 @@ mod tests {
         states.sort_unstable();
         assert_eq!(
             states,
-            ["audio-bands", "sync-tasks", "system-volume", "telegram-connection-state", "vpn", "weather-update"]
+            ["audio-bands", "player-state", "sync-tasks", "system-volume", "telegram-connection-state", "vpn", "weather-update"]
         );
     }
 
