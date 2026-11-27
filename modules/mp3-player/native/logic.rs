@@ -26,12 +26,18 @@ pub fn is_youtube_id(id: &str) -> bool {
 pub enum Cover {
     /// A file the library downloaded (`thumbnail_path`).
     File(String),
+    /// An HTTP(S) cover supplied by the library or its provider.
+    Remote(String),
     /// YouTube's thumbnail of the video id; the host has no HTTP client, the backend fetches it.
     YouTube(String),
 }
 
 pub fn cover_of(track: &Value) -> Option<Cover> {
     if let Some(path) = track["thumbnail_path"].as_str().filter(|p| !p.is_empty()) {
+        let lower = path.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(Cover::Remote(path.to_string()));
+        }
         return Some(Cover::File(path.to_string()));
     }
     track["id"].as_str().filter(|id| is_youtube_id(id)).map(|id| Cover::YouTube(id.to_string()))

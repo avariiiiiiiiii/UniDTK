@@ -16,6 +16,7 @@ fn a_cover_is_the_file_or_the_youtube_thumbnail() {
     assert!(!is_youtube_id("dQw4w9WgXc"));
     assert!(!is_youtube_id("dQw4w9WgXc!"));
     assert_eq!(cover_of(&json!({ "thumbnail_path": "C:\\a.jpg", "id": "dQw4w9WgXcQ" })), Some(Cover::File("C:\\a.jpg".into())));
+    assert_eq!(cover_of(&json!({ "thumbnail_path": "HTTPS://example.com/cover.jpg" })), Some(Cover::Remote("HTTPS://example.com/cover.jpg".into())));
     assert_eq!(cover_of(&json!({ "id": "dQw4w9WgXcQ" })), Some(Cover::YouTube("dQw4w9WgXcQ".into())));
     assert_eq!(cover_of(&json!({ "id": "local-file" })), None);
 }

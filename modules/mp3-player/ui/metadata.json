@@ -2,6 +2,9 @@
   "name": "Плеер",
   "description": "Круглый музыкальный плеер",
   "specialType": "mp3-player",
+  "chrome": "bare",
+  "flatChrome": "none",
+  "radius": "strip",
   "simulate": {
     "module": "widget.js",
     "function": "renderMusicPlayer",
