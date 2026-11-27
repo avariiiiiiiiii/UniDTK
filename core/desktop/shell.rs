@@ -305,6 +305,7 @@ impl Host {
         self.widgets.retain(|id, _| keep.contains(id));
         if self.open.as_ref().is_some_and(|open| desk.card(open).is_none()) {
             self.open = None;
+            self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.morphs.retain(|m| desk.card(&m.id).is_some());
         if let Some(session) = self.arrange.as_mut() {
@@ -393,6 +394,10 @@ impl Host {
                 size = (size.0.max(OPEN_WIDTH), size.1.max(OPEN_MAX));
             }
         }
+        // Include any active overlay morph's dimensions so Sea Glass grain never cuts short.
+        for morph in &self.morphs {
+            size = (size.0.max(morph.frame.w), size.1.max(morph.frame.h));
+        }
         // The menu panel wears the same grain, as tall as the window less its margins.
         size = (size.0.max((self.canvas.0 - 24.0).min(420.0)), size.1.max(self.canvas.1 - 24.0));
         ((size.0 / 64.0).ceil() * 64.0, (size.1 / 64.0).ceil() * 64.0)
@@ -462,6 +467,70 @@ impl Host {
         Some((tile, frame))
     }
 
+    /// The stationary tile, independent of whether its widget has a container surface.
+    fn tile_for(&self, id: &str) -> Option<Placement> {
+        let desk = self.desk()?;
+        let index = desk.cards.iter().position(|card| card.id == id)?;
+        self.card_tiles(&desk).get(index).copied()
+    }
+
+    /// A module popup is centered on its tile, as the page's player popup is. It is not
+    /// clamped to the canvas: the actual window clips it at the display edge.
+    fn overlay_frame(tile: Placement, size: (f32, f32)) -> Placement {
+        Placement { x: tile.x + (tile.w - size.0) / 2.0, y: tile.y + (tile.h - size.1) / 2.0, w: size.0, h: size.1 }
+    }
+
+    fn valid_overlay_geometry(origin: Placement, radius: f32, size: (f32, f32)) -> bool {
+        [origin.x, origin.y, origin.w, origin.h, radius, size.0, size.1].into_iter().all(f32::is_finite)
+            && origin.w > 0.0 && origin.h > 0.0 && radius >= 0.0 && size.0 > 0.0 && size.1 > 0.0
+    }
+
+    fn open_overlay(&mut self, id: &str, origin: Placement, radius: f32, size: (f32, f32), tx: &mut Tx) {
+        if self.arrange.is_some() || !Self::valid_overlay_geometry(origin, radius, size) || !self.widgets.contains_key(id) { return; }
+        let Some(tile) = self.tile_for(id) else { return };
+        let frame = Self::overlay_frame(tile, size);
+        let origin = Placement { x: tile.x + origin.x, y: tile.y + origin.y, ..origin };
+        self.folder_menu = None;
+        desk_cards::finish_rename(self, true);
+        let now = Instant::now();
+        if let Some(other) = self.open.take() {
+            if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
+        }
+        let theme = self.theme();
+        let target_radius = theme.radius_surface;
+        let morph = match self.morphs.iter().position(|m| m.id == id) {
+            Some(index) if self.morphs[index].is_overlay() => {
+                let mut morph = self.morphs.remove(index);
+                morph.reopen_overlay(frame, origin, radius, &self.motion, now);
+                morph
+            }
+            Some(index) => {
+                self.morphs.remove(index);
+                Morph::open_overlay(id, &self.motion, frame, origin, radius, target_radius, now)
+            }
+            None => Morph::open_overlay(id, &self.motion, frame, origin, radius, target_radius, now),
+        };
+        self.morphs.push(morph);
+        self.open = Some(id.to_string());
+        self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
+        self.refresh_grain();
+        tx.instant();
+        crate::surface::keep_frames(tx);
+        self.update_visibility(tx);
+    }
+
+    fn resize_overlay(&mut self, id: &str, size: (f32, f32), tx: &mut Tx) {
+        if self.open.as_deref() != Some(id) || !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 { return; }
+        let Some(tile) = self.tile_for(id) else { return };
+        let frame = Self::overlay_frame(tile, size);
+        if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == id && m.is_overlay()) {
+            morph.resize_overlay(frame, &self.motion, Instant::now());
+            self.refresh_grain();
+            tx.instant();
+            crate::surface::keep_frames(tx);
+        }
+    }
+
     /// `toggleWidget`'s open: another open card folds first, then this one grows out of its
     /// tile (`r[motion.widget-integrity]`, `r[motion.clip-morph]`).
     pub(crate) fn open_card(&mut self, id: &str, tx: &mut Tx) {
@@ -477,16 +546,21 @@ impl Host {
         let theme = self.theme();
         let strip = self.desk().and_then(|d| d.card(id).map(|c| c.strip)).unwrap_or(false);
         let morph = match self.morphs.iter().position(|m| m.id == id) {
-            Some(index) => {
+            Some(index) if !self.morphs[index].is_overlay() => {
                 // A close that is still running turns round from where it is.
                 let mut morph = self.morphs.remove(index);
                 morph.reopen(now);
                 morph
             }
+            Some(index) => {
+                self.morphs.remove(index);
+                Morph::open(id, &self.motion, frame, tile, card::tile_radius(&theme, strip), card::surface_radius(&theme), now)
+            }
             None => Morph::open(id, &self.motion, frame, tile, card::tile_radius(&theme, strip), card::surface_radius(&theme), now),
         };
         self.morphs.push(morph);
         self.open = Some(id.to_string());
+        self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         tx.instant();
         crate::surface::keep_frames(tx);
         self.update_visibility(tx);
@@ -495,6 +569,7 @@ impl Host {
     /// The close runs on `surfaceExit`, shorter when it interrupts the open.
     pub(crate) fn close_card(&mut self, tx: &mut Tx) {
         let Some(id) = self.open.take() else { return };
+        self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         self.folder_menu = None;
         desk_cards::finish_rename(self, true);
         if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == id) {
@@ -585,24 +660,31 @@ impl Host {
         }
     }
 
-    /// Wheel travel over the desk at window point (`x`, `y`) (`wallpaper-wheel`): the card whose
-    /// tile is under it gets whole notches, and the rest of a turn waits for the next (a
-    /// touchpad sends many small ones). Nothing takes it while arranging, with the menu or a
-    /// surface open: there the page scrolls what is under the pointer, and nothing here scrolls.
-    pub(crate) fn wheel(&mut self, x: f32, y: f32, delta: f32, touchpad: bool, tx: &mut Tx) {
-        if self.arrange.is_some() || self.menu.open || self.open.is_some() {
-            return;
+    /// Wheel travel over the desk at window point (`x`, `y`) (`wallpaper-wheel`): when an
+    /// overlay popup is open and the pointer is inside it, the overlay receives raw deltas
+    /// (preserving small touchpad travel); otherwise the card tile under the pointer receives
+    /// whole notches. A wheel stamped with an older `surface_epoch` is dropped so a queued
+    /// scroll never hits a newly opened or dismissed popup.
+    pub(crate) fn wheel(&mut self, expected_epoch: u64, x: f32, y: f32, delta: f32, touchpad: bool, tx: &mut Tx) -> bool {
+        if self.inspector.surface_epoch.load(Ordering::Acquire) != expected_epoch { return false; }
+        if self.arrange.is_some() || self.menu.open { return false; }
+        if let Some(id) = self.open.clone() {
+            let Some(morph) = self.morphs.iter().find(|m| m.id == id && m.is_overlay() && m.is_open()) else { return false };
+            let frame = morph.frame_at(Instant::now());
+            if x < frame.x || y < frame.y || x >= frame.x + frame.w || y >= frame.y + frame.h { return false; }
+            let mut changed = false;
+            let redraw = self.with_dyn(&id, tx, |widget, act| changed = widget.overlay_wheel(x - frame.x, y - frame.y, delta, touchpad, act));
+            return changed || redraw;
         }
-        let Some(desk) = self.desk() else { return };
+        let Some(desk) = self.desk() else { return false };
         let under = desk.cards.iter().zip(self.card_tiles(&desk)).find(|(_, t)| x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h).map(|(card, _)| card.id.clone());
-        let Some(id) = under else { return };
+        let Some(id) = under else { return false };
         let (notches, carry) = take_notches(self.wheel_carry.get(&id).copied().unwrap_or(0.0), delta);
         self.wheel_carry.insert(id.clone(), carry);
-        if notches != 0 {
-            self.with_dyn(&id, tx, |widget, act| {
-                widget.wheel(notches, touchpad, act);
-            });
-        }
+        if notches == 0 { return false; }
+        let mut changed = false;
+        let redraw = self.with_dyn(&id, tx, |widget, act| changed = widget.wheel(notches, touchpad, act));
+        changed || redraw
     }
 
     /// `enterArrangeMode`: the open card folds, the island appears, every card the desk draws
@@ -778,6 +860,8 @@ impl Host {
                         self.open_card(id, tx);
                     }
                 }
+                Op::OpenOverlay { origin, radius, size } => self.open_overlay(id, origin, radius, size, tx),
+                Op::ResizeOverlay { size } => self.resize_overlay(id, size, tx),
                 Op::Close => {
                     if self.open.as_deref() == Some(id) {
                         self.close_card(tx);
@@ -811,10 +895,34 @@ impl Host {
         redraw
     }
 
+    /// Notifies every mounted widget that the kernel WebSocket connected or reconnected.
+    pub(crate) fn notify_connected(&mut self, tx: &mut Tx) {
+        let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        for id in ids {
+            self.with_dyn(&id, tx, |widget, act| widget.on_connected(act));
+        }
+    }
+
+    /// Notifies widgets subscribed to `event` that the broker reported a sequence gap.
+    pub(crate) fn notify_gap(&mut self, event: &str, tx: &mut Tx) {
+        let ids: Vec<String> = self.widgets.iter()
+            .filter(|(_, slot)| slot.ty.events.contains(&event))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.with_dyn(&id, tx, |widget, act| widget.on_gap(event, act));
+        }
+    }
+
     /// The window went off screen or came back (`App::on_visibility`). Off screen, no widget
-    /// is woken for its timers; back, the schedule runs at once so each catches up.
+    /// is woken for its timers and `audio-bands` is unsubscribed; back, the schedule runs at
+    /// once so each catches up.
     pub(crate) fn set_window_shown(&mut self, shown: bool, tx: &mut Tx) {
         self.window_shown = shown;
+        self.inspector.window_shown.store(shown, Ordering::Release);
+        if let Ok(Some(outbox)) = self.inspector.outbox.lock().map(|g| g.clone()) {
+            outbox.set_subscription("audio-bands", shown);
+        }
         if shown {
             tx.wake_at(tx.clock());
         } else {
@@ -1094,13 +1202,14 @@ fn drag_handle(state: &mut Host, id: &str, edge: Edge, drag: &mut rune::el::Drag
 /// One card, a module's widget or a folder, at its pose.
 fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: &Theme, look: &Look, now: Instant, grain_size: (f32, f32)) -> El {
     let arranging = state.arrange.is_some();
-    let morph = state.morphs.iter().find(|m| m.id == card.id);
+    // An independent popup leaves its card at the original tile with its original key.
+    let morph = state.morphs.iter().find(|m| m.id == card.id && !m.is_overlay());
     let pose = morph.map(|m| m.pose(now));
     let frame = morph.map_or(tile, |m| m.frame);
     let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
     let tint = card.tint(theme);
     let ink = theme.ink_on(tint);
-    let open = state.open.as_deref() == Some(card.id.as_str());
+    let open = state.open.as_deref() == Some(card.id.as_str()) && morph.is_some();
     let opening = pose.is_some_and(|p| p.open && !p.done);
 
     // The nesting zone, shown while the card is a surface.
@@ -1108,6 +1217,7 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
     let mut content = None;
     let mut nest = None;
     let mut tools = Vec::new();
+    let mut tile_decor = None;
     if card.folder {
         if pose.is_some() {
             let mut body = col().w(BODY_W).child(desk_cards::folder_body(state, theme, card, ink, (frame.x + BODY_X, frame.y + BODY_Y)));
@@ -1120,6 +1230,7 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
         let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, pose);
         if card.bare {
             content = slot.widget.content(&view);
+            tile_decor = slot.widget.tile_decor(&view);
             if let (Some(zone), Some(spec)) = (zone, slot.widget.surface(&view)) {
                 if let Some(at) = spec.nest {
                     nest = Some((zone.0, at));
@@ -1138,6 +1249,9 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
     }
 
     let mut overlay = Vec::new();
+    if let Some(decor) = tile_decor {
+        overlay.push(decor);
+    }
     if arranging {
         let (remove_id, instance) = (card.id.clone(), card.instance);
         overlay.push(arrange::remove_button(look, tile, format!("hit:remove:{}", card.id)).on_press_tx(move |state: &mut Host, tx: &mut Tx| {
@@ -1225,6 +1339,36 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
     })
 }
 
+/// The optional popup is a second, keyed layer. Its owner continues drawing the tile below
+/// it, including while this layer folds; the two never share a Rune element key. Returns the
+/// clipped overlay surface and any unclipped floating popup (e.g. context menu) drawn above it.
+fn overlay_element(state: &Host, card: &Card, tile: Placement, theme: &Theme, now: Instant, morph: &Morph) -> Option<(El, Option<El>)> {
+    let slot = state.widgets.get(&card.id)?;
+    let frame = morph.frame_at(now);
+    let pose = morph.pose(now);
+    let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
+    let tint = card.tint(theme);
+    let ink = theme.ink_on(tint);
+    let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, Some(pose));
+    let content = slot.widget.overlay(&view)?;
+    let floating = if pose.open { slot.widget.overlay_popup(&view) } else { None };
+    let window = pose.clip.window(frame);
+    let mut body = el().absolute(0.0, 0.0).size(window.w, window.h).clip_rounded(pose.clip.radius)
+        .child(el().absolute(-window.x, -window.y).size(frame.w, frame.h).child(content));
+    if !pose.open {
+        // The pixels survive the close, but its controls are no longer active.
+        body = body.child(el().absolute(0.0, 0.0).size(window.w, window.h)
+            .on_press(|_: &mut Host| {})
+            .on_secondary_press(|_: &mut Host, _, _| {}));
+    }
+    let panel = el().key(format!("card:overlay:{}", card.id)).absolute(window.x, window.y).size(window.w, window.h)
+        .radius(pose.clip.radius).shadow(16.0, 40.0, theme.scrim.alpha(0.6))
+        .on_press(|_: &mut Host| {}).child(body);
+    let surface = el().key(format!("widget:overlay:{}", card.id)).absolute(frame.x, frame.y).size(frame.w, frame.h)
+        .child(panel);
+    Some((surface, floating))
+}
+
 /// The opened header card's body: under the header, `BODY_W` wide, scrolling. While the
 /// card is still opening (`opening` names it), a press on the body does not reach what grows
 /// in it: it folds the card back from where it is, so an open can always be taken back.
@@ -1269,15 +1413,28 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     let grain_size = state.grain_size();
     let mut resting = Vec::new();
     let mut surfaces: Vec<(usize, El)> = Vec::new();
+    let mut floating_popups: Vec<(usize, El)> = Vec::new();
     for (card, tile) in desk_now.cards.iter().zip(tiles) {
         let element = card_element(state, &desk_now, card, tile, &theme, &look, now, grain_size);
         match state.morphs.iter().position(|m| m.id == card.id) {
+            Some(order) if state.morphs[order].is_overlay() => {
+                resting.push(element);
+                if let Some((popup, floating)) = overlay_element(state, card, tile, &theme, now, &state.morphs[order]) {
+                    surfaces.push((order, popup));
+                    if let Some(floating) = floating {
+                        floating_popups.push((order, floating));
+                    }
+                }
+            }
             Some(order) => surfaces.push((order, element)),
             None => resting.push(element),
         }
     }
     surfaces.sort_by_key(|(order, _)| *order);
-    root = root.children(resting).children(surfaces.into_iter().map(|(_, element)| element));
+    floating_popups.sort_by_key(|(order, _)| *order);
+    root = root.children(resting)
+        .children(surfaces.into_iter().map(|(_, element)| element))
+        .children(floating_popups.into_iter().map(|(_, element)| element));
     if state.settling_until.is_some_and(|until| now < until) {
         // `body.arrange-settling`: for one motion step after arrange mode the desk takes no
         // press, so the second click of a double click on "Done" lands on nothing.
@@ -1491,6 +1648,9 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
         desk_cards::finish_rename(state, false);
         return true;
     }
+    if state.menu.open && menu::escape(state, tx) {
+        return true;
+    }
     for id in state.visible_widgets() {
         let mut closed = false;
         state.with_dyn(&id, tx, |widget, act| closed = widget.escape(act));
@@ -1561,6 +1721,11 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         state.synced = Some(signature);
         let made = state.sync_widgets();
         state.replay_events(&made, tx);
+        if state.inspector.outbox.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some() {
+            for id in &made {
+                state.with_dyn(id, tx, |widget, act| widget.on_connected(act));
+            }
+        }
         state.update_visibility(tx);
         changed = true;
     }
@@ -1621,8 +1786,14 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     // The menu's sheet is one of them.
     let sheet_running = menu::sheet_frame_due(state, instant);
     let running = sheet_running || state.morphs.iter().any(|m| !m.pose(instant).done);
+    let finished_overlays: Vec<String> = state.morphs.iter()
+        .filter(|m| m.is_overlay() && !m.is_open() && m.pose(instant).done)
+        .map(|m| m.id.clone()).collect();
     let before = state.morphs.len();
     state.morphs.retain(|m| m.is_open() || !m.pose(instant).done);
+    for id in finished_overlays {
+        changed |= state.with_dyn(&id, tx, |widget, act| widget.overlay_closed(act));
+    }
     if running {
         tx.instant();
         next = tx.clock();
@@ -1786,5 +1957,90 @@ mod redraw_tests {
         assert!(host.start_redraw_probe(30).is_err());
         host.set_window_shown(true, &mut tx);
         assert!(host.redraw_probe.is_none(), "showing the desk must not silently restart a probe");
+        assert!(host.inspector.window_shown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn overlay_routes_wheel_respects_surface_epoch_and_escape_lifo() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct OverlayProbe {
+            inner_popup: bool,
+            wheels: Arc<Mutex<Vec<(f32, f32, f32, bool)>>>,
+            closed_count: Arc<Mutex<usize>>,
+        }
+        impl Widget for OverlayProbe {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn overlay(&self, _: &crate::widget::View<'_>) -> Option<El> { Some(el().size(10.0, 10.0)) }
+            fn overlay_wheel(&mut self, x: f32, y: f32, delta: f32, touchpad: bool, _: &mut Act<'_>) -> bool {
+                self.wheels.lock().unwrap().push((x, y, delta, touchpad));
+                true
+            }
+            fn overlay_closed(&mut self, _: &mut Act<'_>) {
+                *self.closed_count.lock().unwrap() += 1;
+            }
+            fn escape(&mut self, _: &mut Act<'_>) -> bool {
+                if self.inner_popup {
+                    self.inner_popup = false;
+                    return true;
+                }
+                false
+            }
+        }
+        let wheels = Arc::new(Mutex::new(Vec::new()));
+        let closed_count = Arc::new(Mutex::new(0usize));
+        static OVERLAY_TY: WidgetType = WidgetType {
+            id: "clock",
+            events: &[],
+            make: |_: &Init<'_>| Box::new(OverlayProbe::default()),
+            settings: None,
+        };
+        static OVERLAY_TYPES: &[&WidgetType] = &[&OVERLAY_TY];
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::empty()),
+            (1280.0, 720.0),
+            1.0,
+            Default::default(),
+            OVERLAY_TYPES,
+        );
+        host.widgets.insert(
+            "clock".into(),
+            Slot {
+                gen: 1,
+                ty: &OVERLAY_TY,
+                widget: Box::new(OverlayProbe {
+                    inner_popup: true,
+                    wheels: wheels.clone(),
+                    closed_count: closed_count.clone(),
+                }),
+                visible: false,
+                due: None,
+            },
+        );
+        let mut tx = Tx::default();
+        let initial_epoch = host.inspector.surface_epoch.load(Ordering::Acquire);
+        host.open_overlay("clock", Placement { x: 60.0, y: 0.0, w: 90.0, h: 60.0 }, 75.0, (320.0, 330.0), &mut tx);
+        let open_epoch = host.inspector.surface_epoch.load(Ordering::Acquire);
+        assert!(open_epoch > initial_epoch);
+        assert_eq!(host.open.as_deref(), Some("clock"));
+        assert!(host.widgets.get("clock").unwrap().visible);
+
+        // Stale epoch is dropped without invoking overlay_wheel.
+        let frame = host.morphs.iter().find(|m| m.id == "clock").unwrap().frame;
+        assert!(!host.wheel(initial_epoch, frame.x + 20.0, frame.y + 30.0, 60.0, true, &mut tx));
+        assert!(wheels.lock().unwrap().is_empty());
+
+        // Matching epoch delivers popup-local coordinates and preserves sub-notch touchpad deltas.
+        assert!(host.wheel(open_epoch, frame.x + 20.0, frame.y + 30.0, 45.0, true, &mut tx));
+        assert_eq!(wheels.lock().unwrap().as_slice(), &[(20.0, 30.0, 45.0, true)]);
+
+        // First Escape closes the inner popup, keeping the overlay open; second closes the overlay.
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };
+        assert!(on_key(&mut host, &esc, &mut tx));
+        assert_eq!(host.open.as_deref(), Some("clock"));
+        assert!(on_key(&mut host, &esc, &mut tx));
+        assert_eq!(host.open, None);
+        assert!(host.inspector.surface_epoch.load(Ordering::Acquire) > open_epoch);
     }
 }

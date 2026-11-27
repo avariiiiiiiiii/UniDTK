@@ -37,10 +37,19 @@ const RING: f32 = 8.0;
 /// What the kernel link brings to the UI thread: the layout, from the state event, from its
 /// catch-up frame after a (re)connect, and from the answer to a `desk_layout_get`; and every
 /// event a registered widget type asked for, to the widgets of that type.
-fn layout_link(ui: rune::AppHandle<Host>, outbox: Arc<Outbox>, widgets: &'static [&'static crate::widget::WidgetType]) -> LinkConfig {
+fn layout_link(
+    ui: rune::AppHandle<Host>,
+    outbox: Arc<Outbox>,
+    inspector: Arc<Inspector>,
+    widgets: &'static [&'static crate::widget::WidgetType],
+) -> LinkConfig {
     let ui = Arc::new(Mutex::new(ui));
     let connected_ui = ui.clone();
+    let gap_ui = ui.clone();
     let refetch = outbox.clone();
+    let sub_outbox = outbox.clone();
+    let connected_inspector = inspector.clone();
+    let inbound_inspector = inspector;
     let deliver = move |message: Delivery| {
         let Ok(ui) = ui.lock() else { return };
         match message {
@@ -68,9 +77,13 @@ fn layout_link(ui: rune::AppHandle<Host>, outbox: Arc<Outbox>, widgets: &'static
     LinkConfig {
         subscriptions,
         on_connected: Box::new(move || {
+            sub_outbox.set_subscription("audio-bands", connected_inspector.window_shown.load(Ordering::Acquire));
             ask();
             if let Ok(ui) = connected_ui.lock() {
-                ui.update(|state, _| crate::menu_desk::retry_failed_lists(state));
+                ui.update(|state, tx| {
+                    crate::menu_desk::retry_failed_lists(state);
+                    state.notify_connected(tx);
+                });
             }
         }),
         on_inbound: Box::new(move |inbound| match inbound {
@@ -79,8 +92,17 @@ fn layout_link(ui: rune::AppHandle<Host>, outbox: Arc<Outbox>, widgets: &'static
                     deliver(Delivery::Layout(layout));
                 }
             }
+            Inbound::Event { event, .. } if event == "audio-bands" && !inbound_inspector.window_shown.load(Ordering::Acquire) => {
+                // Visual-only 30 Hz spectrum stream: drop on the WS thread before `update_if`,
+                // which would otherwise wake the hidden UI event loop on every sample.
+            }
             Inbound::Event { event, payload, snapshot, .. } => deliver(Delivery::Event { event, payload, snapshot }),
             Inbound::Gap { event } if event == "desk-layout-changed" => ask_again(),
+            Inbound::Gap { event } => {
+                if let Ok(ui) = gap_ui.lock() {
+                    ui.update(move |state, tx| state.notify_gap(&event, tx));
+                }
+            }
             // Only the layout's own answer carries a `config`; another command's is not a desk.
             Inbound::Reply { ok: true, body, .. } => {
                 if let Some(layout) = Layout::from_event(&body) {
@@ -261,7 +283,7 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
                         if let Ok(mut slot) = inspector.outbox.lock() {
                             *slot = Some(outbox.clone());
                         }
-                        let config = layout_link(self.ui.clone(), outbox.clone(), self.widgets);
+                        let config = layout_link(self.ui.clone(), outbox.clone(), inspector.clone(), self.widgets);
                         crate::ws_client::connect_link(port, token, outbox, config)
                     });
                     match linked {
@@ -357,13 +379,25 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
             }
 
             /// Wheel travel over a widget (`wallpaper-wheel`): the kernel sends window pixels,
-            /// the desk lays out in points.
+            /// converted with the host window's own DPI (`GetDpiForWindow`) so coordinates stay
+            /// aligned with `publish_region`. Stamped with `surface_epoch` and routed via
+            /// `update_if` so unconsumed travel never forces a redraw.
             fn on_wheel(&mut self, generation: u64, x: i32, y: i32, delta: i32, touchpad: bool) {
                 if generation != self.active_generation.load(Ordering::Acquire) {
                     return;
                 }
-                let scale = crate::scale();
-                self.ui.update(move |state: &mut Host, tx| state.wheel(x as f32 / scale, y as f32 / scale, delta as f32, touchpad, tx));
+                let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
+                let scale = if hwnd != 0 {
+                    crate::desktop_host::window_scale(hwnd) as f32
+                } else {
+                    let s = crate::scale();
+                    if s > 0.0 && s.is_finite() { s } else { 1.0 }
+                };
+                let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+                let expected_epoch = self.inspector.surface_epoch.load(Ordering::Acquire);
+                self.ui.update_if(move |state: &mut Host, tx| {
+                    state.wheel(expected_epoch, x as f32 / scale, y as f32 / scale, delta as f32, touchpad, tx)
+                });
             }
 
             fn on_focus_lost(&mut self, generation: u64, input_generation: u64) {

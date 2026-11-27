@@ -74,7 +74,88 @@ static HOST_WANTS_KEYS: AtomicBool = AtomicBool::new(false);
 /// The host generation the claim came from: a successor does not inherit it.
 static HOST_CLAIM_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HOST_PID: AtomicU32 = AtomicU32::new(0);
-static HOST_KEY_TX: OnceLock<SyncSender<crate::host_supervisor::ControlMessage>> = OnceLock::new();
+static HOST_FORWARDER: OnceLock<std::sync::Arc<ControlForwarder>> = OnceLock::new();
+
+/// Bounded control queue for the native desktop host. Wheel messages share a single
+/// coalesced slot so scroll streams never evict `InjectKey`, `FocusLost`, or `PointerOutside`.
+struct ControlForwarder {
+    queue: std::sync::Mutex<ForwarderQueue>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ForwarderQueue {
+    control: std::collections::VecDeque<crate::host_supervisor::ControlMessage>,
+    wheel: Option<crate::host_supervisor::ControlMessage>,
+}
+
+impl ControlForwarder {
+    const CONTROL_CAPACITY: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            queue: std::sync::Mutex::new(ForwarderQueue::default()),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn push(&self, msg: crate::host_supervisor::ControlMessage) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        match msg {
+            crate::host_supervisor::ControlMessage::Wheel { generation, x, y, delta, touchpad } => {
+                match q.wheel.as_mut() {
+                    Some(crate::host_supervisor::ControlMessage::Wheel {
+                        generation: g,
+                        x: px,
+                        y: py,
+                        delta: pd,
+                        touchpad: tp,
+                    }) if *g == generation && *tp == touchpad => {
+                        *px = x;
+                        *py = y;
+                        *pd = pd.saturating_add(delta);
+                    }
+                    _ => {
+                        q.wheel = Some(crate::host_supervisor::ControlMessage::Wheel {
+                            generation,
+                            x,
+                            y,
+                            delta,
+                            touchpad,
+                        });
+                    }
+                }
+                self.ready.notify_one();
+                true
+            }
+            other => {
+                if q.control.len() >= Self::CONTROL_CAPACITY {
+                    return false;
+                }
+                q.control.push_back(other);
+                self.ready.notify_one();
+                true
+            }
+        }
+    }
+
+    /// Priority-drains control events before the coalesced wheel slot.
+    fn pop_blocking(&self) -> Option<crate::host_supervisor::ControlMessage> {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(msg) = q.control.pop_front() {
+                return Some(msg);
+            }
+            if let Some(msg) = q.wheel.take() {
+                return Some(msg);
+            }
+            if crate::is_shutting_down() {
+                return None;
+            }
+            q = self.ready.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
 // Escape release stays with the original target across foreground changes.
 thread_local! {
     static ESC_TARGET: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
@@ -110,7 +191,7 @@ pub(crate) fn send_host_control(msg: crate::host_supervisor::ControlMessage) -> 
             return ok;
         }
     }
-    HOST_KEY_TX.get().is_some_and(|tx| tx.try_send(msg).is_ok())
+    HOST_FORWARDER.get().is_some_and(|forwarder| forwarder.push(msg))
 }
 
 /// The kernel's own entries; a module adds its own through [`register_module_hotkeys`].
@@ -841,10 +922,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
 pub fn init(app: AppHandle) {
     let _ = APP_HANDLE.set(app);
-    let (host_tx, host_rx) = sync_channel::<crate::host_supervisor::ControlMessage>(256);
-    let _ = HOST_KEY_TX.set(host_tx);
+    let forwarder = std::sync::Arc::new(ControlForwarder::new());
+    let _ = HOST_FORWARDER.set(forwarder.clone());
     std::thread::Builder::new().name("host-key-forwarder".into()).spawn(move || {
-        while let Ok(msg) = host_rx.recv() {
+        while let Some(msg) = forwarder.pop_blocking() {
             if crate::is_shutting_down() { break; }
             let _ = crate::host_supervisor::send_control(&msg);
         }
@@ -1180,5 +1261,28 @@ mod input_safety_tests {
             other => panic!("expected InjectKey, got {other:?}"),
         }
         reset_input_focus("test");
+    }
+
+    #[test]
+    fn wheel_flood_coalesces_without_evicting_escape_or_focus_lost() {
+        use crate::host_supervisor::ControlMessage;
+        let forwarder = ControlForwarder::new();
+        for i in 0..500 {
+            assert!(forwarder.push(ControlMessage::Wheel {
+                generation: 1,
+                x: i,
+                y: 20,
+                delta: 30,
+                touchpad: true,
+            }));
+        }
+        assert!(forwarder.push(ControlMessage::FocusLost { generation: 1, input_generation: 7 }));
+        assert!(forwarder.push(ControlMessage::PointerOutside { generation: 1 }));
+        assert!(matches!(forwarder.pop_blocking(), Some(ControlMessage::FocusLost { input_generation: 7, .. })));
+        assert!(matches!(forwarder.pop_blocking(), Some(ControlMessage::PointerOutside { generation: 1 })));
+        match forwarder.pop_blocking() {
+            Some(ControlMessage::Wheel { generation: 1, x: 499, y: 20, delta: 15_000, touchpad: true }) => {}
+            other => panic!("expected coalesced wheel, got {other:?}"),
+        }
     }
 }

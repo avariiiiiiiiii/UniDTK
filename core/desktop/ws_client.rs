@@ -12,7 +12,7 @@
 //! the link drops after it left (the kernel may or may not have run it; the caller reads the
 //! state again).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -113,6 +113,10 @@ struct OutboxState {
     queue: VecDeque<Queued>,
     /// Latest value per key of the commands that survive a reconnect.
     sticky: Vec<(String, String, Value)>,
+    /// Events muted right now (e.g. `audio-bands` while the desk is covered or hidden).
+    muted_events: HashSet<String>,
+    /// Pending live `subscribe`/`unsubscribe` frames to send on the active socket.
+    sub_changes: VecDeque<(String, bool)>,
 }
 
 /// The host's commands to the kernel, shared by every thread that sends one.
@@ -211,6 +215,61 @@ impl Outbox {
         };
         for pending in lost {
             (pending.handler)(Err("lost: the link to the kernel dropped before the reply".into()));
+        }
+    }
+
+    /// The link stopped permanently: fail every waiting request (sent or unsent) so no caller hangs.
+    fn lose_all(&self, reason: &str) {
+        let lost: Vec<Pending> = {
+            let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.drain().map(|(_, p)| p).collect()
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.queue.clear();
+        }
+        for pending in lost {
+            (pending.handler)(Err(reason.to_string()));
+        }
+    }
+
+    /// Dynamically enables or disables a subscription on the live socket and across reconnects.
+    pub fn set_subscription(&self, event: &str, active: bool) {
+        let changed = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_muted = state.muted_events.contains(event);
+            let now_muted = !active;
+            if was_muted == now_muted {
+                false
+            } else {
+                if now_muted {
+                    state.muted_events.insert(event.to_string());
+                } else {
+                    state.muted_events.remove(event);
+                }
+                if let Some(entry) = state.sub_changes.iter_mut().find(|(e, _)| e == event) {
+                    entry.1 = active;
+                } else {
+                    state.sub_changes.push_back((event.to_string(), active));
+                }
+                true
+            }
+        };
+        if changed {
+            self.wake.signal();
+        }
+    }
+
+    fn is_muted(&self, event: &str) -> bool {
+        self.state.lock().map(|s| s.muted_events.contains(event)).unwrap_or(false)
+    }
+
+    fn take_sub_change(&self) -> Option<(String, bool)> {
+        self.state.lock().ok()?.sub_changes.pop_front()
+    }
+
+    fn clear_sub_changes(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.sub_changes.clear();
         }
     }
 
@@ -472,6 +531,7 @@ pub fn connect_link(
                         crate::desktop_host::note(&format!("ws_client: {err}"));
                     }
                 }
+                let _ = link_outbox.expire();
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
@@ -480,7 +540,9 @@ pub fn connect_link(
                 if wait == WAIT_OBJECT_0 {
                     break;
                 }
+                let _ = link_outbox.expire();
             }
+            link_outbox.lose_all("stopped: the link to the kernel closed");
         })
         .map_err(|e| format!("spawn host-ws-client: {e}"))?;
 
@@ -506,9 +568,13 @@ fn flush(ws: &mut tungstenite::WebSocket<TcpStream>) -> Result<(), String> {
     }
 }
 
-/// Sends every queued command, front first; a command leaves the queue only after its send
-/// was accepted.
+/// Sends pending live subscription changes and every queued command, front first; a command
+/// leaves the queue only after its send was accepted.
 fn drain_outbox(ws: &mut tungstenite::WebSocket<TcpStream>, outbox: &Outbox) -> Result<(), String> {
+    while let Some((event, active)) = outbox.take_sub_change() {
+        let kind = if active { "subscribe" } else { "unsubscribe" };
+        send_text(ws, json!({ "type": kind, "event": event }).to_string())?;
+    }
     while let Some((id, cmd, args)) = outbox.front() {
         send_text(ws, json!({ "id": id, "cmd": cmd, "args": args }).to_string())?;
         outbox.confirm_sent(id);
@@ -551,7 +617,11 @@ fn run_session(
         return Err(format!("ws hello rejected: {ready_json}"));
     }
 
+    outbox.clear_sub_changes();
     for event in &config.subscriptions {
+        if outbox.is_muted(event) {
+            continue;
+        }
         ws.send(tungstenite::Message::Text(json!({ "type": "subscribe", "event": event }).to_string()))
             .map_err(|e| format!("subscribe send: {e}"))?;
     }
@@ -880,5 +950,27 @@ mod tests {
         }
         client.stop();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn muted_subscriptions_skip_connect_and_toggle_live() {
+        let outbox = Outbox::new().unwrap();
+        assert!(!outbox.is_muted("audio-bands"));
+        outbox.set_subscription("audio-bands", false);
+        assert!(outbox.is_muted("audio-bands"));
+        assert_eq!(outbox.take_sub_change(), Some(("audio-bands".into(), false)));
+        outbox.set_subscription("audio-bands", false);
+        assert_eq!(outbox.take_sub_change(), None, "duplicate mute emits no extra frame");
+        outbox.set_subscription("audio-bands", true);
+        assert!(!outbox.is_muted("audio-bands"));
+        assert_eq!(outbox.take_sub_change(), Some(("audio-bands".into(), true)));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<Value, String>>));
+        let seen_cb = seen.clone();
+        outbox.request_within("noop", json!({}), Duration::from_secs(30), Box::new(move |r| {
+            *seen_cb.lock().unwrap() = Some(r);
+        })).unwrap();
+        outbox.lose_all("stopped");
+        assert!(matches!(seen.lock().unwrap().as_ref(), Some(Err(msg)) if msg == "stopped"));
     }
 }

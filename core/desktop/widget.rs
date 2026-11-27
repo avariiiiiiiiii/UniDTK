@@ -19,9 +19,10 @@
 //! `singleton`, the tints and the default placement.
 
 use std::any::Any;
+use std::sync::Arc;
 
-use rune::el::{Drag, El};
-use rune::{Color, TextEdit, Tx};
+use rune::el::{Drag, El, PointerEvent};
+use rune::{BlurCause, Color, Image, KeyEvent, Pixels, TextEdit, Tx};
 use serde_json::Value;
 
 pub use crate::desk::{LocalTime, Placement};
@@ -81,6 +82,50 @@ pub trait Widget: Any {
     fn surface(&self, _v: &View<'_>) -> Option<Surface> {
         None
     }
+
+    /// Content of an opt-in overlay above the unchanged tile. The shell calls this while
+    /// the overlay is opening, open, **and closing**, with `v.frame` at the current window
+    /// rectangle and `v.tile` in that rectangle's coordinates. `v.open` becomes false as
+    /// soon as close starts: stop accepting changes then, but retain enough state to draw
+    /// until `overlay_closed`. Paint the popup's background, border and contents here.
+    fn overlay(&self, _v: &View<'_>) -> Option<El> {
+        None
+    }
+
+    /// The active overlay receives raw vertical wheel travel at `(x, y)` in its own points.
+    /// `delta` is in Windows wheel units (+120 is a notch away from the user), not rounded
+    /// to notches; `touchpad` identifies the system-direction touchpad stream. Return true
+    /// when visible state changed. The shell never sends a wheel to a closing overlay.
+    fn overlay_wheel(&mut self, _x: f32, _y: f32, _delta: f32, _touchpad: bool, _act: &mut Act<'_>) -> bool {
+        false
+    }
+
+    /// An overlay's close animation finished; its owner may release its visual snapshot now.
+    /// A widget removed from the desk is dropped instead and receives no callback.
+    fn overlay_closed(&mut self, _act: &mut Act<'_>) {}
+
+    /// Unclipped decoration drawn above a bare card's chrome in tile coordinates (e.g.
+    /// floating title pill, top badge, or audio arcs that extend past the jelly pebble's clip).
+    /// Elements that extend outside the tile's box must carry a `card:` or `hit:` key so
+    /// `SetWindowRgn` does not clip them (`r[shell.window-region]`).
+    fn tile_decor(&self, _v: &View<'_>) -> Option<El> {
+        None
+    }
+
+    /// Optional unclipped floating popup (such as a right-click context menu) drawn above an
+    /// active overlay in canvas coordinates while `v.open` is true. Must carry a `hit:` key so
+    /// `SetWindowRgn` covers it outside the overlay frame.
+    fn overlay_popup(&self, _v: &View<'_>) -> Option<El> {
+        None
+    }
+
+    /// Called once when the widget is mounted onto a live kernel link and again after every
+    /// WebSocket reconnect, so the widget can bump its connection epoch and refresh state.
+    fn on_connected(&mut self, _act: &mut Act<'_>) {}
+
+    /// Called when the kernel event broker reports a sequence gap on an event this widget
+    /// subscribes to, so the widget can re-fetch current state.
+    fn on_gap(&mut self, _event: &str, _act: &mut Act<'_>) {}
 
     /// The compact form a host's nesting zone draws, and its height; `None` when it has none
     /// (it cannot be nested).
@@ -178,6 +223,21 @@ impl<'a> View<'a> {
         crate::shell::svg_icon(self.host, markup, size, colour)
     }
 
+    /// The shell's 64 px noise grain texture and its point dimensions, for Sea Glass popups.
+    pub fn grain(&self) -> (&Pixels, (f32, f32)) {
+        (&self.host.grain, self.host.grain_size())
+    }
+
+    /// Loads an image file through Rune's off-thread `ImageCache`, or `None` in headless tests.
+    pub fn image_file(&self, path: &str, size_pt: f32) -> Option<Image> {
+        self.host.images.as_ref().map(|cache| cache.file(path, size_pt, self.host.scale))
+    }
+
+    /// Loads encoded image bytes (PNG/JPEG/WebP/etc.) through Rune's content-hashed `ImageCache`.
+    pub fn image_load(&self, bytes: Arc<[u8]>) -> Option<Image> {
+        self.host.images.as_ref().map(|cache| cache.load(bytes))
+    }
+
     /// Binds a press to this widget: `f` runs on it, if it is still on the desk.
     pub fn on<W: Widget>(&self, f: impl Fn(&mut W, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, &mut Tx) + 'static {
         let id = self.id.to_string();
@@ -191,6 +251,55 @@ impl<'a> View<'a> {
         let id = self.id.to_string();
         move |host: &mut Host, drag: &mut Drag, tx: &mut Tx| {
             host.with_widget::<W>(&id, tx, |widget, act| f(widget, drag, act));
+        }
+    }
+
+    /// Binds a secondary press with local and window coordinates to this widget. Use with
+    /// `El::on_secondary_press_local`.
+    pub fn on_secondary<W: Widget>(&self, f: impl Fn(&mut W, PointerEvent, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, PointerEvent, &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, point: PointerEvent, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, point, act));
+        }
+    }
+
+    /// Binds pointer motion with local and window coordinates. Use with
+    /// `El::on_pointer_move_local`.
+    pub fn on_pointer_move<W: Widget>(&self, f: impl Fn(&mut W, PointerEvent, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, PointerEvent, &mut Tx) + 'static {
+        self.on_secondary(f)
+    }
+
+    /// Binds enter/leave to this widget. Use with `El::on_hover_change`.
+    pub fn on_hover_change<W: Widget>(&self, f: impl Fn(&mut W, bool, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, bool, &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, inside: bool, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, inside, act));
+        }
+    }
+
+    /// Binds focus blur of a text field (`El::on_blur`) to this widget.
+    pub fn on_blur<W: Widget>(&self, f: impl Fn(&mut W, BlurCause, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, BlurCause, &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, cause: BlurCause, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, cause, act));
+        }
+    }
+
+    /// Binds a text field's key interceptor (`El::on_input_key`) to this widget.
+    pub fn on_input_key<W: Widget>(&self, f: impl Fn(&mut W, &KeyEvent, &mut Act<'_>) -> bool + 'static) -> impl Fn(&mut Host, &KeyEvent, &mut Tx) -> bool + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, event: &KeyEvent, tx: &mut Tx| {
+            let mut handled = false;
+            host.with_widget::<W>(&id, tx, |widget, act| handled = f(widget, event, act));
+            handled
+        }
+    }
+
+    /// Binds a text field's change callback (`El::on_input_change`) to this widget.
+    pub fn on_input_change<W: Widget>(&self, f: impl Fn(&mut W, &str, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, &str, &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, value: &str, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, value, act));
         }
     }
 
@@ -225,6 +334,8 @@ pub(crate) enum Op {
     Debug(String),
     Log(String),
     Open,
+    OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
+    ResizeOverlay { size: (f32, f32) },
     Close,
     Redraw,
 }
@@ -288,6 +399,19 @@ impl<'t> Act<'t> {
     /// Opens its surface (another open one folds first).
     pub fn open(&mut self) {
         self.ops.push(Op::Open);
+    }
+
+    /// Opens a separate, centered popup over the unchanged tile. `origin` is the pressed
+    /// rectangle in tile-local points; its radius is `origin_radius`. Invalid or empty
+    /// geometry is ignored. The popup uses the theme's surface radius and `motion` token.
+    pub fn open_overlay(&mut self, origin: Placement, origin_radius: f32, size: (f32, f32)) {
+        self.ops.push(Op::OpenOverlay { origin, radius: origin_radius, size });
+    }
+
+    /// Retargets this widget's open overlay to `size`, centered on the unchanged tile.
+    /// The current frame is sampled first; an interrupted resize does not jump.
+    pub fn resize_overlay(&mut self, size: (f32, f32)) {
+        self.ops.push(Op::ResizeOverlay { size });
     }
 
     /// Folds its surface.

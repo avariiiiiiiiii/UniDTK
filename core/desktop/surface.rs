@@ -22,7 +22,7 @@ use std::time::Instant;
 use rune::Tx;
 
 use crate::desk::Placement;
-use crate::motion::{Motion, EXPO_OUT, SURFACE_EXIT};
+use crate::motion::{Motion, Token, EXPO_OUT, STANDARD, SURFACE_EXIT};
 
 /// Asks for the frame after the handler that started or turned a morph. Rune runs a frame's
 /// `poll` before the input queued for it, so the poll that drives a morph sees it first on a
@@ -72,6 +72,57 @@ struct Leg {
     wash_duration: f32,
 }
 
+/// An overlay's clip is held in canvas coordinates, independently of a resizing frame.
+/// Sampling that rectangle before changing either leg preserves the visible pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverlayLeg {
+    open: bool,
+    start: Instant,
+    duration: f32,
+    from: Placement,
+    radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Resize {
+    from: Placement,
+    to: Placement,
+    start: Instant,
+    duration: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Overlay {
+    leg: OverlayLeg,
+    resize: Resize,
+}
+
+fn fraction(start: Instant, duration: f32, now: Instant) -> f32 {
+    if duration <= 0.0 { 1.0 } else { (now.saturating_duration_since(start).as_secs_f32() / duration).clamp(0.0, 1.0) }
+}
+
+fn interpolate(a: Placement, b: Placement, t: f32) -> Placement {
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Placement { x: lerp(a.x, b.x), y: lerp(a.y, b.y), w: lerp(a.w, b.w), h: lerp(a.h, b.h) }
+}
+
+fn overlay_clip(frame: Placement, visible: Placement, radius: f32) -> Clip {
+    Clip {
+        insets: [visible.y - frame.y, frame.x + frame.w - visible.x - visible.w,
+            frame.y + frame.h - visible.y - visible.h, visible.x - frame.x].map(|v| v.max(0.0)),
+        radius,
+    }
+}
+
+fn visible_rect(frame: Placement, clip: Clip) -> Placement {
+    let window = clip.window(frame);
+    Placement { x: frame.x + window.x, y: frame.y + window.y, w: window.w, h: window.h }
+}
+
+fn token_duration(motion: &Motion, token: Token) -> f32 {
+    if !motion.reduced && motion.scale <= 0.0 { 0.0 } else { motion.duration(token) }
+}
+
 /// One widget's surface, open or folding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Morph {
@@ -85,6 +136,8 @@ pub struct Morph {
     /// `calculateDuration` of this surface, in seconds.
     full: f32,
     leg: Leg,
+    /// `None` keeps the original card-as-surface morph unchanged.
+    overlay: Option<Overlay>,
 }
 
 /// Where a morph is at one instant.
@@ -112,10 +165,60 @@ impl Morph {
             target_radius,
             full,
             leg: Leg { open: false, start: now, duration: 0.0, from: Clip { insets: [0.0; 4], radius: 0.0 }, wash_from: 0.0, wash_delay: 0.0, wash_duration: 0.0 },
+            overlay: None,
         };
         morph.leg.from = morph.closed();
         morph.reopen(now);
         morph
+    }
+
+    /// An independent popup from a tile-local zone translated to canvas coordinates.
+    /// Unlike a container morph, it leaves the card in place and uses the motion token.
+    pub fn open_overlay(id: &str, motion: &Motion, frame: Placement, origin: Placement, origin_radius: f32, target_radius: f32, now: Instant) -> Morph {
+        let mut morph = Self::open(id, motion, frame, origin, origin_radius, target_radius, now);
+        morph.full = token_duration(motion, Token::Motion);
+        morph.origin_radius = origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0);
+        morph.target_radius = target_radius.min(frame.w.min(frame.h) / 2.0).max(0.0);
+        morph.overlay = Some(Overlay {
+            resize: Resize { from: frame, to: frame, start: now, duration: 0.0 },
+            leg: OverlayLeg { open: true, start: now, duration: morph.full, from: origin, radius: morph.origin_radius },
+        });
+        morph
+    }
+
+    pub fn is_overlay(&self) -> bool { self.overlay.is_some() }
+
+    /// The current frame; a container's frame never moves.
+    pub fn frame_at(&self, now: Instant) -> Placement {
+        self.overlay.map_or(self.frame, |overlay| {
+            let resize = overlay.resize;
+            interpolate(resize.from, resize.to, STANDARD.eval(fraction(resize.start, resize.duration, now)))
+        })
+    }
+
+    /// Retarget an open popup from its current rectangle, on `layout`/`standard`.
+    pub fn resize_overlay(&mut self, frame: Placement, motion: &Motion, now: Instant) {
+        let from = self.frame_at(now);
+        if let Some(overlay) = &mut self.overlay {
+            if !overlay.leg.open { return; }
+            overlay.resize = Resize { from, to: frame, start: now, duration: token_duration(motion, Token::Layout) };
+            self.frame = frame;
+        }
+    }
+
+    /// Reopen a closing popup without a visual jump, even if its size or origin changed.
+    pub fn reopen_overlay(&mut self, frame: Placement, origin: Placement, origin_radius: f32, motion: &Motion, now: Instant) {
+        let current_frame = self.frame_at(now);
+        let pose = self.pose(now);
+        let from = visible_rect(current_frame, pose.clip);
+        self.tile = origin;
+        self.origin_radius = origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0);
+        self.full = token_duration(motion, Token::Motion);
+        if let Some(overlay) = &mut self.overlay {
+            overlay.leg = OverlayLeg { open: true, start: now, duration: self.full, from, radius: pose.clip.radius };
+            overlay.resize = Resize { from: current_frame, to: frame, start: now, duration: token_duration(motion, Token::Layout) };
+            self.frame = frame;
+        }
     }
 
     /// The clip at the tile.
@@ -132,7 +235,7 @@ impl Morph {
     }
 
     pub fn is_open(&self) -> bool {
-        self.leg.open
+        self.overlay.map_or(self.leg.open, |overlay| overlay.leg.open)
     }
 
     /// An open (again) from where the clip is now: the full `calculateDuration`, as the page
@@ -152,6 +255,22 @@ impl Morph {
 
     /// A close from where the clip is now.
     pub fn close(&mut self, now: Instant) {
+        if self.overlay.is_some() {
+            let frame = self.frame_at(now);
+            let pose = self.pose(now);
+            let from = visible_rect(frame, pose.clip);
+            let end = overlay_clip(frame, self.tile, self.origin_radius);
+            let full_distance = end.length();
+            let remaining = if full_distance > 0.0 {
+                (Clip { insets: std::array::from_fn(|i| end.insets[i] - pose.clip.insets[i]), radius: 0.0 }.length() / full_distance).clamp(0.0, 1.0)
+            } else { 1.0 };
+            let duration = ((self.full * 0.65 * remaining.sqrt()) * 1000.0).round() / 1000.0;
+            let overlay = self.overlay.as_mut().unwrap();
+            overlay.resize = Resize { from: frame, to: frame, start: now, duration: 0.0 };
+            overlay.leg = OverlayLeg { open: false, start: now, duration, from, radius: pose.clip.radius };
+            self.frame = frame;
+            return;
+        }
         let pose = self.pose(now);
         let end = self.closed();
         let full_distance = end.length();
@@ -174,6 +293,29 @@ impl Morph {
 
     /// The pose at `now`.
     pub fn pose(&self, now: Instant) -> Pose {
+        if let Some(overlay) = self.overlay {
+            let frame = self.frame_at(now);
+            let leg = overlay.leg;
+            let t = fraction(leg.start, leg.duration, now);
+            let (rect, radius) = if leg.open {
+                let e = EXPO_OUT.eval(t);
+                (interpolate(leg.from, frame, e), leg.radius + (self.target_radius - leg.radius) * e)
+            } else {
+                let e = SURFACE_EXIT.eval(t);
+                let middle = interpolate(leg.from, self.tile, 0.85);
+                if e <= 0.8 {
+                    let p = e / 0.8;
+                    (interpolate(leg.from, middle, p), leg.radius + (self.origin_radius - leg.radius) * p)
+                } else {
+                    (interpolate(middle, self.tile, (e - 0.8) / 0.2), self.origin_radius)
+                }
+            };
+            let clip = overlay_clip(frame, rect, radius);
+            let closed = overlay_clip(frame, self.tile, self.origin_radius).length();
+            let progress = if closed > 0.0 { 1.0 - (clip.length() / closed).clamp(0.0, 1.0) } else if leg.open { 1.0 } else { 0.0 };
+            let done = t >= 1.0 && fraction(overlay.resize.start, overlay.resize.duration, now) >= 1.0;
+            return Pose { clip, progress, wash: 0.0, done, open: leg.open };
+        }
         let leg = self.leg;
         let elapsed = now.saturating_duration_since(leg.start).as_secs_f32();
         let t = if leg.duration > 0.0 { (elapsed / leg.duration).clamp(0.0, 1.0) } else { 1.0 };
@@ -310,5 +452,40 @@ mod tests {
         assert!(morph.leg.duration < morph.full * 0.65);
         morph.reopen(early);
         assert_eq!(morph.pose(early).clip, before.clip);
+    }
+
+    #[test]
+    fn an_overlay_opens_from_a_zone_resizes_on_layout_and_reverses_smoothly() {
+        let now = Instant::now();
+        let frame = place(445.0, 205.0, 320.0, 330.0);
+        let zone = place(560.0, 260.0, 90.0, 62.0);
+        let mut morph = Morph::open_overlay("mp3-player", &motion(), frame, zone, 75.0, 24.0, now);
+        assert!(morph.is_overlay() && morph.is_open());
+        let start = morph.pose(now);
+        assert_eq!(start.clip.window(frame), place(115.0, 55.0, 90.0, 62.0));
+        assert_eq!(start.clip.radius, 31.0, "origin radius clamps to half the zone's shorter edge");
+
+        let opened = now + std::time::Duration::from_millis(500);
+        let end = morph.pose(opened);
+        assert!(end.done && end.clip.insets == [0.0; 4] && (end.clip.radius - 24.0).abs() < 1e-4);
+
+        let graph = place(415.0, 102.0, 380.0, 536.0);
+        morph.resize_overlay(graph, &motion(), opened);
+        let mid_resize = opened + std::time::Duration::from_millis(120);
+        let mid_frame = morph.frame_at(mid_resize);
+        assert!(mid_frame.w > 320.0 && mid_frame.w < 380.0 && mid_frame.h > 330.0 && mid_frame.h < 536.0);
+
+        let before_close = visible_rect(mid_frame, morph.pose(mid_resize).clip);
+        morph.close(mid_resize);
+        assert!(!morph.is_open());
+        let at_close = visible_rect(morph.frame_at(mid_resize), morph.pose(mid_resize).clip);
+        assert!((at_close.w - before_close.w).abs() < 0.5 && (at_close.h - before_close.h).abs() < 0.5, "close starts from visible rect without jumping");
+
+        let partial_close = mid_resize + std::time::Duration::from_millis(40);
+        let before_reopen = visible_rect(morph.frame_at(partial_close), morph.pose(partial_close).clip);
+        morph.reopen_overlay(frame, zone, 75.0, &motion(), partial_close);
+        assert!(morph.is_open());
+        let at_reopen = visible_rect(morph.frame_at(partial_close), morph.pose(partial_close).clip);
+        assert!((at_reopen.w - before_reopen.w).abs() < 0.5 && (at_reopen.h - before_reopen.h).abs() < 0.5, "reopen preserves visible rect");
     }
 }

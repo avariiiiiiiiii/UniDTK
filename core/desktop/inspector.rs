@@ -49,6 +49,12 @@ pub struct Inspector {
     /// Finite diagnostic repaint probe; observed without asking the UI for its state.
     pub(crate) probe_active: AtomicBool,
     pub(crate) probe_ticks: AtomicU64,
+    /// Changes whenever the active surface changes. A wheel queued for a dismissed popup
+    /// must not act on a newer one which happens to occupy the same coordinates.
+    pub surface_epoch: AtomicU64,
+    /// Mirrors `Host::window_shown` for cross-thread event gating (`audio-bands` never wakes
+    /// the UI thread while the desk is covered or hidden).
+    pub window_shown: AtomicBool,
     /// When a tool last read the element tree (ms since start, 0 never), and whether commits
     /// went by since without the tree being made (`tree_in_use`).
     pub tree_read_ms: AtomicU64,
@@ -83,8 +89,10 @@ impl Inspector {
     pub fn new_in(data_dir: PathBuf) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             snapshot: Mutex::new(Snapshot::default()), hwnd: AtomicIsize::new(0),
-            input_count: AtomicU64::new(0), tree_seq: AtomicU64::new(0), window: Mutex::new(None),
+            input_count: AtomicU64::new(0), tree_seq: AtomicU64::new(0),
             probe_active: AtomicBool::new(false), probe_ticks: AtomicU64::new(0),
+            surface_epoch: AtomicU64::new(0), window_shown: AtomicBool::new(true),
+            window: Mutex::new(None),
             tree_read_ms: AtomicU64::new(0), tree_stale: std::sync::atomic::AtomicBool::new(true), app: Mutex::new(None),
             stopping: AtomicBool::new(false), failure: Mutex::new(None), outbox: Mutex::new(None), wants_keyboard: AtomicBool::new(false),
             data_dir,
