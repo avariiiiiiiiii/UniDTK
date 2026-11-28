@@ -229,7 +229,7 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
     let (w, h) = (v.tile.w, v.tile.h);
     let side = w.min(h);
     let unit = (side / 100.0).max(0.5);
-    let pad = (side * 0.09).ceil();
+    let pad = (side * 0.10).ceil();
     let (box_w, box_h) = (w + 2.0 * pad, h + 2.0 * pad);
     let (cx, cy) = (box_w / 2.0, box_h / 2.0);
     let arc_r = ARC_RADIUS * unit;
@@ -239,18 +239,25 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
 
     // 3 audio-reactive arcs: opaque color inside `Shape` so stroke joints never double-blend;
     // opacity and scale update directly through `Live<f32>` without rebuilding `view()`.
+    // A single static, unscaled `card:` wrapper covers the maximum 1.09x arc extent so
+    // `live_scale` never changes the keyed region or triggers Win32 `SetWindowRgn` per frame.
+    let mut arcs_box = el()
+        .key(format!("card:mp3-arcs:{}", v.id))
+        .absolute(-pad, -pad)
+        .size(box_w, box_h);
     for (i, &(start, end)) in ARCS.iter().enumerate() {
         let pts = arc_points(cx, cy, arc_r, start, end, 28);
         let arc_shape = Shape::new().stroke_with(pts, false, stroke_w, LineCap::Round, v.ink);
-        decor = decor.child(
-            el().key(format!("card:mp3-arc-{i}:{}", v.id))
-                .absolute(-pad, -pad)
+        arcs_box = arcs_box.child(
+            el().key(format!("mp3-arc-{i}:{}", v.id))
+                .absolute(0.0, 0.0)
                 .size(box_w, box_h)
                 .shape(arc_shape)
                 .live_scale(&player.arc_scale[i])
                 .live_opacity(&player.arc_opacity[i]),
         );
     }
+    decor = decor.child(arcs_box);
 
     // Floating title / volume pill (`bottom: -32px`, `max-width: 170px`).
     let title_text = if let Some(vol) = player.active_volume_toast() {

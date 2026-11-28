@@ -687,7 +687,7 @@ pub fn view(
     // Hint text at bottom-left.
     container = container.child(
         el().absolute(8.0, GRAPH_CANVAS_H - 18.0).max_w(w - 16.0).child(
-            text("Перетаскивание — сдвиг • колесо — масштаб • клик — воспроизведение")
+            text("Тянуть — сдвиг • колесо — зум • клик — трек")
                 .font(mono_style)
                 .color(theme.fg.alpha(0.3))
                 .single_line()

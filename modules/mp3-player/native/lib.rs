@@ -197,6 +197,27 @@ impl Player {
         }
     }
 
+    fn apply_audio_bands(&mut self, payload: &Value, now: Instant) {
+        let bass = payload["bass"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let mid = payload["mid"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let treble = payload["treble"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let silent = bass <= 1e-4 && mid <= 1e-4 && treble <= 1e-4;
+        if silent && !self.playback.playing() {
+            // End-of-audio silence frame from loopback: drop the 900 ms hold right away
+            // so the arcs decay cleanly to rest instead of breathing in silence.
+            self.last_bands = None;
+            if self.arc_energy > 0.0 {
+                self.step_arcs(now);
+            }
+            return;
+        }
+        self.last_bands = Some(([bass, mid, treble], now));
+        if now.saturating_duration_since(self.last_arc_step).as_secs_f64() * 1000.0 >= ARC_FRAME_MS * 0.85 {
+            // Updates Live<f32> handles directly: zero view rebuild / zero Taffy layout!
+            self.step_arcs(now);
+        }
+    }
+
     fn fetch_status(&mut self, act: &mut Act<'_>) {
         self.last_status_sync = Instant::now();
         let req = self.playback.status_request();
@@ -501,16 +522,8 @@ impl Widget for Player {
         let now = Instant::now();
         match name {
             "audio-bands" => {
-                if snapshot {
-                    return;
-                }
-                let bass = payload["bass"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-                let mid = payload["mid"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-                let treble = payload["treble"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-                self.last_bands = Some(([bass, mid, treble], now));
-                if now.saturating_duration_since(self.last_arc_step).as_secs_f64() * 1000.0 >= ARC_FRAME_MS * 0.85 {
-                    // Updates Live<f32> handles directly: zero view rebuild / zero Taffy layout!
-                    self.step_arcs(now);
+                if !snapshot {
+                    self.apply_audio_bands(payload, now);
                 }
             }
             "player-state" => {
@@ -727,5 +740,36 @@ impl Widget for Player {
         }
 
         redraw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn silent_audio_bands_while_stopped_do_not_hold_wake() {
+        let mut player = Player::new();
+        let local = LocalTime::now();
+        let t0 = Instant::now();
+        assert!(player.wake(&local).is_none());
+
+        // Active audio sample wakes the decay/step schedule.
+        player.apply_audio_bands(&json!({ "bass": 0.6, "mid": 0.5, "treble": 0.4 }), t0 + Duration::from_millis(50));
+        assert!(player.last_bands.is_some());
+        assert!(player.wake(&local).is_some());
+
+        // Silent end-of-stream frame while stopped clears the 900 ms hold immediately.
+        player.apply_audio_bands(&json!({ "bass": 0.0, "mid": 0.0, "treble": 0.0 }), t0 + Duration::from_millis(100));
+        assert!(player.last_bands.is_none());
+        // After stepping decay to rest, wake returns None.
+        let mut t = t0 + Duration::from_millis(140);
+        for _ in 0..40 {
+            player.step_arcs(t);
+            t += Duration::from_millis(33);
+        }
+        assert_eq!(player.arc_energy, 0.0);
+        assert!(player.wake(&local).is_none());
     }
 }

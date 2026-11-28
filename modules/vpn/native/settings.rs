@@ -292,9 +292,9 @@ impl Settings for VpnPane {
             );
         // Each subscription's state: what its provider said, how many servers it gave, and
         // the device id this machine sends it.
-        let mut states = col().gap(6.0).py(10.0)
+        let mut states = col().w_full().gap(6.0).py(10.0)
             .child(row().w_full().items_center().justify_between()
-                .child(controls::field_label(look, "Состояние подписок", ""))
+                .child(text("Состояние подписок").font(look.font(12.0, 400.0)).color(look.fg.alpha(0.78)).single_line())
                 .child(controls::small_button(look, "hit:vpn-refresh".into(), if self.refreshing { "…" } else { "Обновить" }, ButtonKind::Normal, view.on(Self::refresh))));
         if self.groups.is_empty() {
             states = states.child(text("Подписок нет: добавьте ссылку выше.").font(look.font(12.0, 400.0)).color(look.fg.alpha(0.6)).wrap());
