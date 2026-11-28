@@ -46,19 +46,54 @@ impl Sight {
     }
 }
 
+pub(super) fn is_effectively_covered(life: Life, ignore_cover: bool) -> bool {
+    if !ignore_cover {
+        return life.covered();
+    }
+    match life {
+        Life::Shown { sight: Sight::Covered(bits) } => (bits.get() & (Cover::Surface as u8)) != 0,
+        _ => false,
+    }
+}
+
+pub(super) fn is_effectively_uncovered(life: Life, ignore_cover: bool) -> bool {
+    if !ignore_cover {
+        return life.uncovered();
+    }
+    life.shown() && !is_effectively_covered(life, true)
+}
+
 impl<S: 'static> Host<S> {
+    /// Whether occlusion currently suppresses drawing. When `ignore_cover` is set (bounded
+    /// diagnostic probe), OS window coverage (`Windows`/`System`) is ignored while a GPU
+    /// drawable refusal (`Surface`) still backs off.
+    pub(super) fn effective_covered(&self) -> bool {
+        is_effectively_covered(self.life, self.ignore_cover)
+    }
+
+    /// Shown and effectively uncovered for presentation and live updates.
+    pub(super) fn effective_uncovered(&self) -> bool {
+        is_effectively_uncovered(self.life, self.ignore_cover)
+    }
+
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed
     /// meanwhile (guarantee 8).
     pub(super) fn set_cover(&mut self, cover: Cover, on: bool) {
+        let was = self.effective_covered();
+        let _ = self.life.cover(cover, on);
+        let now_covered = self.effective_covered();
+        let now_uncovered = self.effective_uncovered();
         let Some(l) = self.win.as_mut() else { return };
+        if was == now_covered && self.ignore_cover {
+            return;
+        }
         #[cfg(target_os = "macos")]
         { l.native.prime.stop(); }
-        let was = self.life.cover(cover, on);
         l.backoff_step(BackoffEvent::Uncovered);
         l.presented = None;
-        self.rt.set_live_visible(self.life.uncovered() && !l.minimized());
-        if self.life.covered() {
+        self.rt.set_live_visible(now_uncovered && !l.minimized());
+        if now_covered {
             self.secure_input.set(false);
             l.stop_pacing();
             self.rt.cancel_timer_frame();
@@ -75,5 +110,36 @@ impl<S: 'static> Host<S> {
         } else if self.rt.stale() {
             l.request_redraw();
         }
+    }
+
+    /// Toggles the temporary occlusion override without losing the underlying OS cover state.
+    pub(super) fn set_ignore_cover(&mut self, on: bool) {
+        if self.ignore_cover == on {
+            return;
+        }
+        let was = self.effective_covered();
+        self.ignore_cover = on;
+        let now_covered = self.effective_covered();
+        let now_uncovered = self.effective_uncovered();
+        if was == now_covered {
+            return;
+        }
+        if now_covered {
+            self.land_frame();
+        }
+        let Some(l) = self.win.as_mut() else { return };
+        l.backoff_step(BackoffEvent::Uncovered);
+        l.presented = None;
+        self.rt.set_live_visible(now_uncovered && !l.minimized());
+        if now_covered {
+            self.secure_input.set(false);
+            l.stop_pacing();
+            self.rt.cancel_timer_frame();
+            self.idle = true;
+            return;
+        }
+        sync_chrome(&mut self.rt, l, self.chrome, self.titlebar);
+        self.rt.settle_all();
+        l.request_redraw();
     }
 }

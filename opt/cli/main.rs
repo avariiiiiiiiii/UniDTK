@@ -1363,7 +1363,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "gui", "args": "[--json] [--force] [--host] <step>...", "desc": "Drive the page in one CDP session: js:<expr> | click:<target> | type:<target>:<text> | press:<key> | tree | wait:<ms>" },
                 { "name": "shot", "args": "[path] [--json] [-q] [--host]", "desc": "Capture screenshot via CDP, saves to Pictures/Screenshots by default" },
                 { "name": "cdp-list", "desc": "List active CDP pages and targets" },
-                { "name": "host", "args": "[run|ping|tree|frames|bench [seconds]|shot [path]|hit <x> <y>|click <x> <y> [--force]|quit]", "desc": "Inspect and drive the native desktop host (unidtk-desktop) through its inspector door" },
+                { "name": "host", "args": "[run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|quit]", "desc": "Inspect and drive the native desktop host (unidtk-desktop) through its inspector door" },
                 { "name": "autostart", "args": "[status|enable|disable]", "desc": "Manage the logon autostart task (UniDTK)" },
                 { "name": "tasks", "args": "[status|register [name]|unregister <name>|cleanup-old]", "desc": "Manage Windows Task Scheduler tasks" },
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
@@ -4026,7 +4026,7 @@ USAGE:
   udtk logs [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]
   udtk gui [--json] [--force] [--host] <step>...   # js:<expr> | click:<target> | type:<target>:<text> | press:<key> | tree | wait:<ms>
   udtk shot [path] [--json] [-q] [--host]
-  udtk host [run|ping|tree|frames|bench [seconds]|shot [path]|hit <x> <y>|click <x> <y> [--force]|quit]
+  udtk host [run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|quit]
   udtk doctor --host [-ping|-simulate]
   udtk help [--json]
   udtk cdp-list

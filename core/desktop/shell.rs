@@ -65,6 +65,8 @@ pub struct Host {
     pub(crate) window_shown: bool,
     /// Present only during the bounded, explicitly requested redraw measurement.
     pub(crate) redraw_probe: Option<crate::redraw_probe::RedrawProbe>,
+    /// Whether the active redraw probe temporarily overrides OS window occlusion (`bench --force`).
+    pub(crate) probe_forced: bool,
     /// The latest desk received from the kernel, or the startup fallback.
     pub(crate) layout: Option<Layout>,
     /// Until the layout and both lists are available, or the one startup deadline passes.
@@ -154,6 +156,7 @@ impl Host {
             widgets: BTreeMap::new(),
             window_shown: true,
             redraw_probe: None,
+            probe_forced: false,
             sticky: HashMap::new(),
             wheel_carry: HashMap::new(),
             next_gen: 1,
@@ -921,29 +924,48 @@ impl Host {
         self.window_shown = shown;
         self.inspector.window_shown.store(shown, Ordering::Release);
         if let Ok(Some(outbox)) = self.inspector.outbox.lock().map(|g| g.clone()) {
-            outbox.set_subscription("audio-bands", shown);
+            outbox.set_subscription("audio-bands", shown && !self.probe_forced);
         }
         if shown {
             tx.wake_at(tx.clock());
-        } else {
-            // A probe must never keep a covered desk awake. It is not resumed automatically.
+        } else if !self.probe_forced {
+            // An unforced probe must never keep a covered desk awake. It is not resumed automatically.
             self.stop_redraw_probe();
         }
     }
 
-    pub(crate) fn start_redraw_probe(&mut self, seconds: u64) -> Result<(), String> {
-        if !self.window_shown { return Err("the desk is covered or hidden".into()); }
+    pub(crate) fn start_redraw_probe(&mut self, seconds: u64, forced: bool) -> Result<(), String> {
+        if !forced && !self.window_shown { return Err("the desk is covered or hidden".into()); }
         if self.redraw_probe.is_some() { return Err("a redraw probe is already running".into()); }
         let probe = crate::redraw_probe::RedrawProbe::new(Instant::now(), seconds).map_err(str::to_string)?;
         self.inspector.probe_ticks.store(0, Ordering::Relaxed);
         self.redraw_probe = Some(probe);
+        self.probe_forced = forced;
         self.inspector.probe_active.store(true, Ordering::Release);
+        if forced {
+            if let Ok(Some(outbox)) = self.inspector.outbox.lock().map(|g| g.clone()) {
+                outbox.set_subscription("audio-bands", false);
+            }
+            if let Some(window) = self.inspector.window.lock().ok().and_then(|g| g.clone()) {
+                window.set_ignore_cover(true);
+            }
+        }
         Ok(())
     }
 
     pub(crate) fn stop_redraw_probe(&mut self) -> bool {
         let stopped = self.redraw_probe.take().is_some();
+        let was_forced = std::mem::take(&mut self.probe_forced);
         self.inspector.probe_active.store(false, Ordering::Release);
+        if was_forced {
+            if let Some(window) = self.inspector.window.lock().ok().and_then(|g| g.clone()) {
+                window.set_ignore_cover(false);
+                window.recheck_occlusion();
+            }
+            if let Ok(Some(outbox)) = self.inspector.outbox.lock().map(|g| g.clone()) {
+                outbox.set_subscription("audio-bands", self.window_shown);
+            }
+        }
         stopped
     }
 
@@ -1736,8 +1758,9 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     let at = |instant: Instant, until: Instant, tx: &Tx| tx.clock() + until.saturating_duration_since(instant).as_secs_f64();
 
     // r[shell.wake-schedule]: this is a finite diagnostic, disabled unless requested through
-    // the authenticated inspector. A hidden desk cancels it rather than scheduling a wake.
-    if state.window_shown {
+    // the authenticated inspector. An unforced probe cancels when hidden; a `--force` probe
+    // runs bounded behind covering windows and restores occlusion immediately on expiry.
+    if state.window_shown || state.probe_forced {
         if let Some(probe) = &mut state.redraw_probe {
             match probe.advance(instant) {
                 Some(tick) => {
@@ -1948,16 +1971,34 @@ mod redraw_tests {
         let mut tx = Tx::default();
         assert!(host.redraw_probe.is_none());
         assert!(!host.inspector.probe_active.load(Ordering::Acquire));
-        host.start_redraw_probe(30).unwrap();
+        host.start_redraw_probe(30, false).unwrap();
         assert!(host.inspector.probe_active.load(Ordering::Acquire));
-        assert!(host.start_redraw_probe(30).is_err());
+        assert!(host.start_redraw_probe(30, false).is_err());
         host.set_window_shown(false, &mut tx);
         assert!(host.redraw_probe.is_none());
         assert!(!host.inspector.probe_active.load(Ordering::Acquire));
-        assert!(host.start_redraw_probe(30).is_err());
+        assert!(host.start_redraw_probe(30, false).is_err());
         host.set_window_shown(true, &mut tx);
         assert!(host.redraw_probe.is_none(), "showing the desk must not silently restart a probe");
         assert!(host.inspector.window_shown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn forced_redraw_probe_runs_while_covered_and_restores_on_stop() {
+        let mut host = Host::new(crate::inspector::Inspector::new().unwrap(), None, (800.0, 600.0), 1.0, Default::default(), TYPES);
+        let mut tx = Tx::default();
+        host.set_window_shown(false, &mut tx);
+        assert!(host.start_redraw_probe(30, false).is_err());
+        host.start_redraw_probe(30, true).unwrap();
+        assert!(host.probe_forced);
+        assert!(host.inspector.probe_active.load(Ordering::Acquire));
+        // Concurrent cover notifications must not abort an active forced probe.
+        host.set_window_shown(false, &mut tx);
+        assert!(host.redraw_probe.is_some());
+        assert!(host.probe_forced);
+        assert!(host.stop_redraw_probe());
+        assert!(!host.probe_forced);
+        assert!(!host.inspector.probe_active.load(Ordering::Acquire));
     }
 
     #[test]

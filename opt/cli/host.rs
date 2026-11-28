@@ -16,13 +16,8 @@ pub fn host_cmd(args: &[String]) -> Result<String, String> {
         "run" => return run(),
         "ping" | "tree" | "frames" => request(json!({ "cmd": sub }))?,
         "bench" => {
-            if args.len() > 3 { return Err("usage: udtk host bench [0..300 seconds]".into()); }
-            let seconds = match args.get(2) {
-                Some(value) => value.parse::<u64>().ok().filter(|n| *n <= protocol::MAX_PROBE_SECONDS)
-                    .ok_or("bench seconds must be an integer from 0 to 300")?,
-                None => 60,
-            };
-            request_with_token(json!({ "cmd": "bench", "args": { "seconds": seconds } }))?
+            let (seconds, forced) = parse_bench_args(&args[2..])?;
+            request_with_token(json!({ "cmd": "bench", "args": { "seconds": seconds, "force": forced } }))?
         }
         "shot" => return shot(&[vec!["shot".to_string()], args.iter().skip(2).cloned().collect()].concat()),
         "click" | "hit" => {
@@ -36,9 +31,28 @@ pub fn host_cmd(args: &[String]) -> Result<String, String> {
         }
         "quit" => quit()?,
         "desk" => desk(&args[2..])?,
-        _ => return Err("usage: udtk host [run|ping|tree|frames|bench [seconds]|shot [path]|hit <x> <y>|click <x> <y> [--force]|desk <id> <field>=<value>...|quit]".into()),
+        _ => return Err("usage: udtk host [run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|desk <id> <field>=<value>...|quit]".into()),
     };
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
+}
+
+fn parse_bench_args(args: &[String]) -> Result<(u64, bool), String> {
+    let mut seconds: Option<u64> = None;
+    let mut forced = false;
+    for arg in args {
+        if arg == "--force" {
+            forced = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("usage: udtk host bench [0..300 seconds] [--force] (unknown option: {arg})"));
+        } else if seconds.is_some() {
+            return Err("usage: udtk host bench [0..300 seconds] [--force]".into());
+        } else {
+            let parsed = arg.parse::<u64>().ok().filter(|n| *n <= protocol::MAX_PROBE_SECONDS)
+                .ok_or("bench seconds must be an integer from 0 to 300")?;
+            seconds = Some(parsed);
+        }
+    }
+    Ok((seconds.unwrap_or(60), forced))
 }
 
 fn run() -> Result<String, String> {
@@ -532,5 +546,18 @@ mod tests {
         assert!(mode_err.contains("bogus"), "expected unknown mode error, got: {mode_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_args_support_optional_seconds_and_force_in_any_order() {
+        let s = |list: &[&str]| list.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_bench_args(&s(&[])).unwrap(), (60, false));
+        assert_eq!(parse_bench_args(&s(&["--force"])).unwrap(), (60, true));
+        assert_eq!(parse_bench_args(&s(&["90"])).unwrap(), (90, false));
+        assert_eq!(parse_bench_args(&s(&["90", "--force"])).unwrap(), (90, true));
+        assert_eq!(parse_bench_args(&s(&["--force", "0"])).unwrap(), (0, true));
+        assert!(parse_bench_args(&s(&["301"])).is_err());
+        assert!(parse_bench_args(&s(&["90", "30"])).is_err());
+        assert!(parse_bench_args(&s(&["--unknown"])).is_err());
     }
 }

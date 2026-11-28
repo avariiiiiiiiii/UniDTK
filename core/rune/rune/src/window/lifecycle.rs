@@ -224,7 +224,7 @@ impl<S: 'static> Host<S> {
         let framed = match self.win.as_ref().filter(|_| drain_frame(launcher, visible, shown, changed, quiet)) {
             None => false,
             Some(_) if launcher && !visible => self.refresh_hidden(),
-            Some(w) if (!launcher && self.life.covered()) || w.minimized() => {
+            Some(w) if (!launcher && self.effective_covered()) || w.minimized() => {
                 self.covered_frame();
                 self.shell(event_loop);
                 true
@@ -307,7 +307,7 @@ impl<S: 'static> Host<S> {
                 self.file_dialog.cancel(&mut self.rt);
                 return;
             }
-            let paints = self.shown_win().is_some_and(|w| !self.life.covered() && !w.minimized());
+            let paints = self.shown_win().is_some_and(|w| !self.effective_covered() && !w.minimized());
             // A painting macOS window moves its frame over its next frames (`redraw`).
             if self.rt.window_frame.is_some() && !(paints && cfg!(target_os = "macos")) {
                 self.take_frame_request(self.frame_secs(Instant::now()), false);

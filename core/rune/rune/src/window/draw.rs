@@ -67,7 +67,7 @@ impl<S: 'static> Host<S> {
         let launcher = self.launcher();
         let Some(l) = self.win.as_ref() else { return };
         let hidden = launcher && !self.life.shown();
-        let covered = (!launcher && !self.life.uncovered()) || l.minimized();
+        let covered = (!launcher && !self.effective_uncovered()) || l.minimized();
         if covered { return self.covered_frame(); }
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.

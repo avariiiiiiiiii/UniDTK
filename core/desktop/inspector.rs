@@ -409,6 +409,7 @@ impl Inspector {
     fn bench(&self, hwnd: isize, args: &Value) -> Result<Value, String> {
         let seconds = args["seconds"].as_u64().filter(|s| *s <= protocol::MAX_PROBE_SECONDS)
             .ok_or_else(|| format!("bench seconds must be an integer from 0 to {}", protocol::MAX_PROBE_SECONDS))?;
+        let force = args["force"].as_bool().unwrap_or(false);
         let app = self.app.lock().map_err(|e| e.to_string())?.clone().ok_or("host UI is not ready")?;
         let (send, recv) = std::sync::mpsc::channel();
         let deadline = Instant::now() + Duration::from_millis(1250);
@@ -416,20 +417,22 @@ impl Inspector {
             if Instant::now() >= deadline { return false; }
             let started = if seconds == 0 {
                 Ok(false)
+            } else if force {
+                state.start_redraw_probe(seconds, true).map(|()| true)
             } else if !state.window_shown {
-                Err("the desk is covered or hidden".to_string())
+                Err("the desk is covered or hidden (pass --force to run behind covering windows)".to_string())
             } else {
                 // The marker lies inside the menu button; refuse a measurement if that
                 // particular point is covered, even when some other part of the desk is seen.
                 let scale = crate::desktop_host::window_scale(hwnd);
                 let hit = crate::desktop_host::takes_point(hwnd, ((state.canvas.0 - 31.0) as f64 * scale).round() as i32, (23.0 * scale).round() as i32);
                 if hit["in_region"] != true || hit["on_screen_is_host"] != true {
-                    Err("the probe marker is covered; show the desktop first".to_string())
+                    Err("the probe marker is covered; show the desktop first or pass --force".to_string())
                 } else {
-                    state.start_redraw_probe(seconds).map(|()| true)
+                    state.start_redraw_probe(seconds, false).map(|()| true)
                 }
             };
-            let reply = started.as_ref().map(|running| json!({ "active": running, "seconds": seconds, "hz": 30 })).map_err(Clone::clone);
+            let reply = started.as_ref().map(|running| json!({ "active": running, "seconds": seconds, "hz": 30, "forced": force && *running })).map_err(Clone::clone);
             if send.send(reply).is_err() {
                 // If the client went away before acknowledgement, undo a start immediately.
                 if matches!(started, Ok(true)) { state.stop_redraw_probe(); }

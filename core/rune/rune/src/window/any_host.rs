@@ -79,7 +79,7 @@ impl<S: 'static> Host<S> {
     /// window whose paint the system keeps putting off behind another's paints now (`Redraw`).
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         let Some(w) = &self.win else { return };
-        let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
+        let paints = cfg!(target_os = "windows") && self.effective_uncovered() && !w.minimized();
         let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
         w.redraw.set(next);
         match effect {
@@ -200,7 +200,7 @@ impl<S: 'static> Host<S> {
                 self.shell(event_loop);
                 if changed && launcher { self.refresh_hidden(); }
             // A redraw while the window backs off would draw nothing and leave the timer due.
-            } else if self.win.as_ref().is_some_and(|w| (launcher || self.life.uncovered()) && !w.minimized()
+            } else if self.win.as_ref().is_some_and(|w| (launcher || self.effective_uncovered()) && !w.minimized()
                 && !w.backing_off(Instant::now())) {
                 let now = Instant::now();
                 // A frame the due timer asked for that the window never drew (a Wayland surface

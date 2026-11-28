@@ -113,7 +113,7 @@ impl<S: 'static> Host<S> {
             queued = self.rt.drag_files_to(Some(at));
         }
         if !queued { return; }
-        if !self.life.covered() && !l.minimized() { l.request_redraw(); } else {
+        if !self.effective_covered() && !l.minimized() { l.request_redraw(); } else {
             self.covered_frame();
             self.shell(event_loop);
         }
@@ -134,7 +134,7 @@ impl<S: 'static> Host<S> {
                 }
             }
             WakeEvent::Live(_) => {
-                if self.rt.live_pending() && let Some(w) = self.win.as_ref().filter(|_| self.life.uncovered()) {
+                if self.rt.live_pending() && let Some(w) = self.win.as_ref().filter(|_| self.effective_uncovered()) {
                     w.request_redraw();
                 }
             }
@@ -154,8 +154,11 @@ impl<S: 'static> Host<S> {
             }
             WakeEvent::A11y(_) => self.a11y_receive(),
             WakeEvent::Covered(_, covered) => {
-                if covered { self.land_frame(); }
+                if covered && !self.ignore_cover { self.land_frame(); }
                 self.set_cover(Cover::Windows, covered);
+            }
+            WakeEvent::IgnoreCover(_, ignore) => {
+                self.set_ignore_cover(ignore);
             }
             WakeEvent::InjectKey(_, key) => {
                 self.inject_key(key);
@@ -186,7 +189,7 @@ impl<S: 'static> Host<S> {
 
     fn request_input_step(&mut self) {
         if let Some(l) = &self.win {
-            if !self.life.covered() && !l.minimized() {
+            if !self.effective_covered() && !l.minimized() {
                 l.request_redraw();
             } else {
                 self.covered_frame();
@@ -430,7 +433,8 @@ impl<S: 'static> Host<S> {
             WindowEvent::Resized(size) => {
                 sync_chrome(rt, l, chrome, titlebar);
                 let was_live = rt.live_visible();
-                rt.set_live_visible(self.life.uncovered() && size.width > 0 && size.height > 0 && !l.minimized());
+                let uncovered = super::sight::is_effectively_uncovered(self.life, self.ignore_cover);
+                rt.set_live_visible(uncovered && size.width > 0 && size.height > 0 && !l.minimized());
                 // Restored where no occlusion event says so (Windows): as uncovering does, the
                 // first frame paints the settled state of what changed meanwhile.
                 let restored = !was_live && rt.live_visible();
@@ -509,7 +513,8 @@ impl<S: 'static> Host<S> {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
                 rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
                 rt.set_system_scroll_bars_state(crate::platform::scroll_bars::reread().with_override(self.args.scroll_bars));
-                self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
+                let uncovered = super::sight::is_effectively_uncovered(self.life, self.ignore_cover);
+                self.secure_input.set(focused && uncovered && rt.has_secure_focus());
                 sync_chrome(rt, l, chrome, titlebar);
                 if !focused {
                     rt.cancel_composition();

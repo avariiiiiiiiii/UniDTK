@@ -95,6 +95,9 @@ pub(crate) enum WakeEvent {
     /// Windows: other windows started or stopped covering the window (platform::win32::occlusion).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Covered(usize, bool),
+    /// Temporarily ignores window occlusion (`Cover::Windows`/`Cover::System`) so bounded
+    /// diagnostics can present real frames behind covering windows without disturbing them.
+    IgnoreCover(usize, bool),
     /// The app was reopened (macOS: its Dock icon clicked; Windows: launched again while it
     /// runs, see `single_instance`); for `Windows`, not one host.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -324,7 +327,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         let slot = match &event {
             WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
                 | WakeEvent::Position(i, _) | WakeEvent::Level(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
-                | WakeEvent::A11y(i) | WakeEvent::Covered(i, _) | WakeEvent::InjectKey(i, _)
+                | WakeEvent::A11y(i) | WakeEvent::Covered(i, _) | WakeEvent::IgnoreCover(i, _) | WakeEvent::InjectKey(i, _)
                 | WakeEvent::InjectFocusLost(i) | WakeEvent::Capture(i, _) | WakeEvent::GpuMemory(i, _) => *i,
             WakeEvent::Reopen => {
                 self.reopen(event_loop);
@@ -412,6 +415,8 @@ struct Host<S: 'static> {
     frame_reports: crate::frame::encoded::FrameReports<S>,
     /// Shown, hidden or closed for good; `win` holds the window while it has one.
     life: Life,
+    /// Diagnostic override set by `WindowHandle::set_ignore_cover`; never persists across shutdown.
+    ignore_cover: bool,
     /// False for windows `App::window` added: they live as long as the loop, never keep it.
     keeps_loop: bool,
     spec: AppSpec<S>,
@@ -571,6 +576,7 @@ impl<S: 'static> Host<S> {
             on_ready,
             frame_reports,
             life: Life::Unopened,
+            ignore_cover: false,
             keeps_loop: true,
             spec,
             args,

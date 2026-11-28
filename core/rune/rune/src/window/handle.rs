@@ -214,6 +214,12 @@ impl WindowHandle {
         crate::platform::win32::occlusion::recheck();
     }
 
+    /// Temporarily ignores OS window occlusion (`Cover::Windows`/`Cover::System`) so a bounded
+    /// diagnostic can present real frames behind covering windows without minimizing them.
+    pub fn set_ignore_cover(&self, ignore: bool) {
+        self.send(move |slot| WakeEvent::IgnoreCover(slot, ignore));
+    }
+
     /// Delivers a lossless keyboard event directly to this window's runtime without OS focus switching.
     pub fn inject_key(&self, key: InjectedKey) {
         self.send(move |slot| WakeEvent::InjectKey(slot, key));
