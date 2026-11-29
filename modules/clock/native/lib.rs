@@ -1,7 +1,8 @@
 //! The clock's native half (`r[modules.vertical-slice]`): the widget `modules/clock/ui`
 //! draws on the page, for the native desk, through the shell's widget contract
 //! (`unidtk_shell::widget`). The shell draws the card (`"chrome": "bare"`), runs the morph
-//! into the 400 x 420 dashboard and its nesting zone; the clock draws its face, flying it
+//! into the dashboard (400 wide, as tall as its content plus whatever is nested) and its
+//! nesting zone; the clock draws its face, flying it
 //! from the tile into the dashboard, the dashboard itself, and the face switcher of arrange
 //! mode.
 
@@ -109,7 +110,12 @@ impl Widget for Clock {
 
     fn surface(&self, v: &View<'_>) -> Option<Surface> {
         let (dash, _, _) = Dash::of(&v.with_frame(Placement { w: 400.0, h: 420.0, ..v.frame }));
-        Some(Surface { size: SurfaceSize::Box(400.0, 420.0), nest: Some([dash.content_x, dash.layout_y + dash.row_h + 10.0, dash.content_w]) })
+        // Adaptive like a folder: the box is the dashboard's own content (its top offset and
+        // the face/calendar row), plus whatever the shell adds for a nested widget's zone.
+        // A fixed 400 x 420 left the zone's 147 px blank when nothing was nested and could
+        // not grow for a second child.
+        let body = dash.layout_y + dash.row_h + 10.0;
+        Some(Surface { size: SurfaceSize::Body(body), nest: Some([dash.content_x, dash.layout_y + dash.row_h + 10.0, dash.content_w]) })
     }
 
     /// `.version-switcher`: 28 px, 14 px inside the tile's top right, shown in arrange mode; a

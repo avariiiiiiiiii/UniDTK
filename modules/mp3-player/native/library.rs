@@ -178,11 +178,11 @@ impl LibraryState {
                 Ok(_) => {
                     player.library.did_queue_sync = true;
                     player.library.url_edit = TextEdit::new("");
-                    act.debug("Синхронизация поставлена в очередь");
+                    act.toast("Синхронизация поставлена в очередь");
                     player.library.fetch_sync_tasks(act);
                 }
                 Err(err) => {
-                    act.debug(format!("Синхронизация: {err}"));
+                    act.error(format!("Синхронизация: {err}"));
                 }
             }
             act.redraw();
@@ -211,11 +211,11 @@ impl LibraryState {
         act.call("rename_playlist", json!({ "playlistId": rename.playlist_id, "name": value }), move |player: &mut Player, result, act| {
             match result {
                 Ok(_) => {
-                    act.debug(format!("Плейлист переименован: {target_name}"));
+                    act.toast(format!("Плейлист переименован: {target_name}"));
                     player.library.refresh_playlists(act);
                 }
                 Err(err) => {
-                    act.debug(format!("Переименовать не удалось: {err}"));
+                    act.error(format!("Переименовать не удалось: {err}"));
                 }
             }
             act.redraw();
@@ -231,12 +231,12 @@ impl LibraryState {
         act.call("delete_playlist", json!({ "playlistId": menu.playlist_id }), move |player: &mut Player, result, act| {
             match result {
                 Ok(_) => {
-                    act.debug(format!("Плейлист «{display}» удалён"));
+                    act.toast(format!("Плейлист «{display}» удалён"));
                     player.covers.invalidate_playlists();
                     player.library.refresh_playlists(act);
                 }
                 Err(err) => {
-                    act.debug(format!("Удалить не удалось: {err}"));
+                    act.error(format!("Удалить не удалось: {err}"));
                 }
             }
             act.redraw();

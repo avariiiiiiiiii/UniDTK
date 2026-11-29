@@ -971,7 +971,10 @@ body.arrange-settling .widgets-canvas * {
 }
 
 .toast-error { border-color: var(--status-error); }
-.toast-text { padding: 6px 0; }
+/* `min-width: 0` lets the flex item shrink (the base style is `flex-shrink: 0`), and
+   `overflow-wrap: anywhere` breaks a long path or URL — without both a long token
+   overflows `max-width: 520px` and pushes the action button out of the pill. */
+.toast-text { padding: 6px 0; min-width: 0; overflow-wrap: anywhere; }
 
 .toast-action {
   min-height: 32px;
@@ -1201,6 +1204,7 @@ body.edit-mode .resize-handle:hover::after {
   z-index: 200;
   max-width: min(90vw, 380px);
   text-align: center;
+  overflow-wrap: anywhere;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.3);
 }
 

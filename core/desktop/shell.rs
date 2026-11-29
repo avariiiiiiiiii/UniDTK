@@ -119,8 +119,6 @@ pub struct Host {
     pub(crate) folder_menu: Option<desk_cards::FolderMenu>,
     pub(crate) rename: Option<desk_cards::Rename>,
     pub(crate) shortcut_drag: Option<desk_cards::ShortcutDrag>,
-    /// `showDebugMessage`: the red line at the bottom, for 4 s.
-    pub(crate) debug: Option<(String, Instant)>,
     /// The host under a card dragged in arrange mode, and whether it would take it.
     pub(crate) nest_mark: Option<(String, bool)>,
     /// What a text field of a dismissed widget or settings pane edits.
@@ -179,7 +177,6 @@ impl Host {
             folder_menu: None,
             rename: None,
             shortcut_drag: None,
-            debug: None,
             nest_mark: None,
             scratch: TextEdit::new(""),
             backdrop: Pixels::new(),
@@ -379,7 +376,11 @@ impl Host {
             let view = self.view_of(&card.id, theme, tint, ink, probe, Placement { x: 0.0, y: 0.0, w: tile.w, h: tile.h }, None);
             match slot.widget.surface(&view)?.size {
                 SurfaceSize::Box(w, h) => (w, h),
-                SurfaceSize::Body(body) => (OPEN_WIDTH, (body + nested + 80.0).min(OPEN_MAX)),
+                // The module reports its own content; the nesting zone is added here, so a
+                // card with nothing nested is exactly as tall as its content and one that
+                // hosts a widget grows by that widget's compact height (as a folder grows
+                // with its items). A header card's chrome is part of the module's number.
+                SurfaceSize::Body(body) => (OPEN_WIDTH, (body + nested).min(OPEN_MAX)),
             }
         };
         Some(card::surface_box(tile, size, self.canvas))
@@ -626,12 +627,6 @@ impl Host {
         ids
     }
 
-    /// `showDebugMessage`.
-    pub(crate) fn show_debug(&mut self, text: String, tx: &mut Tx) {
-        self.debug = Some((text, Instant::now() + Duration::from_secs(4)));
-        crate::surface::keep_frames(tx);
-    }
-
     /// Whether the host wants the desk's keys: a menu, the arrange island or a surface is open.
     pub(crate) fn wants_keyboard(&self) -> bool {
         self.menu.open || self.arrange.is_some() || self.open.is_some() || self.rename.is_some() || self.folder_menu.is_some()
@@ -856,7 +851,6 @@ impl Host {
                     self.toasts.show(text, error, None);
                     crate::surface::keep_frames(tx);
                 }
-                Op::Debug(text) => self.show_debug(text, tx),
                 Op::Log(text) => log_frontend(self, &text),
                 Op::Open => {
                     if self.open.as_deref() != Some(id) {
@@ -994,8 +988,8 @@ impl Host {
             ui.update(move |state: &mut Host, tx: &mut Tx| then(state, Err("нет связи с ядром".into()), tx));
             return;
         };
-        // A timeout is written down: they used to vanish into a four-second debug line,
-        // so a desk that lost its folders left no trace of the call that failed.
+        // A timeout is written down, so a desk that lost its folders keeps a trace of the
+        // call that failed.
         let logged = cmd != "frontend_log";
         let handler: crate::ws_client::ReplyHandler = Box::new(move |result| {
             ui.update(move |state: &mut Host, tx: &mut Tx| {
@@ -1424,7 +1418,13 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     root = root.child(el().key("desk").absolute(0.0, 0.0).size(state.canvas.0, state.canvas.1)
         .on_press_tx(|state: &mut Host, tx: &mut Tx| state.pointer_outside(tx)));
     if arranging {
-        root = root.child(arrange::grid(&Look { fg: theme.fg, ..look.clone() }, state.desk_area()).key("arrange-grid"));
+        // `hit:` puts the dots inside the window region: the region clips painting, so an
+        // unkeyed full-canvas layer is cut to whatever the cards and bars already cover and
+        // the grid never shows. It takes the presses of the mode it belongs to, so a click on
+        // the bare desk during arrange does not fall through to an icon.
+        root = root.child(arrange::grid(&Look { fg: theme.fg, ..look.clone() }, state.desk_area())
+            .key("hit:arrange-grid")
+            .on_press(|_: &mut Host| {}));
     }
 
     // Widgets switched off (`config.hidden`) or nested are not drawn on the desk; their records
@@ -1465,8 +1465,11 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     if desk_now.cards.is_empty() && !arranging {
         // `#deskHint`: every widget is off the desk.
         root = root.child(
-            el().key("desk-hint").absolute(0.0, 0.0).w(state.canvas.0).h(state.canvas.1).items_center().justify_center()
-                .child(text("Все виджеты скрыты — вернуть их можно в меню").font(look.font(13.0, 400.0)).color(theme.fg.alpha(0.55))),
+            // The key is on the text, not the full-canvas wrapper: only the words join the
+            // window region (which clips painting), and the desktop around them stays
+            // click-through.
+            el().absolute(0.0, 0.0).w(state.canvas.0).h(state.canvas.1).items_center().justify_center()
+                .child(text("Все виджеты скрыты — вернуть их можно в меню").key("hit:desk-hint").font(look.font(13.0, 400.0)).color(theme.fg.alpha(0.55))),
         );
     }
 
@@ -1476,8 +1479,9 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
         // Inert at 40 % while arranging (`body.edit-mode .topbar-actions`).
         let lines = [([3.0, 12.0], [21.0, 12.0]), ([3.0, 6.0], [21.0, 6.0]), ([3.0, 18.0], [21.0, 18.0])];
         root = root.child(
-            col().key("menu-button-inert").absolute(state.canvas.0 - 54.0, 18.0).size(36.0, 36.0).radius(11.0).opacity(0.4)
+            col().key("hit:menu-button-inert").absolute(state.canvas.0 - 54.0, 18.0).size(36.0, 36.0).radius(11.0).opacity(0.4)
                 .fill(theme.bg_base.alpha(0.78)).border(1.0, theme.bg_elevated.alpha(0.08)).items_center().justify_center()
+                .on_press(|_: &mut Host| {})
                 .child(el().size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.45), 2.0))),
         );
     }
@@ -1491,17 +1495,6 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     if let Some(popup) = desk_cards::folder_menu(state, &theme, canvas) {
         root = root.child(popup);
     }
-    if let Some((message, _)) = &state.debug {
-        // `.debug-message`: centred 70 px above the bottom, red, at most 380 px.
-        let width = (canvas.0 * 0.9).min(380.0);
-        root = root.child(
-            el().key("debug-line").absolute(0.0, 0.0).w(canvas.0).h(canvas.1).items_center().justify_end().pb(70.0).child(
-                el().max_w(width).px(14.0).py(10.0).radius(12.0).fill(rune::color::hex("#f87171").unwrap_or(Color::WHITE).alpha(0.95))
-                    .shadow(12.0, 36.0, Color::BLACK.alpha(0.3))
-                    .child(text(message.clone()).font(look.font(12.48, 600.0)).color(rune::color::hex("#111111").unwrap_or(Color::BLACK)).align(rune::el::Align::Center).wrap()),
-            ),
-        );
-    }
     root = root.child(crate::toast::view(&look, &state.toasts, canvas, |state: &mut Host, tx: &mut Tx| {
         if let Some(action) = state.toasts.take_action() {
             action(state, tx);
@@ -1511,7 +1504,7 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
         // Inside the existing menu-button region, but no `hit:` key or input handler:
         // changing this opaque marker changes actual pixels without moving the hit region.
         let color = if probe.phase() { Color::WHITE } else { Color::BLACK };
-        root = root.child(el().key("redraw-probe").absolute(canvas.0 - 33.0, 21.0).size(4.0, 4.0).fill(color));
+        root = root.child(el().key("hit:redraw-probe").absolute(canvas.0 - 33.0, 21.0).size(4.0, 4.0).fill(color));
     }
     root
 }
@@ -1694,11 +1687,23 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
     false
 }
 
+/// Ends an expired toast and re-arms its wake while the desk cannot draw yet: a toast shown
+/// before the startup snapshot arrives or before the first layout must still leave on time,
+/// not hang until something else wakes the frame.
+fn toast_wait(state: &mut Host, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    let had_toast = state.toasts.current.is_some();
+    if let Some(until) = state.toasts.expire(now) {
+        tx.wake_at(tx.clock() + until.saturating_duration_since(now).as_secs_f64());
+    }
+    had_toast && state.toasts.current.is_none()
+}
+
 /// Runs at the start of every frame: the widgets' wakes, the morphs (a frame each while one
 /// runs, then none), the toast's end, the menu's slide-out and the arrange settle. An idle
 /// desk wakes only when a widget asks (the clock once a second or once a minute).
 pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
-    if matches!(state.startup_data, StartupData::AwaitingWindow) { return false; }
+    if matches!(state.startup_data, StartupData::AwaitingWindow) { return toast_wait(state, tx); }
     if let StartupData::Waiting(deadline) = state.startup_data {
         let complete = state.layout.is_some()
             && state.menu.disabled_modules.ready().is_some()
@@ -1729,7 +1734,7 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    let Some(layout) = &state.layout else { return false };
+    let Some(layout) = &state.layout else { return toast_wait(state, tx) };
     let mut changed = false;
     // The widgets follow the desk: made, synced or dropped when the layout or the
     // switched-off modules change.
@@ -1845,14 +1850,6 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
             changed = true;
         } else {
             next = next.min(at(instant, until, tx));
-        }
-    }
-    if let Some((_, until)) = &state.debug {
-        if instant >= *until {
-            state.debug = None;
-            changed = true;
-        } else {
-            next = next.min(at(instant, *until, tx));
         }
     }
     state.inspector.wants_keyboard.store(state.wants_keyboard(), Ordering::Release);

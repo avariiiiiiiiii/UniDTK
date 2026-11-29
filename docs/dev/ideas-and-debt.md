@@ -24,6 +24,7 @@ This is a working list, not a rule book: things that may be built, and known deb
 
 ## Tech debt
 
+- Every open issue classified against `rune-transition`: [open issues against the Rune host](rune-migration-audit.md). Its carried-over native items are the next queue: `hover_motion_within` on the desk root, text fields that need `.grow(1.0)`/`.shrink()`, theme sliders that preview only on release, and the `#394`–`#406` group (a new toast still discards an undo, hard-coded shortcut table, three disagreeing default sizes, duplicate accessible names, tint dots).
 - Dead Telegram code: `activeTopicThreadId`, the `data-topic-id` branch, `hasBackend`.
 - Repo hygiene: `Cargo.lock`, `Server - SSH.cmd` (uncommitted), `.obsidian/` (decide: commit or gitignore).
 - `.tmp_analyze.py`, `.tmp_split.py` — removed (leftovers from a worker).

@@ -2652,6 +2652,9 @@ pub fn connect(
             inner.connected = false;
             CONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
             inner.last_error = Some(e.clone());
+            // One owner for this failure: the journal line lives here, the panel and the
+            // toast show `last_error`/`act.error`; nothing else writes it again.
+            unidtk_api::log(format!("vpn: connect failed: {e}"));
             drop(inner);
             publish_vpn_state();
             Err(e)
@@ -2686,6 +2689,7 @@ pub fn disconnect(runtime: &VpnRuntime) {
     // reason". Surface that as an error instead of hiding it.
     let stop_nonce = perform_stop();
     if !wait_until_stopped(Duration::from_secs(10), stop_nonce.as_deref()) {
+        unidtk_api::log("vpn: VPN did not stop cleanly; some processes may still be running");
         let mut inner = runtime.inner.lock().unwrap();
         inner.last_error =
             Some("VPN did not stop cleanly; some processes may still be running".into());

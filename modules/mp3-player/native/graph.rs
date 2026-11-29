@@ -666,7 +666,7 @@ pub fn view(
         .on_drag(v.on_drag::<Player>(|player, drag, act| {
             let (changed, clicked) = player.graph.on_drag(drag);
             if let Some((_, title, track_ids)) = clicked {
-                act.debug(format!("AI DJ: {title} ({} в очереди по графу)", track_ids.len()));
+                act.toast(format!("AI DJ: {title} ({} в очереди по графу)", track_ids.len()));
                 player.load_queue(track_ids, 0, false, act);
             }
             if changed {

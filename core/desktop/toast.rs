@@ -38,8 +38,15 @@ impl<S> Default for Toasts<S> {
 }
 
 impl<S: 'static> Toasts<S> {
-    /// `showToast`: replaces whatever toast is up.
+    /// `showToast`: replaces whatever toast is up, except that a plain information toast does
+    /// not displace an error or an undo: the page's own `toast.js` has one slot too, and a
+    /// confirmation such as "Синхронизация поставлена" must not swallow the "Отменить" of a
+    /// delete or the text of a failure (`r[desk.no-blocking-dialogs]`).
     pub fn show(&mut self, message: impl Into<String>, error: bool, action: Option<(String, Action<S>)>) {
+        let protected = error || action.is_some();
+        if !protected && self.current.as_ref().is_some_and(|toast| toast.error || toast.action.is_some()) {
+            return;
+        }
         self.serial += 1;
         let lifetime = if error { ERROR_LIFETIME } else { LIFETIME };
         self.current = Some(Toast { message: message.into(), error, action, until: Instant::now() + lifetime, serial: self.serial });
@@ -68,10 +75,10 @@ impl<S: 'static> Toasts<S> {
 /// there, so a toast that ends leaves on its transition (8 px down and out, `toast.js`'s
 /// dismiss) instead of vanishing with it.
 pub fn view<S: 'static>(look: &Look, toasts: &Toasts<S>, canvas: (f32, f32), on_action: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    let host = col().key("toast-host").absolute(0.0, 0.0).w(canvas.0).h(canvas.1 - 84.0).items_center().justify_end();
+    let host = col().key("toast-host").absolute(0.0, 0.0).w(canvas.0).h((canvas.1 - 84.0).max(0.0)).items_center().justify_end();
     let Some(toast) = toasts.current.as_ref() else { return host };
     let rise = look.motion.tween(look.motion.duration(Token::Transient), EXPO_OUT);
-    let width = (canvas.0 - 32.0).min(520.0);
+    let width = (canvas.0 - 32.0).min(520.0).max(0.0);
     let mut body = row()
         .key(format!("hit:toast:{}", toast.serial))
         .max_w(width)
@@ -86,7 +93,10 @@ pub fn view<S: 'static>(look: &Look, toasts: &Toasts<S>, canvas: (f32, f32), on_
         .transition(look.motion.presence(rune::Transition::offset(0.0, 8.0).combined(rune::Transition::opacity()), Token::Transient, EXPO_OUT, Some(SURFACE_EXIT)))
         .offset_motion(rise)
         .on_press(|_: &mut S| {})
-        .child(col().py(6.0).child(text(toast.message.clone()).font(look.font(13.0, 400.0)).color(look.fg).wrap()));
+        // `shrink()` gives the column `flex_shrink: 1` and `min_width: 0`, which `.wrap()`
+        // alone does not (Rune's base style is `flex_shrink: 0`); `wrap_anywhere()` breaks a
+        // long path or URL at any character. Without both, a long token overflows the pill.
+        .child(col().py(6.0).shrink().child(text(toast.message.clone()).font(look.font(13.0, 400.0)).color(look.fg).wrap_anywhere()));
     if let Some((label, _)) = &toast.action {
         body = body.child(
             col().key(format!("hit:toast-action:{}", toast.serial)).min_h(32.0).px(12.0).py(4.0).radius(9.0)
@@ -116,6 +126,18 @@ mod tests {
         assert!(toasts.expire(now).is_some());
         assert!(toasts.expire(now + ERROR_LIFETIME + Duration::from_secs(1)).is_none());
         assert!(toasts.current.is_none());
+    }
+
+    #[test]
+    fn an_information_toast_does_not_replace_an_error_or_an_undo() {
+        let mut toasts: Toasts<u32> = Toasts::default();
+        toasts.undo("Плейлист удалён", Box::new(|_: &mut u32, _| {}));
+        toasts.show("Синхронизация поставлена в очередь", false, None);
+        assert_eq!(toasts.current.as_ref().unwrap().message, "Плейлист удалён");
+        // An error is protected too, so a later confirmation cannot hide a failure.
+        toasts.show("Проверка: нет связи", true, None);
+        toasts.show("Готово", false, None);
+        assert_eq!(toasts.current.as_ref().unwrap().message, "Проверка: нет связи");
     }
 
     #[test]

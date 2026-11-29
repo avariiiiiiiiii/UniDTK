@@ -78,6 +78,7 @@
 - [Architecture kanban](dev/architecture-kanban.md)
 - [Customization menu audit](dev/menu-audit.md)
 - [Audit register, 2026-11-09](dev/audit-2026-11-09.md)
+- [Open issues against the Rune host](dev/rune-migration-audit.md)
 - [Plan: a kernel that knows no module](dev/plan-kernel-cleanup.md)
 - [Plan: the native desktop host on Rune](dev/plan-rune-host.md)
 

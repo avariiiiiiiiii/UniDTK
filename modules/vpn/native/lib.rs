@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use rune::el::{col, el, row, text, El};
 use rune::{Color, TextStyle};
 use serde_json::{json, Value};
-use unidtk_shell::widget::{Act, Init, LocalTime, Surface, SurfaceSize, Theme, View, Widget, WidgetType};
+use unidtk_shell::widget::{Act, Init, LocalTime, Placement, Surface, SurfaceSize, Theme, View, Widget, WidgetType};
 
 mod settings;
 
@@ -199,10 +199,10 @@ impl Vpn {
         }
         self.loading = true;
         self.failed = false;
-        act.call_within("vpn_list_servers", json!({ "subscriptionRevision": revision }), LIST_WAIT, move |vpn: &mut Vpn, result, act| {
-            if let Some(error) = vpn.receive_servers(revision, result) {
-                act.log(format!("vpn_list_servers error={error}"));
-            }
+        act.call_within("vpn_list_servers", json!({ "subscriptionRevision": revision }), LIST_WAIT, move |vpn: &mut Vpn, result, _act| {
+            // The fetch logs its own failure (`fetch_servers`); the refusal is drawn in the
+            // picker, so a second copy in the journal would say it twice.
+            let _ = vpn.receive_servers(revision, result);
         });
     }
 
@@ -216,7 +216,7 @@ impl Vpn {
         act.call_within("vpn_refresh_servers", json!({}), LIST_WAIT, move |vpn: &mut Vpn, result, act| {
             vpn.refreshing = false;
             if let Err(error) = result {
-                act.debug(format!("VPN: {error}"));
+                act.error(format!("VPN: {error}"));
             }
             if vpn.subscription_revision == Some(revision) {
                 vpn.servers = None;
@@ -300,6 +300,8 @@ impl Vpn {
 
     /// `runVpnToggle`.
     fn toggle(&mut self, next: bool, act: &mut Act<'_>) {
+        // The press came from the switch, so the picker it sits over is folded away.
+        self.menu = false;
         if self.busy {
             self.refresh(act);
             return;
@@ -318,7 +320,7 @@ impl Vpn {
         };
         act.call_within(cmd, args, CONNECT_WAIT, |vpn: &mut Vpn, result, act| {
             if let Err(error) = result {
-                act.debug(format!("VPN: {error}"));
+                act.error(format!("VPN: {error}"));
             }
             vpn.busy = false;
             vpn.pending = None;
@@ -331,9 +333,13 @@ impl Vpn {
         if self.subscription_revision != Some(revision) {
             return;
         }
-        if self.busy {
+        if self.servers.as_ref().is_some_and(Vec::is_empty) {
+            act.error("Рабочих серверов не найдено");
+            return;
+        }
+        if self.busy || self.connecting() {
             // The pick used to vanish without a word while a connect ran.
-            act.debug("VPN: подключение уже идёт");
+            act.toast("VPN: подключение уже идёт");
             return;
         }
         self.choice += 1;
@@ -341,7 +347,7 @@ impl Vpn {
         self.selected = Some(tag.clone());
         act.call_within("vpn_connect", json!({ "key": tag, "subscriptionRevision": revision }), CONNECT_WAIT, |vpn: &mut Vpn, result, act| {
             if let Err(error) = result {
-                act.debug(format!("VPN: {error}"));
+                act.error(format!("VPN: {error}"));
             }
             vpn.busy = false;
             vpn.refresh(act);
@@ -371,14 +377,14 @@ impl Vpn {
                         // The page's `pingAllServers` takes the fastest, unless the person
                         // switched or picked a server while the check ran.
                         Some((tag, ms)) if vpn.choice == choice => {
-                            act.debug(format!("⚡ {} · {ms} мс", vpn.name(&tag)));
+                            act.toast(format!("⚡ {} · {ms} мс", vpn.name(&tag)));
                             vpn.connect_to(tag, revision, act);
                         }
-                        Some((tag, ms)) => act.debug(format!("⚡ {} · {ms} мс", vpn.name(&tag))),
-                        None => act.debug("Рабочих серверов не найдено"),
+                        Some((tag, ms)) => act.toast(format!("⚡ {} · {ms} мс", vpn.name(&tag))),
+                        None => act.error("Рабочих серверов не найдено"),
                     }
                 }
-                Err(error) => act.debug(format!("Проверка: {error}")),
+                Err(error) => act.error(format!("Проверка: {error}")),
             }
         });
     }
@@ -401,7 +407,7 @@ impl Vpn {
         // last press wins, so no version is sent.
         act.call("settings_set", json!({ "module": "vpn", "key": "auto_connect", "value": next }), |vpn: &mut Vpn, result, act| {
             if let Err(error) = result {
-                act.debug(format!("VPN: {error}"));
+                act.error(format!("VPN: {error}"));
             }
             vpn.auto_pending = None;
             vpn.refresh(act);
@@ -411,6 +417,18 @@ impl Vpn {
     /// The picker's text and whether it can be pressed: the chosen server, "Загрузка…",
     /// the subscription error with a retry, or, when the provider sent no servers, its own
     /// words (a device limit, "your app is not supported").
+    /// The kernel dialled without a press here (the auto-connect at startup), so the switch
+    /// is already travelling and a second one would race it.
+    fn connecting(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s["connecting"] == true)
+    }
+
+    /// Whether the picker may open: not while a call runs, and not while the backend itself
+    /// is dialling.
+    fn picker_can_open(&self) -> bool {
+        !self.busy && !self.connecting()
+    }
+
     fn picker_label(&self) -> (String, bool) {
         if self.loading || self.refreshing {
             return ("Загрузка…".to_string(), false);
@@ -421,11 +439,11 @@ impl Vpn {
         let Some(servers) = &self.servers else { return ("Загрузка…".to_string(), false) };
         if servers.is_empty() {
             if let Some((said, _)) = self.groups.iter().flat_map(Group::notes).next() {
-                return (display_text(said), !self.busy);
+                return (display_text(said), self.picker_can_open());
             }
         }
         let shown = self.selected.as_ref().filter(|s| servers.contains(s)).or(servers.first());
-        (shown.map_or_else(|| "Выберите сервер".to_string(), |key| self.name(key)), !self.busy)
+        (shown.map_or_else(|| "Выберите сервер".to_string(), |key| self.name(key)), self.picker_can_open())
     }
 
     /// A server's name by its key, as the panel shows it.
@@ -473,7 +491,10 @@ impl Vpn {
                     .child(text(label.to_uppercase()).font(accent(theme, 10.4)).color(ink.alpha(0.8)).single_line())
                     .child(text(line).font(body(theme, 10.4)).color(ink.alpha(0.4)).single_line().truncate()),
             )
-            .child(switch(v, format!("hit:vpn-toggle:{key}"), on, busy || (!on && self.subscription_revision.is_none()), |vpn: &mut Vpn, act| {
+            // Off stays pressable: with an empty or expired server list the tunnel is still
+            // the thing to switch off (`vpn_connect` accepts no key and takes the selected
+            // one, so "no servers" must not lock the switch).
+            .child(switch(v, format!("hit:vpn-toggle:{key}"), on, busy || self.loading || self.refreshing || (!on && self.subscription_revision.is_none()), |vpn: &mut Vpn, act| {
                 let next = !vpn.pending.unwrap_or_else(|| vpn.connected());
                 vpn.toggle(next, act);
             }));
@@ -486,9 +507,13 @@ impl Vpn {
             .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate())
             .child(el().absolute(inner - 19.0, 4.0).child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8))));
         let revision = self.subscription_revision;
+        let menu_width = v.frame.w.max(1.0);
+        let menu_radius = if theme.material == unidtk_shell::widget::Material::Jelly { theme.radius_card } else { 12.0 };
+        // The box holds the 32.5 px head and a 200 px list; anything longer scrolls.
+        let menu_height = 6.0 + 32.5 + 200.0 + 6.0 + 2.0;
         if picker_enabled {
             button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
-                if vpn.busy || !vpn.visible || vpn.subscription_revision != revision {
+                if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
                     return;
                 }
                 // No servers but the provider's words: the list opens on them.
@@ -502,13 +527,13 @@ impl Vpn {
                     }
                     return;
                 }
-                vpn.menu = !vpn.menu;
+                // The list is an overlay, not a child of the panel: the card body is a scroll
+                // viewport and cut the popup's top edge off.
+                vpn.menu = true;
+                act.open_overlay(Placement { x: 0.0, y: 0.0, w: menu_width, h: menu_height }, menu_radius, (menu_width, menu_height));
             }));
         }
-        let mut picker = el().w_full().child(button);
-        if let Some(revision) = revision.filter(|_| self.menu) {
-            picker = picker.child(self.server_menu(v, inner, revision));
-        }
+        let picker = el().w_full().child(button);
 
         // The reason a connect or a disconnect gave, when it gave one (`#538`): the
         // kernel has carried `vpn_status.error` all along and no panel drew it, so a
@@ -560,7 +585,7 @@ impl Vpn {
 
     /// `.vpn-server-menu`: above the picker, the list at most 200 px, options fading up one
     /// after another as the page's `vpnOptIn` (22 ms apart).
-    fn server_menu(&self, v: &View<'_>, width: f32, revision: u64) -> El {
+    fn server_menu_parts(&self, v: &View<'_>, width: f32, revision: u64) -> (El, El, f32) {
         let theme = v.theme;
         let ink = v.ink;
         // With no servers there is nothing to check: the button fetches the subscription
@@ -642,6 +667,7 @@ impl Vpn {
                         .on_press_tx(v.on(move |vpn: &mut Vpn, act| {
                             if vpn.menu_is_current(revision) {
                                 vpn.menu = false;
+                                act.close();
                                 vpn.connect_to(choose.clone(), revision, act);
                             }
                         })),
@@ -651,12 +677,18 @@ impl Vpn {
             }
         }
         let list_h = list_h.clamp(0.0, 200.0);
-        // `bottom: calc(100% + 6px)`: its height is the head's 32.5, the list's and 14 of
-        // padding and border.
-        let height = 6.0 + 32.5 + list_h + 6.0 + 2.0;
+        (head, list, list_h)
+    }
+
+    /// `.vpn-server-menu`, inside its own overlay box. The card body is a scroll viewport, so
+    /// a popup growing upward out of the panel was cut at the body's top edge; an overlay has
+    /// its own window region and is not clipped by the card.
+    fn server_menu(&self, v: &View<'_>, width: f32, revision: u64) -> El {
+        let theme = v.theme;
+        let (head, list, list_h) = self.server_menu_parts(v, width, revision);
         // 12 px, the card radius under jelly (popups take the card radius).
         let radius = if theme.material == unidtk_shell::widget::Material::Jelly { theme.radius_card } else { 12.0 };
-        col().key("hit:vpn-menu").absolute(0.0, -(height + 6.0)).w(width).h(height).padding(6.0).radius(radius)
+        col().key("hit:vpn-menu").w_full().h_full().padding(6.0).radius(radius)
             .fill(theme.surface.alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.1)).border_layout().shadow(20.0, 48.0, Color::BLACK.alpha(0.5))
             .child(head)
             .child(el().w_full().h(list_h).scroll(rune::ScrollSpec { stick_bottom: false }).child(list))
@@ -692,11 +724,24 @@ impl Widget for Vpn {
     }
 
     fn surface(&self, v: &View<'_>) -> Option<Surface> {
-        Some(Surface { size: SurfaceSize::Body(self.panel(v, v.frame.w - 2.0 - 32.0, false).1), nest: None })
+        // The panel is a header card's body: its content plus the header's chrome (the same
+        // 80 the shell used to add for every `Body`).
+        Some(Surface { size: SurfaceSize::Body(self.panel(v, v.frame.w - 2.0 - 32.0, false).1 + 80.0), nest: None })
     }
 
     fn compact(&self, v: &View<'_>) -> Option<(El, f32)> {
         Some(self.panel(v, v.frame.w, true))
+    }
+
+    /// The open server picker, drawn by the shell above the stationary tile while the overlay
+    /// morph runs (`r[shell.widget-contract]`).
+    fn overlay(&self, v: &View<'_>) -> Option<El> {
+        let revision = self.subscription_revision?;
+        self.menu.then(|| self.server_menu(v, v.frame.w.max(1.0), revision))
+    }
+
+    fn overlay_closed(&mut self, _act: &mut Act<'_>) {
+        self.menu = false;
     }
 
     fn wake(&self, _now: &LocalTime) -> Option<f64> {

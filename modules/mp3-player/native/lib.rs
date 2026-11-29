@@ -282,7 +282,7 @@ impl Player {
                         player.after_playback_update(prev.as_deref(), now, act);
                     }
                 }
-                Err(err) => act.debug(format!("Музыка: {err}")),
+                Err(err) => act.error(format!("Музыка: {err}")),
             }
             act.redraw();
         });
@@ -305,7 +305,7 @@ impl Player {
                         player.after_playback_update(prev.as_deref(), now, act);
                     }
                 }
-                Err(err) => act.debug(format!("Музыка: {err}")),
+                Err(err) => act.error(format!("Музыка: {err}")),
             }
             act.redraw();
         });
@@ -330,7 +330,7 @@ impl Player {
                         player.after_playback_update(prev.as_deref(), now, act);
                     }
                 }
-                Err(err) => act.debug(format!("Музыка: {err}")),
+                Err(err) => act.error(format!("Музыка: {err}")),
             }
             act.redraw();
         });
@@ -389,7 +389,7 @@ impl Player {
                 Err(err) => {
                     player.auto_shuffle = prev_shuffle;
                     player.ai_dj_pref = prev_ai_dj;
-                    act.debug(format!("AI DJ: {err}"));
+                    act.error(format!("AI DJ: {err}"));
                 }
             }
             act.redraw();
@@ -413,7 +413,7 @@ impl Player {
                         .collect();
                     if track_ids.is_empty() {
                         player.library.loading_playlist_id = None;
-                        act.debug("В плейлисте пока нет скачанных треков");
+                        act.toast("В плейлисте пока нет скачанных треков");
                         act.redraw();
                         return;
                     }
@@ -439,11 +439,11 @@ impl Player {
                 }
                 Ok(_) => {
                     player.library.loading_playlist_id = None;
-                    act.debug("В плейлисте пока нет скачанных треков");
+                    act.toast("В плейлисте пока нет скачанных треков");
                 }
                 Err(err) => {
                     player.library.loading_playlist_id = None;
-                    act.debug(format!("Плейлист: {err}"));
+                    act.error(format!("Плейлист: {err}"));
                 }
             }
             act.redraw();
@@ -470,7 +470,7 @@ impl Player {
                     }
                 }
                 Err(err) => {
-                    act.debug(format!("Плейлист: {err}"));
+                    act.error(format!("Плейлист: {err}"));
                 }
             }
             act.redraw();
@@ -498,7 +498,7 @@ impl Widget for Player {
                 if let Err(err) = result {
                     player.ai_dj_pref = false;
                     act.save(json!({ "aiDj": false }));
-                    act.debug(format!("AI DJ: {err}"));
+                    act.error(format!("AI DJ: {err}"));
                     act.redraw();
                 } else {
                     player.settings.refresh_status(act);

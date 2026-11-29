@@ -331,7 +331,6 @@ pub(crate) enum Op {
     Call { cmd: String, args: Value, reply: Option<Reply>, timeout: std::time::Duration },
     Save(Value),
     Toast { text: String, error: bool },
-    Debug(String),
     Log(String),
     Open,
     OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
@@ -384,11 +383,6 @@ impl<'t> Act<'t> {
 
     pub fn error(&mut self, text: impl Into<String>) {
         self.ops.push(Op::Toast { text: text.into(), error: true });
-    }
-
-    /// `showDebugMessage`: the red line at the bottom of the desk.
-    pub fn debug(&mut self, text: impl Into<String>) {
-        self.ops.push(Op::Debug(text.into()));
     }
 
     /// A line in the kernel's log under the frontend source.

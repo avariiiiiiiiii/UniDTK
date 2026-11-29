@@ -57,7 +57,7 @@ impl GlyphBar {
                     }
                 }
             }
-            Err(error) => act.debug(format!("{what}: {error}")),
+            Err(error) => act.error(format!("{what}: {error}")),
         }
     }
 

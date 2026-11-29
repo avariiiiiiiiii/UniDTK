@@ -411,15 +411,17 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// The drawn rect `[x, y, w, h]` and the shadow reach ([`ElementInfo::shadow_extent`]) of
-    /// every element whose key starts with one of `prefixes` and that is not leaving, as of the
-    /// last frame, or as the last commit placed it when no frame was drawn since, joined with
-    /// the box its layout puts it in: what a window region is made of, for the cost of the matching elements
-    /// alone, where [`Self::elements`] describes every node.
+    /// every element whose key starts with one of `prefixes`, as of the last frame, or as the
+    /// last commit placed it when no frame was drawn since, joined with the box its layout puts
+    /// it in: what a window region is made of, for the cost of the matching elements alone,
+    /// where [`Self::elements`] describes every node. A leaving subtree stays until its presence
+    /// opacity reaches zero, so the window region does not shrink before the exit transition
+    /// draws its first frame and `SetWindowRgn` clip the fade; hit-testing already skips it.
     pub fn keyed_regions(&self, prefixes: &[&str]) -> Vec<([f32; 4], [f32; 4], bool)> {
         self.nodes.iter().enumerate().filter_map(|(i, n)| {
             let key = n.key.as_deref()?;
             let prefix = prefixes.iter().position(|p| key.starts_with(p))?;
-            if self.subtree_exiting(i) { return None; }
+            if self.subtree_exiting(i) && !self.fading_in_scene(n.id) { return None; }
             let shown = self.drawn_now(i).or_else(|| self.scene.presented(n.id).map(|p| [p.rect.x, p.rect.y, p.rect.w, p.rect.h]))?;
             // Where it is and where its layout puts it: a covered window commits without
             // stepping its springs, so an element that moved still stands at its old place there.
@@ -428,6 +430,13 @@ impl<S: 'static> Runtime<S> {
             let (x1, y1) = ((shown[0] + shown[2]).max(tx1), (shown[1] + shown[3]).max(ty1));
             Some(([x0, y0, x1 - x0, y1 - y0], shadow_extent(&n.vis.shadows), prefix == 0))
         }).collect()
+    }
+
+    /// A leaving node the scene still draws: it keeps the last presented snapshot while the
+    /// exit transition runs and drops it (`None`) once the node is gone, so this ends the
+    /// region's hold on a removed subtree.
+    fn fading_in_scene(&self, id: rune_motion::NodeId) -> bool {
+        self.scene.presented(id).is_some_and(|presented| presented.opacity > 0.001)
     }
 
     /// Node `i`'s rect as the last frame drew it, if that frame was built after the last
