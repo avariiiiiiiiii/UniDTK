@@ -78,7 +78,8 @@ Key playlist cards by playlist ID. Keep the title at its normal theme contrast d
 
 ### Verification pending
 
-- [ ] After an approved installation window, verify the changed widget in the native runtime, including playback, screenshots in both themes, and the pressed-title behavior. The installed application and VPN have remained running on the existing release.
+- [x] After an approved installation window, the changed widget was verified in the native runtime: the queue renders resolved titles, whole-task progress and expandable details; the legacy empty **lofi hip hop radio** card opens its inline empty state with **Повторить**; the retry resolves the live source, shows the 30-minute duration control, starts a capture, reports **Записываем эфир · 0:00 / 30:00**, and **Отменить** stops it (row becomes **Отменено** with **Повторить**, no `ffmpeg`/`yt-dlp` processes left). Screenshots: `unidtk_host_2026-12-04_00-1*.png`/`00-2*.png`.
+- [ ] Playback, both themes, and the pressed-title contrast were not exercised in this pass.
 
 ## Acceptance checks
 
