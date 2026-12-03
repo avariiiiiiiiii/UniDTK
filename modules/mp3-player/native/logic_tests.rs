@@ -31,12 +31,6 @@ fn a_playlist_named_by_its_address_gets_a_name() {
 }
 
 #[test]
-fn a_sync_task_reads_label_status_and_percent() {
-    assert_eq!(sync_task_label(&json!({ "label": "Mix", "status": "running", "progress_pct": 41.6 })), "Mix: running 42%");
-    assert_eq!(sync_task_label(&json!({})), "Синхронизация: queued");
-}
-
-#[test]
 fn the_wheel_moves_the_volume_by_five_within_the_range() {
     assert_eq!(nudge_volume(98.0, 5.0), 100);
     assert_eq!(nudge_volume(2.0, -5.0), 0);

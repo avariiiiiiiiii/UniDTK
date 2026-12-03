@@ -70,14 +70,6 @@ pub fn playlist_name(playlist: &Value, index: usize) -> String {
     format!("Плейлист {}", index + 1)
 }
 
-/// `syncTaskLabel`: "label: status NN%".
-pub fn sync_task_label(task: &Value) -> String {
-    let label = task["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("Синхронизация");
-    let status = task["status"].as_str().filter(|s| !s.is_empty()).unwrap_or("queued");
-    let progress = task["progress_pct"].as_f64().filter(|p| p.is_finite()).map(|p| format!(" {}%", p.round() as i64)).unwrap_or_default();
-    format!("{label}: {status}{progress}")
-}
-
 /// `nudgeMusicVolume`: the volume moved by `delta`, rounded and kept in 0..=100.
 pub fn nudge_volume(current: f64, delta: f64) -> u8 {
     (current + delta).round().clamp(0.0, 100.0) as u8

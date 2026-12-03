@@ -1,7 +1,7 @@
 //! MP3 player Library overlay (`320x330`), Add-URL subview + sync tasks, and unclipped
 //! right-click playlist context menu (`overlay_popup`).
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::el::{col, el, row, text, Align, El};
 use rune::{BlurCause, Color, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle};
@@ -10,7 +10,8 @@ use unidtk_shell::controls::{glyph, readable_on, text_field};
 use unidtk_shell::motion::{Token, STANDARD};
 use unidtk_shell::widget::{Act, Theme, View};
 
-use crate::logic::{playlist_name, sync_task_label};
+use crate::logic::playlist_name;
+use crate::sync_queue::{self, EmptyPlaylist, Queue};
 use crate::Player;
 
 pub const POPUP_SIZE: (f32, f32) = (320.0, 330.0);
@@ -21,7 +22,7 @@ const BODY_PAD_BOTTOM: f32 = 10.0;
 const GRID_PAD: f32 = 8.0;
 const GRID_GAP: f32 = 10.0;
 const TILE_H: f32 = 70.0;
-const SYNC_POLL: Duration = Duration::from_secs(2);
+const ADD_FORM_H: f32 = 68.0;
 
 /// Music eighth-note SVG fallback matching `widget.js` line 1744.
 const NOTE_SVG: &str = r#"<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#;
@@ -50,10 +51,9 @@ pub struct LibraryState {
     pub scroll_y: f32,
     pub add_view: bool,
     pub url_edit: TextEdit,
-    pub submitting_sync: bool,
-    pub did_queue_sync: bool,
-    pub sync_tasks: Vec<Value>,
-    pub last_sync_poll: Option<Instant>,
+    pub(crate) queue: Queue,
+    queue_needs_library_refresh: bool,
+    pub(crate) play_generation: u64,
     pub context_menu: Option<ContextMenu>,
     pub rename: Option<InlineRename>,
     pub rename_edit: TextEdit,
@@ -70,10 +70,9 @@ impl Default for LibraryState {
             scroll_y: 0.0,
             add_view: false,
             url_edit: TextEdit::new(""),
-            submitting_sync: false,
-            did_queue_sync: false,
-            sync_tasks: Vec::new(),
-            last_sync_poll: None,
+            queue: Queue::default(),
+            queue_needs_library_refresh: false,
+            play_generation: 0,
             context_menu: None,
             rename: None,
             rename_edit: TextEdit::new(""),
@@ -88,6 +87,8 @@ impl LibraryState {
         self.rename = None;
         self.loading_playlist_id = None;
         self.scroll_y = 0.0;
+        self.play_generation = self.play_generation.wrapping_add(1);
+        self.queue_needs_library_refresh = false;
         self.refresh_playlists(act);
     }
 
@@ -124,68 +125,135 @@ impl LibraryState {
         });
     }
 
-    pub fn reset_on_closed(&mut self) {
+    pub fn reset_on_closed(&mut self, act: &mut Act<'_>) {
         self.generation = self.generation.wrapping_add(1);
         self.context_menu = None;
         self.rename = None;
         self.add_view = false;
         self.loading_playlist_id = None;
-        self.last_sync_poll = None;
-        self.did_queue_sync = false;
+        self.play_generation = self.play_generation.wrapping_add(1);
+        self.queue.invalidate_view();
+        // Closing the whole popup with the X button bypasses `close_add_view`; a track that
+        // committed while the add view was open still has to reach the grid.
+        if self.queue_needs_library_refresh {
+            self.queue_needs_library_refresh = false;
+            self.refresh_playlists(act);
+        }
     }
 
     pub fn open_add_view(&mut self, widget_id: &str, act: &mut Act<'_>) {
         self.context_menu = None;
         self.rename = None;
         self.add_view = true;
+        self.loading_playlist_id = None;
+        self.play_generation = self.play_generation.wrapping_add(1);
+        self.queue.invalidate_view();
         self.url_edit = TextEdit::new("");
+        self.queue.form_error = None;
+        self.queue.empty_playlist = None;
+        self.queue.scroll = 0.0;
         self.fetch_sync_tasks(act);
         act.tx.focus(format!("hit:mp3-url-input:{widget_id}"), false);
     }
 
+    pub fn open_empty_playlist(
+        &mut self,
+        playlist_id: &str,
+        title: String,
+        source: Option<String>,
+        act: &mut Act<'_>,
+    ) {
+        let widget_id = act.id().to_string();
+        self.open_add_view(&widget_id, act);
+        if let Some(task_id) = self.queue.latest_for_playlist(playlist_id) {
+            self.queue.scroll_to(task_id);
+        } else {
+            self.queue.empty_playlist = Some(EmptyPlaylist {
+                playlist_id: playlist_id.to_string(),
+                title,
+                source,
+            });
+        }
+        act.redraw();
+    }
+
     pub fn close_add_view(&mut self, act: &mut Act<'_>) {
         self.add_view = false;
-        self.last_sync_poll = None;
-        if self.did_queue_sync {
-            self.did_queue_sync = false;
+        self.queue.invalidate_view();
+        if self.queue_needs_library_refresh {
+            self.queue_needs_library_refresh = false;
             self.refresh_playlists(act);
+        }
+        act.redraw();
+    }
+
+    pub fn receive_sync_tasks(&mut self, tasks: &[Value], library_visible: bool, act: &mut Act<'_>) {
+        let (changed, committed) = self.queue.apply(tasks);
+        // The empty-card notice is a placeholder until the task row arrives; a late snapshot
+        // that carries the task must not leave both on screen.
+        self.queue.resolve_empty_playlist();
+        if committed && library_visible {
+            if self.add_view {
+                self.queue_needs_library_refresh = true;
+            } else {
+                self.refresh_playlists(act);
+            }
+        }
+        if changed && library_visible && self.add_view {
+            act.redraw();
         }
     }
 
     pub fn fetch_sync_tasks(&mut self, act: &mut Act<'_>) {
-        self.last_sync_poll = Some(Instant::now());
-        act.call("sync_tasks", json!({}), |player: &mut Player, result, act| {
+        let epoch = self.queue.epoch;
+        act.call("sync_tasks", json!({}), move |player: &mut Player, result, act| {
+            if player.library.queue.epoch != epoch {
+                return;
+            }
             if let Ok(Value::Array(tasks)) = result {
-                player.library.sync_tasks = tasks;
-                act.redraw();
+                let visible = player.popup == Some(crate::ActivePopup::Library);
+                player.library.receive_sync_tasks(&tasks, visible, act);
             }
         });
     }
 
     pub fn submit_sync_url(&mut self, act: &mut Act<'_>) {
-        if self.submitting_sync {
-            return;
-        }
         let url = self.url_edit.text.trim().to_string();
-        if url.is_empty() {
+        self.submit_source(url, act);
+    }
+
+    pub fn submit_source(&mut self, url: String, act: &mut Act<'_>) {
+        if self.queue.pending_source.is_some() || url.is_empty() {
             return;
         }
-        self.submitting_sync = true;
-        act.call("sync_url", json!({ "url": url, "name": Value::Null }), |player: &mut Player, result, act| {
-            player.library.submitting_sync = false;
+        self.queue.pending_source = Some(url.clone());
+        self.queue.form_error = None;
+        self.queue.scroll = 0.0;
+        let generation = self.queue.view_generation;
+        let epoch = self.queue.epoch;
+        act.call("sync_url", json!({ "url": url, "name": Value::Null }), move |player: &mut Player, result, act| {
+            if player.library.queue.view_generation != generation || player.library.queue.epoch != epoch {
+                return;
+            }
+            player.library.queue.pending_source = None;
             match result {
-                Ok(_) => {
-                    player.library.did_queue_sync = true;
-                    player.library.url_edit = TextEdit::new("");
-                    act.toast("Синхронизация поставлена в очередь");
+                Ok(value) => {
+                    if player.library.url_edit.text.trim() == url {
+                        player.library.url_edit = TextEdit::new("");
+                    }
+                    player.library.queue.empty_playlist = None;
+                    if let Some(id) = value.as_str() {
+                        player.library.queue.scroll_to(id.to_string());
+                    }
                     player.library.fetch_sync_tasks(act);
                 }
                 Err(err) => {
-                    act.error(format!("Синхронизация: {err}"));
+                    player.library.queue.set_form_error(&err);
                 }
             }
             act.redraw();
         });
+        act.redraw();
     }
 
     pub fn start_rename(&mut self, widget_id: &str, playlist_id: String, display_name: String, act: &mut Act<'_>) {
@@ -242,24 +310,6 @@ impl LibraryState {
         });
     }
 
-    pub fn wake_in(&self, now: Instant) -> Option<f64> {
-        if !self.add_view {
-            return None;
-        }
-        let elapsed = self.last_sync_poll.map(|t| now.saturating_duration_since(t)).unwrap_or(SYNC_POLL);
-        Some(SYNC_POLL.saturating_sub(elapsed).as_secs_f64().max(0.05))
-    }
-
-    pub fn tick_sync_poll(&mut self, now: Instant, act: &mut Act<'_>) {
-        if !self.add_view {
-            return;
-        }
-        let due = self.last_sync_poll.is_none_or(|t| now.saturating_duration_since(t) >= SYNC_POLL);
-        if due {
-            self.fetch_sync_tasks(act);
-        }
-    }
-
     pub fn max_scroll(&self, popup_h: f32) -> f32 {
         let total_items = self.playlists.len() + 1;
         let rows = (total_items + 2) / 3;
@@ -272,9 +322,12 @@ impl LibraryState {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll(popup_h));
     }
 
-    pub fn scroll_by(&mut self, delta: f32, popup_h: f32) -> bool {
+    pub fn scroll_by(&mut self, delta: f32, y: f32, popup_h: f32) -> bool {
         if self.add_view {
-            return false;
+            if y < HEADER_H + BODY_PAD_TOP + ADD_FORM_H {
+                return false;
+            }
+            return self.queue.scroll_by(-delta * 0.4, queue_viewport(popup_h));
         }
         let max = self.max_scroll(popup_h);
         if max <= 0.0 {
@@ -288,6 +341,10 @@ impl LibraryState {
         self.scroll_y = next;
         true
     }
+}
+
+fn queue_viewport(popup_h: f32) -> f32 {
+    (popup_h - HEADER_H - BODY_PAD_TOP - BODY_PAD_BOTTOM - ADD_FORM_H).max(1.0)
 }
 
 /// Deterministic Fisher-Yates shuffle seeded from current time (or an explicit seed in tests).
@@ -514,11 +571,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
         let pid = playlist["id"].as_str().unwrap_or_default().to_string();
         let display_name = playlist_name(playlist, idx);
         let track_count = playlist["track_count"].as_u64().unwrap_or(0);
-        let dimmed = player
-            .library
-            .loading_playlist_id
-            .as_deref()
-            .is_some_and(|loading| loading != pid.as_str());
+        let loading = player.library.loading_playlist_id.as_deref() == Some(pid.as_str());
 
         let mut icon_box = col()
             .size(48.0, 48.0)
@@ -527,7 +580,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
             .items_center()
             .justify_center()
             .fill(tile_fill)
-            .border(1.0, tile_border)
+            .border(1.0, if loading { theme.accent } else { tile_border })
             .child(v.svg(NOTE_SVG, 22.0, v.ink.alpha(0.7)));
 
         if let Some(path) = player.covers.playlist_path(&pid) {
@@ -597,18 +650,19 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
         let ctx_pid = pid.clone();
         let ctx_name = display_name.clone();
         let mut tile = col()
-            .key(format!("hit:mp3-pl:{}:{idx}", v.id))
+            .key(format!("hit:mp3-pl:{}:{pid}", v.id))
             .label(format!("{display_name} · {track_count} треков"))
             .w(col_w)
             .h(TILE_H)
             .items_center()
-            .opacity(if dimmed { 0.4 } else { 1.0 })
+            .radius(8.0)
             .child(icon_box)
             .child(label_el);
         if !is_renaming {
             tile = tile
-                .hover_lift(0.0, -2.0)
-                .press_scale(0.95)
+                .hover(v.ink.alpha(0.07))
+                .focusable(true)
+                .focus_ring(1.0, 1.0, theme.accent)
                 .hover_motion(hover_anim, hover_anim)
                 .on_press_tx(v.on::<Player>(move |p, act| {
                     p.library.context_menu = None;
@@ -656,7 +710,6 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
     let accent_font = TextStyle::new(10.0, 500.0).family(Theme::family(theme.font_display)).lh_normal();
     let title_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).tracking(0.3).lh_normal();
     let input_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
-    let hint_font = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_body)).lh(9.0 * 1.35);
 
     let back_btn = row()
         .key(format!("hit:mp3-add-back:{}", v.id))
@@ -679,7 +732,7 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
         .justify_between()
         .mb(2.0)
         .child(back_btn)
-        .child(text("Добавить плейлист").font(title_font).color(v.ink.alpha(0.7)).single_line());
+        .child(text("Загрузки").font(title_font).color(v.ink).single_line());
 
     let url_input = col()
         .grow(1.0)
@@ -693,7 +746,7 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
         .child(
             text_field(&player.library.url_edit, input_font, v.ink)
                 .single_line()
-                .placeholder("YouTube Music URL", v.ink.alpha(0.4))
+                .placeholder("Ссылка YouTube или YouTube Music", v.ink.alpha(0.6))
                 .key(format!("hit:mp3-url-input:{}", v.id))
                 .on_edit(v.edit::<Player>(|p| &mut p.library.url_edit))
                 .on_submit(v.on::<Player>(|p, act| p.library.submit_sync_url(act)))
@@ -718,14 +771,13 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
         .justify_center()
         .fill(submit_fill)
         .border(1.0, if jelly { submit_fill } else { theme.bg_elevated.alpha(0.2) })
-        .opacity(if player.library.submitting_sync { 0.6 } else { 1.0 })
         .child(
-            text(if player.library.submitting_sync { "…" } else { "Синхронизировать" })
+            text(if player.library.queue.pending_source.is_some() { "…" } else { "Добавить" })
                 .font(accent_font)
                 .color(submit_ink)
                 .single_line(),
         );
-    if !player.library.submitting_sync {
+    if player.library.queue.pending_source.is_none() {
         submit_btn = submit_btn
             .hover(if jelly { submit_fill.alpha(0.88) } else { theme.bg_elevated.alpha(0.2) })
             .press_scale(0.97)
@@ -733,42 +785,18 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
             .on_press_tx(v.on::<Player>(|p, act| p.library.submit_sync_url(act)));
     }
 
-    let mut content = col()
+    let form = col()
         .w_full()
+        .h(ADD_FORM_H)
         .px(4.0)
-        .py(6.0)
-        .gap(10.0)
+        .gap(5.0)
         .child(top_row)
-        .child(row().w_full().gap(6.0).items_center().child(url_input).child(submit_btn))
-        .child(
-            text("Вставьте ссылку на плейлист YouTube Music, чтобы синхронизировать треки для офлайн-прослушивания")
-                .font(hint_font)
-                .color(v.ink.alpha(0.45))
-                .wrap(),
-        );
+        .child(row().w_full().gap(6.0).items_center().child(url_input).child(submit_btn));
 
-    if !player.library.sync_tasks.is_empty() {
-        let task_font = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_body)).lh(9.0 * 1.4);
-        let mut tasks_box = col()
-            .w_full()
-            .px(8.0)
-            .py(6.0)
-            .radius(8.0)
-            .fill(if jelly { Color::WHITE.alpha(0.45) } else { theme.scrim.alpha(0.25) })
-            .border(1.0, if jelly { v.ink.alpha(0.1) } else { theme.bg_elevated.alpha(0.06) });
-        for task in player.library.sync_tasks.iter().take(4) {
-            tasks_box = tasks_box.child(
-                text(sync_task_label(task))
-                    .font(task_font)
-                    .color(v.ink.alpha(0.75))
-                    .single_line()
-                    .truncate(),
-            );
-        }
-        content = content.child(tasks_box);
-    }
-
-    content
+    col()
+        .w_full()
+        .child(form)
+        .child(sync_queue::view(&player.library.queue, queue_viewport(v.frame.h), v))
 }
 
 /// Unclipped floating playlist right-click context menu (`Widget::overlay_popup`) drawn in
@@ -924,11 +952,11 @@ mod tests {
         lib.playlists = (0..14).map(|i| json!({ "id": format!("p{i}"), "name": format!("P{i}") })).collect();
         let max = lib.max_scroll(POPUP_SIZE.1);
         assert!(max > 0.0);
-        assert!(lib.scroll_by(-240.0, POPUP_SIZE.1));
+        assert!(lib.scroll_by(-240.0, POPUP_SIZE.1, POPUP_SIZE.1));
         assert!(lib.scroll_y > 0.0 && lib.scroll_y <= max);
-        assert!(lib.scroll_by(-10_000.0, POPUP_SIZE.1));
+        assert!(lib.scroll_by(-10_000.0, POPUP_SIZE.1, POPUP_SIZE.1));
         assert_eq!(lib.scroll_y, max);
-        assert!(lib.scroll_by(10_000.0, POPUP_SIZE.1));
+        assert!(lib.scroll_by(10_000.0, POPUP_SIZE.1, POPUP_SIZE.1));
         assert_eq!(lib.scroll_y, 0.0);
     }
 }

@@ -4,6 +4,12 @@ This chapter explains how the music player plays audio through libmpv, the clien
 
 The first version of this work was a task note. It planned to use the `mpv` crate and a `build.rs` link directive, and it described the player as spawning `mpv.exe`. The code now does something different, and this chapter describes the code. The differences are listed at the end.
 
+## Downloads in the native library
+
+Open **Библиотека → Добавить** and submit a YouTube or YouTube Music link. The queue shows the title when metadata arrives, tracks progress across the whole task, and provides details and a retry action when a task fails. Regular playlist sync reuses downloaded files. A new library card appears with its first available track.
+
+For an active YouTube broadcast, choose the recording duration and start the capture from the queue. `yt-dlp` resolves the stream and FFmpeg saves an audio-only M4A. Progress measures the recorded media time. Closing the library leaves the capture running, and **Отменить** stops that recording. Each finished capture has a separate track in the stream's library card. [Implementation and verification plan](../dev/plan-native-mp3-downloads.md)
+
 ## What you will understand by the end
 
 - How Rust calls functions in `libmpv-2.dll` without a `.lib` or `.dll.a` import library.

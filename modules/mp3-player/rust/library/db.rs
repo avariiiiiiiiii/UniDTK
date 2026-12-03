@@ -13,9 +13,13 @@ use std::{
 //   track/<id>                → bincode(Track)
 //   playlist/<id>             → bincode(Playlist)
 //   pt/<playlist_id>/<pos:08> → track id (raw utf-8 bytes), ordered by position
+//   recording-playlist/<id>   → marker for libraries excluded from playlist sync
+//   pending-recording/<id>    → verified media awaiting publication after a file move
 const TRACK_PREFIX: &str = "track/";
 const PLAYLIST_PREFIX: &str = "playlist/";
 const LINK_PREFIX: &str = "pt/";
+const RECORDING_PLAYLIST_PREFIX: &str = "recording-playlist/";
+const PENDING_RECORDING_PREFIX: &str = "pending-recording/";
 
 #[derive(Clone)]
 pub struct Database {
@@ -48,7 +52,7 @@ pub struct Playlist {
     pub thumbnail_path: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadedTrack {
     pub id: String,
     pub title: String,
@@ -59,6 +63,12 @@ pub struct DownloadedTrack {
     pub ext: Option<String>,
     pub filesize: Option<i64>,
     pub thumbnail_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRecording {
+    playlist: Playlist,
+    track: DownloadedTrack,
 }
 
 impl Database {
@@ -340,11 +350,25 @@ impl Database {
     /// Delete a playlist together with its links. Tracks and files stay in the
     /// library; on a repeated sync they are reused without being downloaded again.
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
-        let mut ops = vec![DbOp::Remove {
-            key: Self::playlist_key(playlist_id),
-        }];
+        let mut ops = vec![
+            DbOp::Remove {
+                key: Self::playlist_key(playlist_id),
+            },
+            DbOp::Remove {
+                key: format!("{RECORDING_PLAYLIST_PREFIX}{playlist_id}"),
+            },
+        ];
         for (key, _) in self.db.kv_list(&Self::link_prefix(playlist_id))? {
             ops.push(DbOp::Remove { key });
+        }
+        // A recording that is still finalizing is journaled under its track id. Without this,
+        // the next launch's recovery would re-publish a playlist the user just deleted.
+        for recording in self.all::<PendingRecording>(PENDING_RECORDING_PREFIX)? {
+            if recording.playlist.id == playlist_id {
+                ops.push(DbOp::Remove {
+                    key: format!("{PENDING_RECORDING_PREFIX}{}", recording.track.id),
+                });
+            }
         }
         self.db.kv_batch(ops)
     }
@@ -361,60 +385,149 @@ impl Database {
         self.get(&Self::track_key(id))
     }
 
-    pub fn link_track_to_playlist(
-        &self,
-        playlist_id: &str,
-        position: i64,
-        track_id: &str,
-    ) -> Result<(), String> {
-        let mut ops = vec![DbOp::Set {
-            key: Self::link_key(playlist_id, position),
-            value: track_id.as_bytes().to_vec(),
-        }];
-        if let Some(mut pl) = self.get::<Playlist>(&Self::playlist_key(playlist_id))? {
-            pl.track_count = (position + 1).max(pl.track_count);
-            ops.push(DbOp::Set {
-                key: Self::playlist_key(playlist_id),
-                value: bincode::serialize(&pl).map_err(|e| e.to_string())?,
-            });
-        }
-        self.db.kv_batch(ops)
-    }
-
-    pub fn prune_playlist_tracks(
-        &self,
-        playlist_id: &str,
-        current_track_ids: &[String],
-    ) -> Result<(), String> {
-        let mut ops = Vec::new();
-        let mut surviving_count: i64 = 0;
-
-        for (key, value) in self.db.kv_list(&Self::link_prefix(playlist_id))? {
-            if let Ok(track_id) = std::str::from_utf8(&value) {
-                if current_track_ids.iter().any(|id| id == track_id) {
-                    surviving_count += 1;
-                } else {
-                    ops.push(DbOp::Remove { key });
-                }
-            }
-        }
-
-        if let Some(mut pl) = self.get::<Playlist>(&Self::playlist_key(playlist_id))? {
-            pl.track_count = surviving_count;
-            ops.push(DbOp::Set {
-                key: Self::playlist_key(playlist_id),
-                value: bincode::serialize(&pl).map_err(|e| e.to_string())?,
-            });
-        }
-
-        self.db.kv_batch(ops)
-    }
-
     pub fn upsert_track(
         &self,
         playlist_id: &str,
         position: i64,
         downloaded: &DownloadedTrack,
+    ) -> Result<(), String> {
+        self.write_track(playlist_id, Some(position), downloaded, None, false)
+    }
+
+    /// Publish the source and its first usable track in one module-store batch
+    /// (r[storage.no-raw-db]). Recording markers keep the existing Playlist encoding intact.
+    pub fn publish_synced_track(
+        &self,
+        playlist: &Playlist,
+        position: i64,
+        downloaded: &DownloadedTrack,
+        is_recording: bool,
+    ) -> Result<(), String> {
+        self.write_track(
+            &playlist.id,
+            (!is_recording).then_some(position),
+            downloaded,
+            Some(playlist),
+            is_recording,
+        )
+    }
+
+    /// Keep previous links usable until the source's final ordering is available.
+    pub fn append_synced_track(
+        &self,
+        playlist: &Playlist,
+        downloaded: &DownloadedTrack,
+    ) -> Result<(), String> {
+        self.write_track(&playlist.id, None, downloaded, Some(playlist), false)
+    }
+
+    pub fn sync_playlist_positions(&self, id: &str, ordered: &[(i64, String)]) -> Result<(), String> {
+        let Some(mut playlist) = self.get::<Playlist>(&Self::playlist_key(id))? else {
+            return Ok(());
+        };
+        let mut ops: Vec<_> = self.db.kv_list(&Self::link_prefix(id))?
+            .into_iter().map(|(key, _)| DbOp::Remove { key }).collect();
+        ops.extend(ordered.iter().map(|(position, track_id)| DbOp::Set {
+            key: Self::link_key(id, *position),
+            value: track_id.as_bytes().to_vec(),
+        }));
+        // Leave the stored counter past the final order so a later append cannot collide with
+        // the last position (`append_position` reads it). The displayed count is recomputed
+        // from the links by `list_playlists`.
+        playlist.track_count = ordered
+            .iter()
+            .map(|(position, _)| *position)
+            .max()
+            .map_or(1, |max| max.saturating_add(1));
+        ops.push(DbOp::Set {
+            key: Self::playlist_key(id),
+            value: bincode::serialize(&playlist).map_err(|e| e.to_string())?,
+        });
+        self.db.kv_batch(ops)
+    }
+
+    pub fn playlist_is_recording(&self, id: &str) -> Result<bool, String> {
+        Ok(self
+            .db
+            .kv_get(&format!("{RECORDING_PLAYLIST_PREFIX}{id}"))?
+            .is_some())
+    }
+
+    /// Journal the validated output immediately before it moves to its final path.
+    pub fn stage_recording(
+        &self,
+        playlist: &Playlist,
+        track: &DownloadedTrack,
+    ) -> Result<(), String> {
+        if track.filesize.unwrap_or(0) <= 0 {
+            return Err("The recording is empty".to_string());
+        }
+        self.put(
+            format!("{PENDING_RECORDING_PREFIX}{}", track.id),
+            &PendingRecording {
+                playlist: playlist.clone(),
+                track: track.clone(),
+            },
+        )
+    }
+
+    pub fn discard_pending_recording(&self, track_id: &str) -> Result<(), String> {
+        self.db.kv_remove(&format!("{PENDING_RECORDING_PREFIX}{track_id}"))
+    }
+
+    /// Recover only files that completed the move before the previous launch stopped.
+    pub fn recover_pending_recordings(&self) -> Result<(), String> {
+        for recording in self.all::<PendingRecording>(PENDING_RECORDING_PREFIX)? {
+            let track = &recording.track;
+            match fs::metadata(&track.path) {
+                Ok(meta)
+                    if meta.is_file() && meta.len() > 0 && Some(meta.len() as i64) == track.filesize =>
+                {
+                    self.publish_synced_track(&recording.playlist, 0, track, true)?;
+                }
+                Ok(_) => self.discard_pending_recording(&track.id)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.discard_pending_recording(&track.id)?;
+                }
+                Err(error) => {
+                    unidtk_api::log(format!("mp3-player: could not inspect pending recording {}: {error}", track.id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The next free 1-based position, read from the playlist counter in O(1).
+    ///
+    /// `write_track` advances the counter to `position + 1` and `sync_playlist_positions`
+    /// leaves it past the final order, so a large first sync does not rescan every link.
+    fn next_position(&self, playlist_id: &str) -> Result<i64, String> {
+        Ok(self
+            .get::<Playlist>(&Self::playlist_key(playlist_id))?
+            .map_or(1, |playlist| playlist.track_count.max(1)))
+    }
+
+    /// The position a recording already occupies, so recovering the same track is idempotent.
+    /// Recordings are few, so this targeted scan does not make a playlist sync O(n²).
+    fn existing_position(&self, playlist_id: &str, track_id: &str) -> Result<Option<i64>, String> {
+        for (key, value) in self.db.kv_list(&Self::link_prefix(playlist_id))? {
+            if value == track_id.as_bytes() {
+                if let Some(position) = key.rsplit('/').next().and_then(|part| part.parse::<i64>().ok())
+                {
+                    return Ok(Some(position));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn write_track(
+        &self,
+        playlist_id: &str,
+        position: Option<i64>,
+        downloaded: &DownloadedTrack,
+        initial_playlist: Option<&Playlist>,
+        is_recording: bool,
     ) -> Result<(), String> {
         let existing: Option<Track> = self.get(&Self::track_key(&downloaded.id))?;
 
@@ -447,17 +560,44 @@ impl Database {
         }];
 
         if !playlist_id.is_empty() {
+            let position = match position {
+                Some(known) => known,
+                None if is_recording => match self.existing_position(playlist_id, &downloaded.id)? {
+                    Some(existing) => existing,
+                    None => self.next_position(playlist_id)?,
+                },
+                None => self.next_position(playlist_id)?,
+            };
             ops.push(DbOp::Set {
                 key: Self::link_key(playlist_id, position),
                 value: downloaded.id.as_bytes().to_vec(),
             });
-            if let Some(mut pl) = self.get::<Playlist>(&Self::playlist_key(playlist_id))? {
+            if let Some(mut pl) = self.get::<Playlist>(&Self::playlist_key(playlist_id))?
+                .or_else(|| initial_playlist.cloned())
+            {
+                if let Some(initial) = initial_playlist {
+                    if looks_like_url(&pl.name) && !looks_like_url(&initial.name) {
+                        pl.name.clone_from(&initial.name);
+                    }
+                    if pl.thumbnail_path.is_none() {
+                        pl.thumbnail_path.clone_from(&initial.thumbnail_path);
+                    }
+                }
                 pl.track_count = (position + 1).max(pl.track_count);
                 ops.push(DbOp::Set {
                     key: Self::playlist_key(playlist_id),
                     value: bincode::serialize(&pl).map_err(|e| e.to_string())?,
                 });
             }
+        }
+        if is_recording {
+            ops.push(DbOp::Set {
+                key: format!("{RECORDING_PLAYLIST_PREFIX}{playlist_id}"),
+                value: vec![1],
+            });
+            ops.push(DbOp::Remove {
+                key: format!("{PENDING_RECORDING_PREFIX}{}", downloaded.id),
+            });
         }
 
         self.db.kv_batch(ops)
@@ -654,6 +794,120 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_is_recovered_only_after_the_final_file_appears() {
+        let db = temp_test_db();
+        let test_path = std::env::temp_dir().join(format!(
+            "unidtk-recording-test-{}-{}.m4a",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let playlist = Playlist {
+            id: "test-live".into(),
+            name: "Live title".into(),
+            source_url: "https://www.youtube.com/live/abcdefghijk".into(),
+            last_sync: None,
+            track_count: 0,
+            thumbnail_path: None,
+        };
+        let bytes = b"prevalidated recording fixture";
+        let mut track = DownloadedTrack {
+            id: "first-capture".into(),
+            title: "First capture".into(),
+            artist: None,
+            album: None,
+            duration_s: Some(12),
+            path: test_path.to_string_lossy().into_owned(),
+            ext: Some("m4a".into()),
+            filesize: Some(bytes.len() as i64),
+            thumbnail_path: None,
+        };
+
+        db.stage_recording(&playlist, &track).unwrap();
+        db.recover_pending_recordings().unwrap();
+        assert!(db.list_playlists().unwrap().is_empty());
+
+        db.stage_recording(&playlist, &track).unwrap();
+        fs::write(&test_path, bytes).unwrap();
+        let recovered = db.recover_pending_recordings();
+        fs::remove_file(&test_path).unwrap();
+        recovered.unwrap();
+        db.recover_pending_recordings().unwrap();
+        assert_eq!(db.list_playlists().unwrap()[0].track_count, 1);
+        assert!(db.playlist_is_recording(&playlist.id).unwrap());
+
+        track.id = "next-capture".into();
+        db.publish_synced_track(&playlist, 0, &track, true).unwrap();
+        db.publish_synced_track(&playlist, 0, &track, true).unwrap();
+        assert_eq!(db.list_playlists().unwrap()[0].track_count, 2);
+    }
+
+    #[test]
+    fn incremental_sync_keeps_old_links_until_the_new_order_is_complete() {
+        let db = temp_test_db();
+        let playlist = Playlist {
+            id: "test-order".into(),
+            name: "Original name".into(),
+            source_url: "https://music.youtube.com/playlist?list=abc".into(),
+            last_sync: None,
+            track_count: 0,
+            thumbnail_path: None,
+        };
+        let make_track = |id: &str| DownloadedTrack {
+            id: id.into(),
+            title: id.into(),
+            artist: None,
+            album: None,
+            duration_s: None,
+            path: format!("{id}.m4a"),
+            ext: Some("m4a".into()),
+            filesize: None,
+            thumbnail_path: None,
+        };
+        let track_ids = || {
+            db.list_playlist_tracks(&playlist.id).unwrap().into_iter()
+                .map(|track| track.id).collect::<Vec<_>>()
+        };
+        db.publish_synced_track(&playlist, 1, &make_track("existing"), false).unwrap();
+        db.append_synced_track(&playlist, &make_track("new")).unwrap();
+        assert_eq!(track_ids(), ["existing", "new"]);
+
+        db.sync_playlist_positions(&playlist.id, &[(1, "new".into())]).unwrap();
+        assert_eq!(track_ids(), ["new"]);
+        assert!(db.get_track("existing").unwrap().is_some());
+    }
+
+    #[test]
+    fn deleting_a_playlist_discards_its_pending_recording() {
+        let db = temp_test_db();
+        let playlist = Playlist {
+            id: "live-delete".into(),
+            name: "Live title".into(),
+            source_url: "https://www.youtube.com/live/abcdefghijk".into(),
+            last_sync: None,
+            track_count: 0,
+            thumbnail_path: None,
+        };
+        let track = DownloadedTrack {
+            id: "capture".into(),
+            title: "Capture".into(),
+            artist: None,
+            album: None,
+            duration_s: Some(12),
+            path: std::env::temp_dir().join("unidtk-deleted-capture.m4a").to_string_lossy().into_owned(),
+            ext: Some("m4a".into()),
+            filesize: Some(16),
+            thumbnail_path: None,
+        };
+        db.stage_recording(&playlist, &track).unwrap();
+        assert_eq!(db.all::<PendingRecording>(PENDING_RECORDING_PREFIX).unwrap().len(), 1);
+
+        db.delete_playlist(&playlist.id).unwrap();
+        assert!(db.all::<PendingRecording>(PENDING_RECORDING_PREFIX).unwrap().is_empty());
+        assert!(db.recover_pending_recordings().is_ok());
+        assert!(db.list_playlists().unwrap().is_empty());
+    }
+
+    #[test]
     fn test_track_upsert_and_query() {
         let db = temp_test_db();
         let track = DownloadedTrack {
@@ -727,12 +981,6 @@ mod tests {
         assert_eq!(pl_tracks.len(), 2);
         assert_eq!(pl_tracks[0].id, "t1");
         assert_eq!(pl_tracks[1].id, "t2");
-
-        // Prune track 1
-        db.prune_playlist_tracks("pl_main", &["t2".into()]).unwrap();
-        let remaining = db.list_playlist_tracks("pl_main").unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, "t2");
     }
 
     #[test]

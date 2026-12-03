@@ -43,6 +43,7 @@ Load only what the task needs. The whole book is listed in [SUMMARY.md](SUMMARY.
 | Work inside a module | [modules/](modules/README.md) |
 | Build, test, internals of logging and storage | [dev/](dev/README.md) |
 | Port a widget to the native host | [the Rune host plan](dev/plan-rune-host.md) |
+| Change native MP3 downloads or the queue | [the native MP3 downloads plan](dev/plan-native-mp3-downloads.md) |
 | Check an open issue against the Rune port | [open issues against the Rune host](dev/rune-migration-audit.md) |
 | Why something was decided, a past failure | [sessions.md](sessions.md), [history/](history/README.md) |
 

@@ -11,6 +11,7 @@ pub mod logic;
 mod menu_settings;
 pub mod settings;
 pub mod state;
+mod sync_queue;
 
 use std::time::{Duration, Instant};
 
@@ -407,14 +408,27 @@ impl Player {
     }
 
     pub fn play_playlist(&mut self, playlist_id: &str, act: &mut Act<'_>) {
+        if let Some((index, playlist)) = self.library.playlists.iter().enumerate().find(|(_, playlist)| {
+            playlist["id"].as_str() == Some(playlist_id) && playlist["track_count"].as_u64() == Some(0)
+        }) {
+            let title = crate::logic::playlist_name(playlist, index);
+            let source = playlist["source_url"].as_str().filter(|value| !value.is_empty()).map(str::to_string);
+            self.library.open_empty_playlist(playlist_id, title, source, act);
+            return;
+        }
         if self.library.loading_playlist_id.is_some() {
             return;
         }
         let pid = playlist_id.to_string();
         let want_shuffle = self.auto_shuffle;
         let want_ai_dj = self.ai_dj_pref;
+        self.library.play_generation = self.library.play_generation.wrapping_add(1);
+        let generation = self.library.play_generation;
         self.library.loading_playlist_id = Some(pid.clone());
         act.call("list_playlist_tracks", json!({ "playlistId": pid }), move |player: &mut Player, result, act| {
+            if player.library.play_generation != generation {
+                return;
+            }
             match result {
                 Ok(Value::Array(tracks)) => {
                     let mut track_ids: Vec<String> = tracks
@@ -434,6 +448,9 @@ impl Player {
                         let seeded = pick_ai_dj_seed(track_ids, time_seed());
                         let fallback = seeded.clone();
                         act.call("ai_dj_build_queue", json!({ "trackIds": seeded }), move |player: &mut Player, ai_res, act| {
+                            if player.library.play_generation != generation {
+                                return;
+                            }
                             let chosen = match ai_res {
                                 Ok(Value::Array(arr)) if !arr.is_empty() => arr
                                     .into_iter()
@@ -514,6 +531,10 @@ impl Widget for Player {
     fn on_connected(&mut self, act: &mut Act<'_>) {
         self.playback.new_epoch();
         self.covers.reset_epoch();
+        self.library.queue.new_connection();
+        if self.popup == Some(ActivePopup::Library) {
+            self.library.fetch_sync_tasks(act);
+        }
         self.fetch_status(act);
         if self.ai_dj_pref && !self.ai_dj_restored {
             self.ai_dj_restored = true;
@@ -563,10 +584,7 @@ impl Widget for Player {
             }
             "sync-tasks" => {
                 if let Some(arr) = payload.as_array() {
-                    self.library.sync_tasks = arr.clone();
-                    if self.popup == Some(ActivePopup::Library) && self.library.add_view {
-                        act.redraw();
-                    }
+                    self.library.receive_sync_tasks(arr, self.popup == Some(ActivePopup::Library), act);
                 }
             }
             "ai-dj-progress" => {
@@ -608,9 +626,9 @@ impl Widget for Player {
         }
     }
 
-    fn overlay_closed(&mut self, _act: &mut Act<'_>) {
+    fn overlay_closed(&mut self, act: &mut Act<'_>) {
         self.popup = None;
-        self.library.reset_on_closed();
+        self.library.reset_on_closed(act);
         self.graph.reset_on_overlay_closed();
     }
 
@@ -631,7 +649,7 @@ impl Widget for Player {
                 if self.library.context_menu.is_some() {
                     return false;
                 }
-                self.library.scroll_by(delta, POPUP_SIZE.1)
+                self.library.scroll_by(delta, y, POPUP_SIZE.1)
             }
             Some(ActivePopup::Settings) if self.graph.open => {
                 // Graph canvas starts below header (48) + top pad (6) + mode bar (44) + panel pad (10) + status bar (22) + margin (6) = ~136 px, left inset ~22 px.
@@ -694,11 +712,6 @@ impl Widget for Player {
         if let Some(secs) = self.settings.wake_in(now) {
             consider(secs);
         }
-        if self.popup == Some(ActivePopup::Library) {
-            if let Some(secs) = self.library.wake_in(now) {
-                consider(secs);
-            }
-        }
         if self.graph.is_computing() {
             consider(GRAPH_POLL.as_secs_f64());
         }
@@ -734,9 +747,6 @@ impl Widget for Player {
         }
         if self.settings.tick(now) {
             redraw = true;
-        }
-        if self.popup == Some(ActivePopup::Library) {
-            self.library.tick_sync_poll(now, act);
         }
         if self.graph.poll_worker() {
             redraw = true;

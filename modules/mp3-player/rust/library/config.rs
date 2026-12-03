@@ -60,17 +60,26 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    /// Build a store from the on-disk config (falls back to defaults).
-    /// Panic-free: bad/missing config degrades to `AppConfig::default()`.
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf, config: AppConfig) -> Self {
+        Self {
+            path: Arc::new(path),
+            inner: Arc::new(Mutex::new(config)),
+        }
+    }
+
+    /// A store that lives only in the test temporary directory.
+    ///
+    /// It deliberately does not call [`Self::load`]: a test build must neither read nor
+    /// write the installed application's `config.toml`, so the suite cannot depend on (or
+    /// damage) the developer's real library.
     #[cfg(test)]
     pub fn load_or_default() -> Self {
-        Self::load().unwrap_or_else(|_| {
-            let path = app_config_dir().join("config.toml");
-            Self {
-                path: Arc::new(path),
-                inner: Arc::new(Mutex::new(AppConfig::default())),
-            }
-        })
+        let dir = std::env::temp_dir().join(format!("mp3-player-config-{}", std::process::id()));
+        Self::for_test(
+            dir.join("config.toml"),
+            AppConfig::for_test(dir.join("music")),
+        )
     }
     pub fn load() -> Result<Self, String> {
         let dir = app_config_dir();
@@ -153,10 +162,6 @@ impl ConfigStore {
             .map_err(|e| format!("Failed to write config {}: {e}", self.path.display()))
     }
 
-    pub fn archive_path(&self) -> PathBuf {
-        PathBuf::from(self.get().library_dir).join(".archive.txt")
-    }
-
     pub fn resolve_yt_dlp(&self) -> PathBuf {
         resolve_binary(&self.get().yt_dlp_path, "yt-dlp.exe")
     }
@@ -195,8 +200,19 @@ impl AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        Self::with_library_dir(default_library_dir())
+    }
+}
+
+impl AppConfig {
+    /// The default field set with an explicit library directory.
+    ///
+    /// `Default` resolves the real music directory, which creates it as a side effect.
+    /// Tests use this constructor (through [`Self::for_test`]) so a test build never
+    /// touches the installed application's Windows known folders.
+    fn with_library_dir(library_dir: PathBuf) -> Self {
         Self {
-            library_dir: default_library_dir().to_string_lossy().to_string(),
+            library_dir: library_dir.to_string_lossy().to_string(),
             yt_dlp_path: "yt-dlp.exe".to_string(),
             cookies_browser: "chrome".to_string(),
             sync_parallelism: 3,
@@ -208,6 +224,11 @@ impl Default for AppConfig {
             auto_update_enabled: default_auto_update_enabled(),
             visualizer_enabled: default_visualizer_enabled(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(library_dir: PathBuf) -> Self {
+        Self::with_library_dir(library_dir)
     }
 }
 
@@ -470,7 +491,7 @@ mod store_tests {
         let path = dir.join("config.toml");
         let store = ConfigStore {
             path: Arc::new(path.clone()),
-            inner: Arc::new(Mutex::new(AppConfig::default())),
+            inner: Arc::new(Mutex::new(AppConfig::for_test(dir.join("music")))),
         };
 
         let workers: Vec<_> = (0..8usize)
@@ -488,7 +509,10 @@ mod store_tests {
             worker.join().unwrap();
         }
 
-        let on_disk = parse_config(&fs::read_to_string(&path).unwrap(), AppConfig::default());
+        let on_disk = parse_config(
+            &fs::read_to_string(&path).unwrap(),
+            AppConfig::for_test(dir.join("music")),
+        );
         assert_eq!(on_disk.sync_parallelism, store.get().sync_parallelism);
         let _ = fs::remove_dir_all(&dir);
     }

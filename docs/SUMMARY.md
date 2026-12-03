@@ -81,6 +81,7 @@
 - [Open issues against the Rune host](dev/rune-migration-audit.md)
 - [Plan: a kernel that knows no module](dev/plan-kernel-cleanup.md)
 - [Plan: the native desktop host on Rune](dev/plan-rune-host.md)
+- [Native MP3 player downloads plan](dev/plan-native-mp3-downloads.md)
 
 # History
 

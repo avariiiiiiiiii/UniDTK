@@ -1,22 +1,25 @@
+use super::live_capture::record_live;
 use crate::{
     json_util::{int_field, string_field, thumbnail_url},
     library::config::ConfigStore,
-    library::db::{file_size, manual_playlist_id, now_ts, stable_hash, Database, DownloadedTrack, Playlist},
+    library::db::{
+        file_size, manual_playlist_id, now_ts, stable_hash, Database, DownloadedTrack, Playlist,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::Semaphore,
+    sync::{watch, Semaphore},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,14 +36,97 @@ pub struct SyncTask {
     pub queued_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    pub revision: u64,
+    pub kind: String,
+    pub total: Option<i64>,
+    pub completed: Option<i64>,
+    pub record_seconds: Option<u64>,
+    pub recorded_seconds: Option<f64>,
+}
+
+#[derive(Default)]
+struct TaskQueue {
+    revision: u64,
+    sequence: u64,
+    entries: HashMap<String, TaskEntry>,
+}
+
+struct TaskEntry {
+    task: SyncTask,
+    source_key: String,
+    sequence: u64,
+    background: bool,
+    cancel: watch::Sender<bool>,
+    last_progress: Option<Instant>,
+    thumbnail_url: Option<String>,
+}
+
+impl SyncTask {
+    fn is_finished(&self) -> bool {
+        self.finished_at.is_some()
+    }
+
+    fn finish(&mut self, state: &str, message: Option<&str>) {
+        self.status = state.to_string();
+        self.message = message.map(str::to_string);
+        self.current = None;
+        self.finished_at = Some(now_ts());
+    }
+
+    fn set_progress(&mut self, percent: f64) {
+        self.progress_pct = Some(
+            percent
+                .clamp(0.0, 99.0)
+                .max(self.progress_pct.unwrap_or(0.0)),
+        );
+    }
+
+    fn playlist(&self, title: Option<&str>, thumbnail_path: Option<String>) -> Playlist {
+        let name = title.unwrap_or(&self.label);
+        Playlist {
+            id: self.playlist_id.clone(),
+            name: if name.is_empty() {
+                "YouTube".to_string()
+            } else {
+                name.to_string()
+            },
+            source_url: self.source_url.clone(),
+            last_sync: None,
+            track_count: 0,
+            thumbnail_path,
+        }
+    }
+}
+
+impl TaskQueue {
+    fn changed(&mut self) {
+        self.revision += 1;
+        let mut finished: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| entry.task.is_finished())
+            .collect();
+        if finished.len() > RETAINED_FINISHED_TASKS {
+            finished.sort_by_key(|entry| std::cmp::Reverse(entry.sequence));
+            let excess: Vec<_> = finished
+                .into_iter()
+                .skip(RETAINED_FINISHED_TASKS)
+                .map(|entry| entry.task.id.clone())
+                .collect();
+            for id in excess {
+                self.entries.remove(&id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct SyncManager {
-    tasks: Arc<Mutex<HashMap<String, SyncTask>>>,
+    queue: Arc<Mutex<TaskQueue>>,
     db: Database,
     config: ConfigStore,
     semaphore: Arc<Semaphore>,
+    recording_slot: Arc<Semaphore>,
 }
 
 struct YtDlpRun {
@@ -56,7 +142,7 @@ struct YtDlpRun {
 fn run_outcome(run: &YtDlpRun) -> (&'static str, String, bool) {
     match (&run.warning, run.incomplete) {
         (Some(warning), true) => (
-            "error",
+            "partial",
             format!(
                 "Partial sync: {} track(s) downloaded; the rest failed and will be retried: {warning}",
                 run.downloaded
@@ -71,7 +157,9 @@ fn run_outcome(run: &YtDlpRun) -> (&'static str, String, bool) {
             format!("Downloaded {} track(s); yt-dlp warning: {warning}", run.downloaded),
             true,
         ),
-        (None, _) if run.downloaded == 0 => ("done", "No new downloads; archive is up to date".to_string(), true),
+        (None, _) if run.downloaded == 0 => {
+            ("done", "No new downloads; the library is already up to date".to_string(), true)
+        }
         (None, _) => ("done", format!("Downloaded {} track(s)", run.downloaded), true),
     }
 }
@@ -89,7 +177,10 @@ async fn output_within(
     command.kill_on_drop(true);
     match tokio::time::timeout(limit, command.output()).await {
         Ok(output) => output.map_err(|e| format!("{what}: {e}")),
-        Err(_) => Err(format!("{what} timed out after {} s and was stopped", limit.as_secs())),
+        Err(_) => Err(format!(
+            "{what} timed out after {} s and was stopped",
+            limit.as_secs()
+        )),
     }
 }
 
@@ -98,6 +189,7 @@ struct PlaylistSnapshot {
     title: Option<String>,
     thumbnail_url: Option<String>,
     entries: Vec<PlaylistEntry>,
+    is_playlist: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,102 +201,110 @@ struct PlaylistEntry {
     thumbnail_url: Option<String>,
     url: String,
     position: i64,
+    is_live: bool,
+    is_upcoming: bool,
 }
+
+const RETAINED_FINISHED_TASKS: usize = 30;
+const MAX_PENDING_TASKS: usize = 200;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const RECORDING_STAGING: &str = ".unidtk-recordings";
+const MAX_RECORD_SECONDS: u64 = 24 * 60 * 60;
 
 impl SyncManager {
     pub fn new(db: Database, config: ConfigStore) -> Self {
         let parallelism = config.get().sync_parallelism.max(1);
         Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
+            queue: Arc::new(Mutex::new(TaskQueue::default())),
             db,
             config,
             semaphore: Arc::new(Semaphore::new(parallelism)),
+            recording_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
-    pub fn start_url(
-        &self,
-        url: String,
-        name: Option<String>,
-    ) -> Result<String, String> {
+    pub fn start_url(&self, url: String, name: Option<String>) -> Result<String, String> {
         let url = url.trim().to_string();
-        if url.is_empty() {
-            return Err("Paste a YouTube or YouTube Music playlist URL first".to_string());
+        let source = parse_source(&url)?;
+        let key = source_key(&source);
+        let candidate_id = manual_playlist_id(&url);
+        let mut existing = self.db.get_playlist(&candidate_id)?;
+        if existing.is_none() && key.starts_with("youtube:") {
+            existing = self.db.list_playlists()?.into_iter().find(|playlist| {
+                parse_source(&playlist.source_url).is_ok_and(|url| source_key(&url) == key)
+            });
         }
-
-        let playlist_id = manual_playlist_id(&url);
-        let label = name
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| short_source_label(&url));
-        self.db.upsert_playlist(&playlist_id, &label, &url)?;
-        self.start_playlist(
-            Playlist {
-                id: playlist_id,
-                name: label,
-                source_url: url,
-                last_sync: None,
-                track_count: 0,
-                thumbnail_path: None,
+        let mut playlist = existing.unwrap_or_else(|| Playlist {
+            id: if key.starts_with("youtube:video:") {
+                format!("youtube:{}", stable_hash(&key))
+            } else {
+                candidate_id
             },
-        )
+            name: String::new(),
+            source_url: url.clone(),
+            last_sync: None,
+            track_count: 0,
+            thumbnail_path: None,
+        });
+        playlist.source_url = url;
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            playlist.name = name;
+        }
+        self.start_playlist(playlist, false)
     }
 
-    pub fn start_existing_playlist(
-        &self,
-        playlist_id: String,
-    ) -> Result<String, String> {
+    pub fn start_existing_playlist(&self, playlist_id: String) -> Result<String, String> {
         let playlist = self
             .db
             .get_playlist(&playlist_id)?
             .ok_or_else(|| format!("Playlist not found: {playlist_id}"))?;
-        self.start_playlist(playlist)
+        self.start_playlist(playlist, false)
     }
 
     pub fn start_all(&self) -> Result<Vec<String>, String> {
-        let playlists = self.db.list_playlists()?;
-        playlists
-            .into_iter()
-            .filter(|playlist| !playlist.source_url.trim().is_empty())
-            .map(|playlist| self.start_playlist(playlist))
-            .collect()
+        self.start_stale(0)
     }
 
     /// Queue sync only for playlists that have never been synced or whose
     /// `last_sync` is older than `max_age_secs`. Used by the background
     /// auto-sync loop so restarts within the interval don't re-scan everything.
-    pub fn start_stale(
-        &self,
-        max_age_secs: i64,
-    ) -> Result<Vec<String>, String> {
+    pub fn start_stale(&self, max_age_secs: i64) -> Result<Vec<String>, String> {
         let now = now_ts();
         let playlists = self.db.list_playlists()?;
         let mut ids = Vec::new();
         for playlist in playlists {
-            if playlist.source_url.trim().is_empty() {
+            let Ok(url) = parse_source(&playlist.source_url) else {
+                continue;
+            };
+            if (is_youtube(&url) && url.path().starts_with("/live/"))
+                || self.db.playlist_is_recording(&playlist.id)?
+            {
                 continue;
             }
             let stale = match playlist.last_sync {
                 Some(ts) => now.saturating_sub(ts) >= max_age_secs,
                 None => true,
             };
-            if !stale {
+            if max_age_secs > 0 && !stale {
                 continue;
             }
-            ids.push(self.start_playlist(playlist)?);
+            ids.push(self.start_playlist(playlist, true)?);
         }
         Ok(ids)
     }
 
     pub fn tasks(&self) -> Vec<SyncTask> {
-        let mut tasks: Vec<_> = self
-            .tasks
-            .lock()
-            .expect("sync task lock poisoned")
-            .values()
-            .cloned()
-            .collect();
-        tasks.sort_by(|a, b| b.queued_at.cmp(&a.queued_at));
-        tasks
+        let queue = self.queue.lock().expect("sync task lock poisoned");
+        let mut entries: Vec<_> = queue.entries.values().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.sequence));
+        entries
+            .into_iter()
+            .map(|entry| {
+                let mut task = entry.task.clone();
+                task.revision = queue.revision;
+                task
+            })
+            .collect()
     }
 
     async fn run_task(self, task_id: String) {
@@ -222,24 +322,24 @@ impl SyncManager {
         let _permit = permit;
 
         self.update(&task_id, |task| {
-            task.status = "downloading".to_string();
+            task.status = "resolving".to_string();
             task.started_at = Some(now_ts());
             task.message = None;
         });
 
         let task = match self.get_task(&task_id) {
-            Some(task) => task,
-            None => return,
+            Some(task) if !task.is_finished() => task,
+            _ => return,
         };
         let result = self.run_yt_dlp(&task).await;
         match result {
-            Ok(run) => {
+            Ok(Some(run)) => {
                 let (status, message, mark_synced) = run_outcome(&run);
                 if mark_synced {
                     if let Err(error) = self.db.mark_playlist_synced(&task.playlist_id) {
                         self.update(&task_id, |task| {
                             task.status = "error".to_string();
-                            task.message = Some(error);
+                            task.message = Some(sanitize_detail(&error));
                             task.finished_at = Some(now_ts());
                         });
                         return;
@@ -247,48 +347,51 @@ impl SyncManager {
                 }
                 self.update(&task_id, |task| {
                     task.status = status.to_string();
-                    task.progress_pct = Some(100.0);
+                    if mark_synced {
+                        task.progress_pct = Some(100.0);
+                        task.completed = task.total;
+                    }
                     task.current = None;
                     task.downloaded = run.downloaded;
-                    task.message = Some(message);
+                    task.message = Some(sanitize_detail(&message));
                     task.finished_at = Some(now_ts());
                 });
             }
+            Ok(None) => {}
             Err(error) => {
                 self.update(&task_id, |task| {
                     task.status = "error".to_string();
-                    task.message = Some(error);
+                    task.message = Some(sanitize_detail(&error));
                     task.finished_at = Some(now_ts());
                 });
             }
         }
     }
 
-    async fn run_yt_dlp(&self, task: &SyncTask) -> Result<YtDlpRun, String> {
+    async fn run_yt_dlp(&self, task: &SyncTask) -> Result<Option<YtDlpRun>, String> {
         match self.fetch_playlist_snapshot(&task.source_url).await {
+            Ok(snapshot) if !snapshot.is_playlist && snapshot.entries.first().is_some_and(|entry| entry.is_live) => {
+                self.offer_recording(task, snapshot);
+                Ok(None)
+            }
+            Ok(snapshot) if !snapshot.is_playlist && snapshot.entries.first().is_some_and(|entry| entry.is_upcoming) => {
+                self.update(&task.id, |task| {
+                    task.kind = "live".to_string();
+                    if let Some(title) = snapshot.title {
+                        task.label = title;
+                    }
+                });
+                Err("The live broadcast has not started yet".to_string())
+            }
             Ok(snapshot) if !snapshot.entries.is_empty() => {
-                self.run_incremental_snapshot(task, snapshot).await
+                self.run_incremental_snapshot(task, snapshot).await.map(Some)
             }
             Ok(_) if is_playlist_source(&task.source_url) => Err(
                 "yt-dlp metadata scan returned an empty playlist; full playlist download was not started"
                     .to_string(),
             ),
-            Ok(_) => {
-                self.run_yt_dlp_download(task, None, &HashMap::new())
-                    .await
-            }
-            Err(error) => {
-                if is_playlist_source(&task.source_url) {
-                    return Err(format!(
-                        "yt-dlp metadata scan failed; full playlist download was not started: {error}"
-                    ));
-                }
-                self.update(&task.id, |task| {
-                    task.message = Some(format!("Metadata scan skipped: {error}"));
-                });
-                self.run_yt_dlp_download(task, None, &HashMap::new())
-                    .await
-            }
+            Ok(_) => Err("No playable source was found".to_string()),
+            Err(error) => Err(error),
         }
     }
 
@@ -297,224 +400,234 @@ impl SyncManager {
         task: &SyncTask,
         snapshot: PlaylistSnapshot,
     ) -> Result<YtDlpRun, String> {
-        let config = self.config.get();
-        let library_dir = PathBuf::from(&config.library_dir);
-        fs::create_dir_all(&library_dir).map_err(|e| {
-            format!(
-                "Failed to create library directory {}: {e}",
-                library_dir.display()
-            )
-        })?;
+        let library_dir = PathBuf::from(&self.config.get().library_dir);
+        fs::create_dir_all(&library_dir)
+            .map_err(|error| format!("Failed to create library directory: {error}"))?;
 
-        let playlist_title = if snapshot.entries.len() == 1 {
-            snapshot.entries[0]
-                .title
-                .as_deref()
-                .or(snapshot.title.as_deref())
-        } else {
-            snapshot.title.as_deref()
-        };
-        self.db.set_playlist_metadata(
-            &task.playlist_id,
-            playlist_title,
-            snapshot.thumbnail_url.as_deref(),
-        )?;
-
+        let title = snapshot.title.clone().or_else(|| {
+            snapshot
+                .entries
+                .first()
+                .and_then(|entry| entry.title.clone())
+        });
+        let playlist = task.playlist(title.as_deref(), snapshot.thumbnail_url);
+        let total = snapshot.entries.len() as i64;
         self.update(&task.id, |task| {
+            task.label = title.unwrap_or_else(|| playlist.name.clone());
+            task.kind = if snapshot.is_playlist {
+                "playlist"
+            } else {
+                "video"
+            }
+            .to_string();
             task.status = "checking".to_string();
-            task.current = Some("Checking local library".to_string());
+            task.total = Some(total);
+            task.completed = Some(0);
             task.progress_pct = Some(0.0);
         });
 
-        let current_ids = snapshot
-            .entries
-            .iter()
-            .map(|entry| entry.id.clone())
-            .collect::<Vec<_>>();
-        self.db
-            .prune_playlist_tracks(&task.playlist_id, &current_ids)?;
-
-        let mut missing = Vec::new();
-        let mut positions = HashMap::<String, i64>::new();
-        let mut recovered = 0_i64;
-        let total = snapshot.entries.len().max(1) as f64;
-        // Single recursive scan of the library; map track-id -> path.
-        // Replaces the previous O(N_entries × N_files) per-track walk.
+        // r[storage.no-raw-db] Commit final ordering only after a successful run.
+        // During a retry, appends leave all previously playable positions intact.
+        let linked: HashSet<_> = self
+            .db
+            .list_playlist_tracks_sorted(&task.playlist_id, None, None)?
+            .into_iter()
+            .map(|track| track.id)
+            .collect();
         let library_index = build_library_index(&library_dir);
+        let mut urls = Vec::new();
+        let mut missing_positions = HashMap::<String, Vec<i64>>::new();
+        let mut recovered = 0;
+        let mut completed = 0;
+        let mut live_skips = 0;
 
-        for (index, entry) in snapshot.entries.iter().enumerate() {
-            positions.insert(entry.id.clone(), entry.position);
-
-            if let Some(track) = self.db.get_track(&entry.id)? {
-                let file_exists = Path::new(&track.path).exists();
-                if file_exists {
-                    self.db
-                        .link_track_to_playlist(&task.playlist_id, entry.position, &entry.id)?;
-                    self.update(&task.id, |task| {
-                        task.current = entry.title.clone();
-                        task.progress_pct = Some(((index + 1) as f64 / total) * 20.0);
-                    });
-                    continue;
-                } else if let Some(path) = library_index.get(&entry.id).cloned() {
-                    // File relocated within library folder: update path and continue
-                    let path_ref = Path::new(&path);
-                    let downloaded = DownloadedTrack {
-                        id: track.id.clone(),
-                        title: track.title.clone(),
-                        artist: track.artist.clone(),
-                        album: track.album.clone(),
-                        duration_s: track.duration_s,
-                        ext: path_ref
-                            .extension()
-                            .map(|v| v.to_string_lossy().to_string()),
-                        filesize: file_size(path_ref),
-                        thumbnail_path: track.thumbnail_path.clone(),
-                        path,
-                    };
-                    self.db.upsert_track(&task.playlist_id, entry.position, &downloaded)?;
-                    continue;
-                }
-                // File physically missing from disk and not found in library_index:
-                // Fall through so it is added to `missing` and downloaded!
-            }
-
-            if let Some(path) = library_index.get(&entry.id).cloned() {
-                let path_ref = Path::new(&path);
+        for entry in &snapshot.entries {
+            let known = self.db.get_track(&entry.id)?;
+            let path = known
+                .as_ref()
+                .map(|track| &track.path)
+                .filter(|path| finalized_audio_file(Path::new(path)))
+                .or_else(|| library_index.get(&entry.id));
+            if let Some(path) = path {
+                let path_ref = Path::new(path);
                 let track = DownloadedTrack {
                     id: entry.id.clone(),
-                    title: entry.title.clone().unwrap_or_else(|| entry.id.clone()),
-                    artist: entry.artist.clone(),
-                    album: snapshot.title.clone(),
-                    duration_s: entry.duration_s,
+                    title: known
+                        .as_ref()
+                        .map(|track| track.title.clone())
+                        .or_else(|| entry.title.clone())
+                        .unwrap_or_else(|| entry.id.clone()),
+                    artist: known
+                        .as_ref()
+                        .and_then(|track| track.artist.clone())
+                        .or_else(|| entry.artist.clone()),
+                    album: known
+                        .as_ref()
+                        .and_then(|track| track.album.clone())
+                        .or_else(|| snapshot.title.clone()),
+                    duration_s: known
+                        .as_ref()
+                        .and_then(|track| track.duration_s)
+                        .or(entry.duration_s),
                     ext: path_ref
                         .extension()
-                        .map(|value| value.to_string_lossy().to_string()),
+                        .map(|ext| ext.to_string_lossy().into_owned()),
                     filesize: file_size(path_ref),
-                    thumbnail_path: find_thumbnail_for(path_ref)
+                    thumbnail_path: known
+                        .as_ref()
+                        .and_then(|track| track.thumbnail_path.clone())
+                        .or_else(|| find_thumbnail_for(path_ref))
                         .or_else(|| entry.thumbnail_url.clone()),
-                    path,
+                    path: path.clone(),
                 };
-                self.db
-                    .upsert_track(&task.playlist_id, entry.position, &track)?;
-                recovered += 1;
-                self.update(&task.id, |task| {
-                    task.downloaded = recovered;
-                    task.current = Some(track.title.clone());
-                    task.progress_pct = Some(((index + 1) as f64 / total) * 20.0);
-                });
-                continue;
+                if !linked.contains(&entry.id)
+                    || known.as_ref().is_some_and(|known| known.path != track.path)
+                {
+                    self.db.append_synced_track(&playlist, &track)?;
+                }
+                completed += 1;
+                recovered += i64::from(known.is_none());
+            } else if entry.is_live || entry.is_upcoming {
+                live_skips += 1;
+                completed += 1;
+            } else {
+                let positions = missing_positions.entry(entry.id.clone()).or_default();
+                if positions.is_empty() {
+                    urls.push(entry.url.clone());
+                }
+                positions.push(entry.position);
             }
-
-            missing.push(entry.clone());
+            self.update_progress(&task.id, |task| {
+                task.completed = Some(completed);
+                task.set_progress(aggregate_progress(completed, total, 0.0));
+            });
         }
 
-        if missing.is_empty() {
+        let live_warning = (live_skips > 0)
+            .then(|| format!("{live_skips} live or upcoming entries require a manual recording"));
+        if urls.is_empty() {
+            self.update(&task.id, |task| task.status = "finalizing".to_string());
+            self.sync_playlist_order(&playlist.id, &snapshot.entries)?;
             return Ok(YtDlpRun {
                 downloaded: recovered,
-                warning: None,
+                warning: live_warning,
                 incomplete: false,
             });
         }
 
         self.update(&task.id, |task| {
             task.status = "downloading".to_string();
-            task.current = Some(format!(
-                "Downloading {} missing of {}",
-                missing.len(),
-                snapshot.entries.len()
-            ));
-            task.message = Some("Existing tracks were linked without re-downloading".to_string());
-            task.progress_pct = Some(20.0);
+            task.completed = Some(completed);
+            task.downloaded = recovered;
+            task.set_progress(aggregate_progress(completed, total, 0.0));
         });
 
-        let urls = missing
-            .into_iter()
-            .map(|entry| entry.url)
-            .collect::<Vec<_>>();
         match self
-            .run_yt_dlp_download(task, Some(urls), &positions)
+            .run_yt_dlp_download(task, &playlist, &urls, missing_positions, completed)
             .await
         {
-            Ok(run) => Ok(YtDlpRun {
-                downloaded: recovered + run.downloaded,
-                warning: run.warning,
-                incomplete: run.incomplete,
-            }),
-            Err(detail) if recovered > 0 => Ok(YtDlpRun {
-                downloaded: recovered,
-                warning: Some(format!(
-                    "{} track(s) linked; missing tracks failed: {detail}",
-                    recovered
-                )),
+            Ok(mut run) => {
+                run.downloaded += recovered;
+                if run.warning.is_none() {
+                    run.warning = live_warning;
+                }
+                if !run.incomplete {
+                    self.update(&task.id, |task| task.status = "finalizing".to_string());
+                    self.sync_playlist_order(&playlist.id, &snapshot.entries)?;
+                }
+                Ok(run)
+            }
+            Err(detail) if completed > live_skips => Ok(YtDlpRun {
+                downloaded: self
+                    .get_task(&task.id)
+                    .map_or(recovered, |task| task.downloaded),
+                warning: Some(detail),
                 incomplete: true,
             }),
             Err(detail) => Err(detail),
         }
     }
 
+    fn sync_playlist_order(
+        &self,
+        playlist_id: &str,
+        entries: &[PlaylistEntry],
+    ) -> Result<(), String> {
+        let linked: HashSet<_> = self
+            .db
+            .list_playlist_tracks_sorted(playlist_id, None, None)?
+            .into_iter()
+            .filter(|track| finalized_audio_file(Path::new(&track.path)))
+            .map(|track| track.id)
+            .collect();
+        let ordered: Vec<_> = entries
+            .iter()
+            .filter(|entry| linked.contains(&entry.id))
+            .map(|entry| (entry.position, entry.id.clone()))
+            .collect();
+        self.db.sync_playlist_positions(playlist_id, &ordered)
+    }
+
     async fn run_yt_dlp_download(
         &self,
         task: &SyncTask,
-        urls: Option<Vec<String>>,
-        known_positions: &HashMap<String, i64>,
+        playlist: &Playlist,
+        urls: &[String],
+        mut positions: HashMap<String, Vec<i64>>,
+        mut completed: i64,
     ) -> Result<YtDlpRun, String> {
         let config = self.config.get();
         let library_dir = PathBuf::from(&config.library_dir);
-        fs::create_dir_all(&library_dir).map_err(|e| {
-            format!(
-                "Failed to create library directory {}: {e}",
-                library_dir.display()
-            )
-        })?;
-
-        let archive = self.config.archive_path();
         let output_template = library_dir
             .join("%(uploader)s")
-            .join("%(title)s [%(id)s].%(ext)s")
-            .to_string_lossy()
-            .to_string();
+            .join("%(title)s [%(id)s].%(ext)s");
+        let total = completed
+            + positions
+                .values()
+                .map(|slots| slots.len() as i64)
+                .sum::<i64>();
+        let starting_downloads = self.get_task(&task.id).map_or(0, |task| task.downloaded);
 
         let mut command = Command::new(self.config.resolve_yt_dlp());
         apply_headless_flags(&mut command);
         command
+            .kill_on_drop(true)
             .arg("-f")
             .arg("bestaudio[ext=m4a]/bestaudio")
             .arg("--cookies-from-browser")
             .arg(config.cookies_browser)
             .arg("--extractor-args")
             .arg("youtubetab:skip=authcheck")
+            .arg("--match-filter")
+            .arg("live_status!=?is_live & live_status!=?is_upcoming")
+            .arg("--no-playlist")
             .arg("--add-metadata")
             .arg("--embed-thumbnail")
             .arg("--embed-metadata")
             .arg("--write-thumbnail")
             .arg("--no-overwrites")
-            .arg("--print-json")
+            .arg("--print")
+            .arg("after_move:%()j")
+            .arg("--progress")
             .arg("--newline")
             .arg("--progress-template")
-            .arg("download:%(progress._percent_str)s")
+            .arg("download:download:%(info.id)s\t%(progress._percent_str)s\t%(info.title)s")
             .arg("--ignore-errors")
             .arg("-o")
             .arg(output_template)
+            .arg("--batch-file")
+            .arg("-")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null());
+            .stdin(Stdio::piped());
 
-        if urls.is_none() {
-            command.arg("--download-archive").arg(archive);
-        }
-
-        if let Some(urls) = &urls {
-            command.args(urls);
-        } else {
-            command.arg(&task.source_url);
-        }
-
-        let mut child = command.spawn().map_err(|e| {
-            format!(
-                "Failed to start yt-dlp. Put yt-dlp.exe next to the app, set yt_dlp_path in config.toml, or install it in PATH: {e}"
-            )
-        })?;
-
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Failed to start yt-dlp: {error}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "yt-dlp input is unavailable".to_string())?;
         let stdout = child
             .stdout
             .take()
@@ -523,81 +636,70 @@ impl SyncManager {
             .stderr
             .take()
             .ok_or_else(|| "yt-dlp stderr was not captured".to_string())?;
+        let urls = urls.join("\n") + "\n";
+        let writer = tokio::spawn(async move { stdin.write_all(urls.as_bytes()).await });
 
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_capture = stderr_lines.clone();
-        let stderr_manager = self.clone();
-        let stderr_task_id = task.id.clone();
         let stderr_reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let line = line.trim().to_string();
+                let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
                 if let Ok(mut captured) = stderr_capture.lock() {
-                    captured.push(line.clone());
+                    captured.push(line.chars().take(400).collect());
                     if captured.len() > 20 {
                         captured.remove(0);
                     }
                 }
-                stderr_manager.update(&stderr_task_id, |task| {
-                    task.message = Some(line.clone());
-                });
             }
         });
 
-        let mut downloaded = 0_i64;
-        let mut position = 0_i64;
+        let mut downloaded = 0;
         let mut lines = BufReader::new(stdout).lines();
         let read: Result<(), String> = async {
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .map_err(|e| format!("Failed reading yt-dlp output: {e}"))?
-        {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some(percent) = parse_progress_line(trimmed) {
-                self.update(&task.id, |task| {
-                    task.progress_pct = Some(percent);
-                    task.status = "downloading".to_string();
-                });
-                continue;
-            }
-
-            if trimmed.starts_with('{') {
-                let value = serde_json::from_str::<Value>(trimmed)
-                    .map_err(|e| format!("yt-dlp returned invalid JSON: {e}"))?;
-                if let Some((track, json_position)) = extract_track(&value, &library_dir) {
-                    position = json_position
-                        .or_else(|| known_positions.get(&track.id).copied())
-                        .unwrap_or(position + 1);
-                    self.db.upsert_track(&task.playlist_id, position, &track)?;
-                    downloaded += 1;
-                    self.update(&task.id, |task| {
-                        task.downloaded = downloaded;
-                        task.current = Some(track.title.clone());
-                        task.progress_pct = Some(100.0);
+            while let Some(line) = lines
+                .next_line()
+                .await
+                .map_err(|error| format!("Failed reading yt-dlp output: {error}"))?
+            {
+                let trimmed = line.trim();
+                if let Some((id, percent, title)) = parse_progress_line(trimmed) {
+                    let count = positions.get(id).map_or(0, Vec::len) as f64;
+                    self.update_progress(&task.id, |task| {
+                        task.current = Some(title.to_string());
+                        task.set_progress(aggregate_progress(
+                            completed,
+                            total,
+                            count * percent / 100.0,
+                        ));
                     });
+                } else if trimmed.starts_with('{') {
+                    let value = serde_json::from_str::<Value>(trimmed)
+                        .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
+                    if let Some(track) = extract_track(&value, &library_dir) {
+                        if let Some(slots) = positions.remove(&track.id) {
+                            self.db.append_synced_track(playlist, &track)?;
+                            completed += slots.len() as i64;
+                            downloaded += 1;
+                            self.update(&task.id, |task| {
+                                task.downloaded = starting_downloads + downloaded;
+                                task.completed = Some(completed);
+                                task.current = Some(track.title.clone());
+                                task.set_progress(aggregate_progress(completed, total, 0.0));
+                            });
+                        }
+                    }
                 }
-            } else if trimmed.contains("has already been recorded in the archive") {
-                self.update(&task.id, |task| {
-                    task.message = Some("Already in archive".to_string());
-                });
             }
-        }
-        Ok(())
+            Ok(())
         }
         .await;
         if let Err(error) = read {
-            // The task is about to be reported as failed: yt-dlp must not keep
-            // writing into the library behind that report.
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            writer.abort();
             stderr_reader.abort();
             return Err(error);
         }
@@ -605,20 +707,10 @@ impl SyncManager {
         let status = child
             .wait()
             .await
-            .map_err(|e| format!("Failed waiting for yt-dlp: {e}"))?;
+            .map_err(|error| format!("Failed waiting for yt-dlp: {error}"))?;
         let _ = stderr_reader.await;
         if !status.success() {
             let detail = format_yt_dlp_failure(&status.to_string(), &stderr_lines);
-            if downloaded > 0 {
-                return Ok(YtDlpRun {
-                    downloaded,
-                    warning: Some(detail),
-                    incomplete: true,
-                });
-            }
-            // Some entries are unavailable at the source (deleted/private/region-locked):
-            // yt-dlp exits with code 1 even though there is nothing left to download. This is
-            // a skip, not a sync failure.
             let (errors, unavailable) = yt_dlp_error_stats(&stderr_lines);
             if errors > 0 && errors == unavailable {
                 return Ok(YtDlpRun {
@@ -629,9 +721,35 @@ impl SyncManager {
                     incomplete: false,
                 });
             }
-            return Err(detail);
+            return if downloaded > 0 {
+                Ok(YtDlpRun {
+                    downloaded,
+                    warning: Some(detail),
+                    incomplete: true,
+                })
+            } else {
+                Err(detail)
+            };
         }
-
+        writer
+            .await
+            .map_err(|error| format!("Download input failed: {error}"))?
+            .map_err(|error| format!("Sending links to yt-dlp failed: {error}"))?;
+        if !positions.is_empty() {
+            let detail = format!(
+                "{} individual sources produced no playable audio",
+                positions.len()
+            );
+            return if downloaded > 0 {
+                Ok(YtDlpRun {
+                    downloaded,
+                    warning: Some(detail),
+                    incomplete: true,
+                })
+            } else {
+                Err(detail)
+            };
+        }
         Ok(YtDlpRun {
             downloaded,
             warning: None,
@@ -652,6 +770,7 @@ impl SyncManager {
             .arg("--dump-single-json")
             .arg("--ignore-errors")
             .arg("--no-warnings")
+            .arg("--")
             .arg(source_url)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -680,22 +799,53 @@ impl SyncManager {
         let json = stdout
             .lines()
             .find(|line| line.trim_start().starts_with('{'))
-            .ok_or_else(|| "yt-dlp metadata scan did not return JSON".to_string())?;
+            .ok_or_else(|| {
+                if stderr.trim().is_empty() {
+                    "yt-dlp metadata scan did not return JSON".to_string()
+                } else {
+                    format!("yt-dlp could not open the source: {}", stderr.trim())
+                }
+            })?;
         let value = serde_json::from_str::<Value>(json)
             .map_err(|e| format!("yt-dlp metadata JSON was invalid: {e}"))?;
         Ok(extract_playlist_snapshot(&value, source_url))
     }
 
-    fn start_playlist(&self, playlist: Playlist) -> Result<String, String> {
-        if let Some(existing_id) = self.active_task_for_playlist(&playlist.id) {
-            return Ok(existing_id);
+    fn start_playlist(&self, playlist: Playlist, background: bool) -> Result<String, String> {
+        let key = source_key(&parse_source(&playlist.source_url)?);
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        if let Some(active) = queue.entries.values_mut().find(|entry| {
+            !entry.task.is_finished()
+                && (entry.source_key == key || entry.task.playlist_id == playlist.id)
+        }) {
+            active.background &= background;
+            return Ok(active.task.id.clone());
+        }
+        if queue
+            .entries
+            .values()
+            .filter(|entry| !entry.task.is_finished())
+            .count()
+            >= MAX_PENDING_TASKS
+        {
+            return Err("Too many downloads are waiting in the queue".to_string());
         }
 
-        let task_id = format!("sync:{}:{}", now_ts(), stable_hash(&playlist.source_url));
+        queue.sequence += 1;
+        let sequence = queue.sequence;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let task_id = format!("sync-{}-{}-{sequence}", now.as_nanos(), std::process::id());
+        let name = playlist.name.trim();
         let task = SyncTask {
             id: task_id.clone(),
             playlist_id: playlist.id,
-            label: playlist.name,
+            label: if parse_source(name).is_ok() {
+                String::new()
+            } else {
+                name.to_string()
+            },
             source_url: playlist.source_url,
             status: "queued".to_string(),
             progress_pct: None,
@@ -705,63 +855,457 @@ impl SyncManager {
             queued_at: now_ts(),
             started_at: None,
             finished_at: None,
+            revision: 0,
+            kind: "unknown".to_string(),
+            total: None,
+            completed: None,
+            record_seconds: None,
+            recorded_seconds: None,
         };
-        self.tasks
-            .lock()
-            .expect("sync task lock poisoned")
-            .insert(task_id.clone(), task);
+        let (cancel, _) = watch::channel(false);
+        queue.entries.insert(
+            task_id.clone(),
+            TaskEntry {
+                task,
+                source_key: key,
+                sequence,
+                background,
+                cancel,
+                last_progress: None,
+                thumbnail_url: playlist.thumbnail_path,
+            },
+        );
+        queue.changed();
+        drop(queue);
+        self.emit();
+
+        let manager = self.clone();
+        let run_id = task_id.clone();
+        tauri::async_runtime::spawn(async move { manager.run_task(run_id).await });
+        Ok(task_id)
+    }
+
+    fn offer_recording(&self, task: &SyncTask, snapshot: PlaylistSnapshot) {
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let Some(entry) = queue.entries.get_mut(&task.id) else {
+            return;
+        };
+        entry.task.kind = "live".to_string();
+        if let Some(title) = snapshot.title {
+            entry.task.label = title;
+        }
+        entry.thumbnail_url = snapshot.thumbnail_url;
+        if entry.background {
+            entry.task.finish(
+                "cancelled",
+                Some("Live broadcasts require a manual recording"),
+            );
+        } else {
+            entry.task.status = "awaiting_duration".to_string();
+            entry.task.finished_at = None;
+        }
+        queue.changed();
+        drop(queue);
+        self.emit();
+    }
+
+    pub fn start_recording(
+        &self,
+        task_id: String,
+        duration_seconds: u64,
+    ) -> Result<String, String> {
+        if !(1..=MAX_RECORD_SECONDS).contains(&duration_seconds) {
+            return Err("Choose a recording length between 1 second and 24 hours".to_string());
+        }
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let entry = queue
+            .entries
+            .get_mut(&task_id)
+            .ok_or_else(|| "Download task was not found".to_string())?;
+        if entry.task.kind == "live"
+            && entry.task.record_seconds.is_some()
+            && !entry.task.is_finished()
+        {
+            return Ok(task_id);
+        }
+        if entry.task.status != "awaiting_duration" {
+            return Err("This task is not waiting for a recording duration".to_string());
+        }
+        entry.task.status = "queued".to_string();
+        entry.task.record_seconds = Some(duration_seconds);
+        let cancel = entry.cancel.subscribe();
+        let thumbnail = entry.thumbnail_url.clone();
+        queue.changed();
+        drop(queue);
         self.emit();
 
         let manager = self.clone();
         let run_id = task_id.clone();
         tauri::async_runtime::spawn(async move {
-            manager.run_task(run_id).await;
+            manager
+                .run_recording(
+                    &run_id,
+                    Duration::from_secs(duration_seconds),
+                    cancel,
+                    thumbnail,
+                )
+                .await;
         });
-
         Ok(task_id)
     }
 
-    fn active_task_for_playlist(&self, playlist_id: &str) -> Option<String> {
-        self.tasks
-            .lock()
-            .expect("sync task lock poisoned")
-            .values()
-            .find(|task| {
-                task.playlist_id == playlist_id
-                    && matches!(task.status.as_str(), "queued" | "checking" | "downloading")
+    pub fn cancel(&self, task_id: String) -> Result<(), String> {
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let entry = queue
+            .entries
+            .get_mut(&task_id)
+            .ok_or_else(|| "Download task was not found".to_string())?;
+        if entry.task.status == "cancelled" {
+            return Ok(());
+        }
+        if !cancel_recording(entry) {
+            return Err("This recording can no longer be cancelled".to_string());
+        }
+        queue.changed();
+        drop(queue);
+        self.emit();
+        Ok(())
+    }
+
+    pub fn cancel_recordings(&self) {
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let mut changed = false;
+        for entry in queue.entries.values_mut() {
+            changed |= cancel_recording(entry);
+        }
+        if changed {
+            queue.changed();
+            drop(queue);
+            self.emit();
+        }
+    }
+
+    pub fn retry(&self, task_id: String) -> Result<String, String> {
+        let task = self
+            .get_task(&task_id)
+            .ok_or_else(|| "Download task was not found".to_string())?;
+        if !matches!(task.status.as_str(), "error" | "partial" | "cancelled") {
+            return Err("Only failed or cancelled tasks can be retried".to_string());
+        }
+        self.start_url(task.source_url, Some(task.label))
+    }
+
+    async fn run_recording(
+        &self,
+        task_id: &str,
+        duration: Duration,
+        mut cancel: watch::Receiver<bool>,
+        thumbnail: Option<String>,
+    ) {
+        let permit = tokio::select! {
+            permit = self.recording_slot.acquire() => permit,
+            _ = cancelled(&mut cancel) => return,
+        };
+        let Ok(_permit) = permit else { return };
+        let Some(task) = self.get_task(task_id) else {
+            return;
+        };
+        if task.is_finished() || *cancel.borrow() {
+            return;
+        }
+
+        self.update(task_id, |task| {
+            task.status = "recording".to_string();
+            task.started_at = Some(now_ts());
+            task.recorded_seconds = Some(0.0);
+            task.progress_pct = Some(0.0);
+        });
+        if *cancel.borrow() {
+            self.update(task_id, |task| task.finish("cancelled", None));
+            return;
+        }
+
+        let library_dir = PathBuf::from(&self.config.get().library_dir);
+        let staging_dir = library_dir.join(RECORDING_STAGING).join(task_id);
+        let mut created_staging = false;
+        let mut seconds = 0.0_f64;
+        let result = async {
+            let staging_root = staging_dir
+                .parent()
+                .ok_or_else(|| "Failed to locate the recording folder".to_string())?;
+            fs::create_dir_all(staging_root)
+                .map_err(|error| format!("Failed to prepare the recording folder: {error}"))?;
+            fs::create_dir(&staging_dir)
+                .map_err(|error| format!("Failed to create the recording folder: {error}"))?;
+            created_staging = true;
+            let output = record_live(
+                &self.config,
+                &task.source_url,
+                &staging_dir,
+                duration,
+                cancel.clone(),
+                |elapsed| {
+                    seconds = seconds.max(elapsed);
+                    self.update_progress(task_id, |task| {
+                        task.recorded_seconds = Some(seconds);
+                        task.set_progress(seconds * 100.0 / duration.as_secs_f64());
+                    });
+                },
+            )
+            .await?;
+            self.begin_recording_finalization(task_id, seconds)?;
+            self.publish_recording(&task, &output, &library_dir, thumbnail, seconds)
+        }
+        .await;
+
+        // The source is a single uniquely named directory created for this attempt.
+        if created_staging {
+            let _ = fs::remove_file(staging_dir.join("live.m4a"));
+            let _ = fs::remove_dir(&staging_dir);
+        }
+        self.update(task_id, |task| match result {
+            Ok(()) if seconds + 1.0 < duration.as_secs_f64() => {
+                task.downloaded = 1;
+                task.finish(
+                    "partial",
+                    Some("The broadcast ended early. The recorded audio was saved"),
+                );
+            }
+            Ok(()) => {
+                task.progress_pct = Some(100.0);
+                task.downloaded = 1;
+                task.finish("done", None);
+            }
+            Err(_) if *cancel.borrow() => task.finish("cancelled", None),
+            Err(error) => task.finish("error", Some(&sanitize_detail(&error))),
+        });
+    }
+
+    fn begin_recording_finalization(&self, task_id: &str, seconds: f64) -> Result<(), String> {
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let entry = queue
+            .entries
+            .get_mut(task_id)
+            .ok_or_else(|| "Download task was not found".to_string())?;
+        if *entry.cancel.borrow() || entry.task.is_finished() {
+            return Err("Recording cancelled".to_string());
+        }
+        entry.task.status = "finalizing".to_string();
+        entry.task.recorded_seconds = Some(seconds);
+        queue.changed();
+        drop(queue);
+        self.emit();
+        Ok(())
+    }
+
+    fn publish_recording(
+        &self,
+        task: &SyncTask,
+        staged: &Path,
+        library_dir: &Path,
+        thumbnail: Option<String>,
+        seconds: f64,
+    ) -> Result<(), String> {
+        let folder = library_dir.join("Live recordings");
+        fs::create_dir_all(&folder)
+            .map_err(|error| format!("Failed to prepare the library folder: {error}"))?;
+        let id = format!("live-{}", task.id);
+        let stem: String = task
+            .label
+            .chars()
+            .map(|ch| {
+                if ch.is_control() || "<>:\"/\\|?*".contains(ch) {
+                    '_'
+                } else {
+                    ch
+                }
             })
-            .map(|task| task.id.clone())
+            .take(80)
+            .collect();
+        let filename = format!("{} [{id}].m4a", stem.trim());
+        let path = folder.join(filename);
+        let filesize = file_size(staged)
+            .filter(|size| *size > 0)
+            .ok_or_else(|| "The finished recording is empty".to_string())?;
+        let track = DownloadedTrack {
+            id,
+            title: task.label.clone(),
+            artist: None,
+            album: Some(task.label.clone()),
+            duration_s: (seconds > 0.0).then(|| seconds.round() as i64),
+            path: path.to_string_lossy().into_owned(),
+            ext: Some("m4a".to_string()),
+            filesize: Some(filesize),
+            thumbnail_path: thumbnail.clone(),
+        };
+        let playlist = task.playlist(None, thumbnail);
+        self.db.stage_recording(&playlist, &track)?;
+        if let Err(error) = fs::rename(staged, path) {
+            let _ = self.db.discard_pending_recording(&track.id);
+            return Err(format!(
+                "Failed to save the recording in the library: {error}"
+            ));
+        }
+        self.db.publish_synced_track(&playlist, 0, &track, true)
     }
 
     fn get_task(&self, task_id: &str) -> Option<SyncTask> {
-        self.tasks
+        self.queue
             .lock()
             .expect("sync task lock poisoned")
+            .entries
             .get(task_id)
-            .cloned()
+            .map(|entry| entry.task.clone())
     }
 
-    fn update<F>(&self, task_id: &str, update: F)
-    where
-        F: FnOnce(&mut SyncTask),
-    {
-        if let Some(task) = self
-            .tasks
-            .lock()
-            .expect("sync task lock poisoned")
-            .get_mut(task_id)
-        {
-            update(task);
+    fn update(&self, task_id: &str, update: impl FnOnce(&mut SyncTask)) {
+        self.apply_update(task_id, false, update);
+    }
+
+    fn update_progress(&self, task_id: &str, update: impl FnOnce(&mut SyncTask)) {
+        self.apply_update(task_id, true, update);
+    }
+
+    fn apply_update(&self, task_id: &str, progress: bool, update: impl FnOnce(&mut SyncTask)) {
+        let mut queue = self.queue.lock().expect("sync task lock poisoned");
+        let Some(entry) = queue.entries.get_mut(task_id) else {
+            return;
+        };
+        if entry.task.is_finished() {
+            return;
         }
+        if progress {
+            let now = Instant::now();
+            if entry
+                .last_progress
+                .is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
+            {
+                return;
+            }
+            entry.last_progress = Some(now);
+        }
+        update(&mut entry.task);
+        queue.changed();
+        drop(queue);
         self.emit();
     }
 
     fn emit(&self) {
         unidtk_api::emit(
             "sync-tasks",
-            serde_json::to_value(self.tasks()).unwrap_or(serde_json::Value::Null),
+            serde_json::to_value(self.tasks()).unwrap_or(Value::Null),
         );
     }
+}
+
+fn cancel_recording(entry: &mut TaskEntry) -> bool {
+    if entry.task.kind != "live"
+        || !matches!(
+            entry.task.status.as_str(),
+            "queued" | "recording" | "awaiting_duration"
+        )
+    {
+        return false;
+    }
+    entry.cancel.send_replace(true);
+    if entry.task.status != "recording" {
+        entry.task.finish("cancelled", None);
+    }
+    true
+}
+
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        let requested = *cancel.borrow_and_update();
+        if requested || cancel.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn aggregate_progress(completed: i64, total: i64, fraction: f64) -> f64 {
+    (completed as f64 + fraction) * 100.0 / total.max(1) as f64
+}
+
+fn parse_source(input: &str) -> Result<tauri::Url, String> {
+    let invalid = || "Enter a valid HTTP or HTTPS media URL".to_string();
+    if input.is_empty() || input.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let url = tauri::Url::parse(input).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+fn is_youtube(url: &tauri::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some(
+            "www.youtube.com" | "youtube.com" | "music.youtube.com" | "m.youtube.com" | "youtu.be"
+        )
+    )
+}
+
+fn source_key(url: &tauri::Url) -> String {
+    if is_youtube(url) {
+        if let Some((_, list)) = url.query_pairs().find(|(name, value)| {
+            name == "list"
+                && !value.is_empty()
+                && value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        }) {
+            return format!("youtube:playlist:{list}");
+        }
+        let id = if url.path() == "/watch" {
+            url.query_pairs()
+                .find(|(name, _)| name == "v")
+                .map(|(_, id)| id.into_owned())
+        } else {
+            let path = url.path();
+            let path_id = if url.host_str() == Some("youtu.be") {
+                path.strip_prefix('/')
+            } else {
+                ["/live/", "/shorts/", "/embed/"]
+                    .into_iter()
+                    .find_map(|prefix| path.strip_prefix(prefix))
+            };
+            path_id.map(|id| id.trim_end_matches('/').to_string())
+        };
+        if let Some(id) = id.filter(|id| crate::library::db::is_youtube_id(id)) {
+            return format!("youtube:video:{id}");
+        }
+    }
+    let mut url = url.clone();
+    url.set_fragment(None);
+    format!("url:{url}")
+}
+
+fn sanitize_detail(message: &str) -> String {
+    if message.contains(":\\")
+        || message.contains(":/") && !message.contains("://")
+        || message.contains("/home/")
+        || message.contains("/Users/")
+    {
+        return "The download tool reported a local file or browser-session error".to_string();
+    }
+    message
+        .split_whitespace()
+        .map(|word| {
+            let lower = word.to_ascii_lowercase();
+            if lower.contains("http://") || lower.contains("https://") {
+                "[URL]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(500)
+        .collect()
 }
 
 // yt-dlp refuses to work reliably once its build is >90 days old (YouTube
@@ -812,10 +1356,7 @@ const AUTO_SYNC_STARTUP_DELAY_SECS: u64 = 90;
 /// Periodically re-sync every local playlist against its YouTube/YTM source:
 /// new tracks download, removed tracks are pruned from the playlist links.
 /// Controlled by `auto_sync_enabled` / `auto_sync_interval_hours` in config.toml.
-pub async fn spawn_auto_playlist_sync(
-    sync: SyncManager,
-    config: ConfigStore,
-) {
+pub async fn spawn_auto_playlist_sync(sync: SyncManager, config: ConfigStore) {
     tokio::time::sleep(Duration::from_secs(AUTO_SYNC_STARTUP_DELAY_SECS)).await;
 
     loop {
@@ -879,14 +1420,20 @@ pub async fn update_yt_dlp(config: ConfigStore) -> Result<String, String> {
     }
 }
 
-fn parse_progress_line(line: &str) -> Option<f64> {
-    let value = line.strip_prefix("download:")?.trim();
-    let number = value
+fn parse_progress_line(line: &str) -> Option<(&str, f64, &str)> {
+    let mut fields = line.strip_prefix("download:")?.splitn(3, '\t');
+    let id = fields.next()?;
+    let percent = fields
+        .next()?
+        .trim()
         .trim_end_matches('%')
         .trim()
-        .split_whitespace()
-        .next()?;
-    number.parse::<f64>().ok()
+        .parse::<f64>()
+        .ok()?;
+    let title = fields.next().unwrap_or_default();
+    percent
+        .is_finite()
+        .then_some((id, percent.clamp(0.0, 100.0), title))
 }
 
 /// Counts the yt-dlp error lines, and how many of them mean "entry unavailable at the
@@ -935,9 +1482,7 @@ fn format_yt_dlp_failure(status: &str, stderr_lines: &Arc<Mutex<Vec<String>>>) -
 }
 
 fn is_playlist_source(source_url: &str) -> bool {
-    let lower = source_url.to_ascii_lowercase();
-    (lower.contains("youtube.com/playlist") || lower.contains("music.youtube.com/playlist"))
-        && lower.contains("list=")
+    parse_source(source_url).is_ok_and(|url| source_key(&url).starts_with("youtube:playlist:"))
 }
 
 fn extract_playlist_snapshot(value: &Value, source_url: &str) -> PlaylistSnapshot {
@@ -959,6 +1504,7 @@ fn extract_playlist_snapshot(value: &Value, source_url: &str) -> PlaylistSnapsho
         title,
         thumbnail_url,
         entries,
+        is_playlist: value.get("entries").is_some(),
     }
 }
 
@@ -991,7 +1537,8 @@ fn extract_playlist_entry(
     let position =
         int_field(value, &["playlist_index", "playlist_autonumber"]).unwrap_or(fallback_position);
     let url = string_field(value, &["webpage_url", "original_url", "url"])
-        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .and_then(|url| parse_source(&url).ok())
+        .map(|url| url.to_string())
         .unwrap_or_else(|| {
             if source_url.contains("music.youtube.com") {
                 format!("https://music.youtube.com/watch?v={id}")
@@ -1008,10 +1555,13 @@ fn extract_playlist_entry(
         thumbnail_url: thumbnail_url(value),
         url,
         position,
+        is_live: value.get("is_live").and_then(Value::as_bool) == Some(true)
+            || value.get("live_status").and_then(Value::as_str) == Some("is_live"),
+        is_upcoming: value.get("live_status").and_then(Value::as_str) == Some("is_upcoming"),
     })
 }
 
-fn extract_track(value: &Value, library_dir: &Path) -> Option<(DownloadedTrack, Option<i64>)> {
+fn extract_track(value: &Value, library_dir: &Path) -> Option<DownloadedTrack> {
     let id = string_field(value, &["id", "display_id"])?;
     let title = string_field(value, &["title", "track", "fulltitle"]).unwrap_or_else(|| id.clone());
     let artist = string_field(value, &["artist", "uploader", "creator", "channel"]);
@@ -1029,6 +1579,7 @@ fn extract_track(value: &Value, library_dir: &Path) -> Option<(DownloadedTrack, 
     let path = requested
         .and_then(|download| string_field(download, &["filepath", "filename", "_filename"]))
         .or_else(|| string_field(value, &["filepath", "_filename", "filename"]))
+        .filter(|path| finalized_audio_file(Path::new(path)))
         .or_else(|| locate_download_by_id(library_dir, &id));
     let path = path?;
     let path_ref = Path::new(&path);
@@ -1041,42 +1592,63 @@ fn extract_track(value: &Value, library_dir: &Path) -> Option<(DownloadedTrack, 
         .or_else(|| int_field(value, &["filesize", "filesize_approx"]))
         .or_else(|| file_size(path_ref));
     let thumbnail_path = find_thumbnail_for(path_ref).or_else(|| thumbnail_url(value));
-    let playlist_index = int_field(value, &["playlist_index"]);
-
-    Some((
-        DownloadedTrack {
-            id,
-            title,
-            artist,
-            album,
-            duration_s,
-            path,
-            ext,
-            filesize,
-            thumbnail_path,
-        },
-        playlist_index,
-    ))
+    Some(DownloadedTrack {
+        id,
+        title,
+        artist,
+        album,
+        duration_s,
+        path,
+        ext,
+        filesize,
+        thumbnail_path,
+    })
 }
-
 
 fn locate_download_by_id(library_dir: &Path, id: &str) -> Option<String> {
     let entries = fs::read_dir(library_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = locate_download_by_id(&path, id) {
-                return Some(found);
+            if entry.file_name() != RECORDING_STAGING {
+                if let Some(found) = locate_download_by_id(&path, id) {
+                    return Some(found);
+                }
             }
-        } else if path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().contains(&format!("[{id}]")))
-            .unwrap_or(false)
+        } else if finalized_audio_file(&path)
+            && path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().contains(&format!("[{id}]")))
+                .unwrap_or(false)
         {
             return Some(path.to_string_lossy().to_string());
         }
     }
     None
+}
+
+fn finalized_audio_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "m4a"
+                | "mp3"
+                | "opus"
+                | "ogg"
+                | "webm"
+                | "flac"
+                | "aac"
+                | "wav"
+                | "mka"
+                | "mp4"
+                | "m4b"
+                | "oga"
+        )
+    ) && fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 /// Walk `library_dir` once and return a map from yt-dlp track id (extracted
@@ -1092,16 +1664,13 @@ fn build_library_index(library_dir: &Path) -> HashMap<String, String> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                if entry.file_name() != RECORDING_STAGING {
+                    stack.push(path);
+                }
                 continue;
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            match ext.as_deref() {
-                Some("m4a" | "mp3" | "opus" | "ogg" | "webm" | "flac" | "aac" | "wav") => {}
-                _ => continue,
+            if !finalized_audio_file(&path) {
+                continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -1128,7 +1697,9 @@ pub fn find_thumbnail_for(audio_path: &Path) -> Option<String> {
     if stem.ends_with(".part") {
         stem = stem[..stem.len() - 5].to_string();
     }
-    for ext in [".m4a", ".mp3", ".opus", ".ogg", ".webm", ".flac", ".aac", ".wav"] {
+    for ext in [
+        ".m4a", ".mp3", ".opus", ".ogg", ".webm", ".flac", ".aac", ".wav",
+    ] {
         if stem.to_ascii_lowercase().ends_with(ext) {
             stem = stem[..stem.len() - ext.len()].to_string();
             break;
@@ -1149,8 +1720,12 @@ pub fn find_thumbnail_for(audio_path: &Path) -> Option<String> {
                     for entry in entries.flatten() {
                         let path = entry.path();
                         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                            if matches!(ext.to_ascii_lowercase().as_str(), "webp" | "jpg" | "jpeg" | "png") {
-                                if let Some(entry_stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            if matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "webp" | "jpg" | "jpeg" | "png"
+                            ) {
+                                if let Some(entry_stem) = path.file_stem().and_then(|s| s.to_str())
+                                {
                                     if entry_stem.contains(&format!("[{id}]")) {
                                         return Some(path.to_string_lossy().to_string());
                                     }
@@ -1165,27 +1740,23 @@ pub fn find_thumbnail_for(audio_path: &Path) -> Option<String> {
     None
 }
 
-fn short_source_label(url: &str) -> String {
-    if url.chars().count() <= 54 {
-        url.to_string()
-    } else {
-        format!("{}...", url.chars().take(54).collect::<String>())
-    }
-}
-
 #[cfg(test)]
 mod outcome_tests {
     use super::{output_within, run_outcome, YtDlpRun};
     use std::time::Duration;
 
     fn run(downloaded: i64, warning: Option<&str>, incomplete: bool) -> YtDlpRun {
-        YtDlpRun { downloaded, warning: warning.map(str::to_string), incomplete }
+        YtDlpRun {
+            downloaded,
+            warning: warning.map(str::to_string),
+            incomplete,
+        }
     }
 
     #[test]
-    fn a_partial_failure_is_an_error_and_is_not_marked_synced() {
+    fn a_partial_failure_is_reported_and_is_not_marked_synced() {
         let (status, message, mark) = run_outcome(&run(3, Some("2 failed"), true));
-        assert_eq!(status, "error");
+        assert_eq!(status, "partial");
         assert!(message.contains("Partial sync") && message.contains("3 track"));
         assert!(!mark);
     }
@@ -1194,8 +1765,11 @@ mod outcome_tests {
     fn skipped_unavailable_entries_and_clean_runs_are_done_and_synced() {
         for (r, expect) in [
             (run(0, Some("4 unavailable"), false), "No new downloads"),
-            (run(2, Some("1 unavailable"), false), "Downloaded 2 track(s); yt-dlp warning"),
-            (run(0, None, false), "archive is up to date"),
+            (
+                run(2, Some("1 unavailable"), false),
+                "Downloaded 2 track(s); yt-dlp warning",
+            ),
+            (run(0, None, false), "already up to date"),
             (run(5, None, false), "Downloaded 5 track(s)"),
         ] {
             let (status, message, mark) = run_outcome(&r);
@@ -1208,7 +1782,10 @@ mod outcome_tests {
     #[cfg(windows)]
     #[test]
     fn a_stalled_process_is_stopped_at_the_limit() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let mut slow = tokio::process::Command::new("cmd");
             slow.args(["/C", "ping -n 20 127.0.0.1 >nul"]);
@@ -1219,26 +1796,57 @@ mod outcome_tests {
 
             let mut quick = tokio::process::Command::new("cmd");
             quick.args(["/C", "echo ok"]);
-            let output = output_within(&mut quick, Duration::from_secs(10), "quick tool").await.unwrap();
+            let output = output_within(&mut quick, Duration::from_secs(10), "quick tool")
+                .await
+                .unwrap();
             assert!(String::from_utf8_lossy(&output.stdout).contains("ok"));
         });
     }
 }
 
 #[cfg(test)]
-mod label_tests {
-    use super::short_source_label;
+mod queue_tests {
+    use super::{
+        aggregate_progress, extract_playlist_snapshot, parse_progress_line, parse_source,
+        sanitize_detail, source_key,
+    };
+    use serde_json::json;
 
     #[test]
-    fn a_long_url_with_multibyte_characters_is_cut_on_a_character() {
-        let url = "я".repeat(60);
-        let label = short_source_label(&url);
-        assert_eq!(label.chars().count(), 57);
-        assert!(label.ends_with("..."));
+    fn equivalent_youtube_urls_share_a_source() {
+        let live = parse_source("https://www.youtube.com/live/rFZHOHl-L8A?si=tracking").unwrap();
+        let watch = parse_source("https://youtube.com/watch?v=rFZHOHl-L8A").unwrap();
+        assert_eq!(source_key(&live), source_key(&watch));
+        assert!(parse_source("--output=x").is_err());
+        assert!(parse_source("https://example.com/x\nhttps://example.com/y").is_err());
     }
 
     #[test]
-    fn a_short_url_is_unchanged() {
-        assert_eq!(short_source_label("https://example.com/list"), "https://example.com/list");
+    fn watch_metadata_identifies_an_active_live_source() {
+        let value = json!({"id":"rFZHOHl-L8A","title":"Example live","live_status":"is_live"});
+        let snapshot =
+            extract_playlist_snapshot(&value, "https://www.youtube.com/watch?v=rFZHOHl-L8A");
+        assert!(!snapshot.is_playlist);
+        assert!(snapshot.entries[0].is_live);
+        assert_eq!(snapshot.title.as_deref(), Some("Example live"));
+    }
+
+    #[test]
+    fn a_track_progress_sample_is_a_fraction_of_the_queue() {
+        let (_, percent, title) = parse_progress_line("download:id\t 50.0%\tТрек").unwrap();
+        assert_eq!(title, "Трек");
+        assert_eq!(aggregate_progress(2, 5, percent / 100.0), 50.0);
+        assert!(parse_progress_line("download:id\tNA\tTrack").is_none());
+    }
+
+    #[test]
+    fn details_omit_signed_urls_and_local_browser_paths() {
+        assert_eq!(
+            sanitize_detail("Failed https://example.test/signed?t=secret"),
+            "Failed [URL]"
+        );
+        assert!(
+            !sanitize_detail("Can't read C:\\Users\\Someone\\cookies.sqlite").contains("Someone")
+        );
     }
 }

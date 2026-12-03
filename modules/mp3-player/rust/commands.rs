@@ -50,6 +50,9 @@ impl AppState {
         )?;
         crate::ai::ai_dj::set_store(ai_dj_store);
         let db = Database::new(ctx.into_db());
+        if let Err(error) = db.recover_pending_recordings() {
+            unidtk_api::log(format!("mp3-player: recording recovery failed: {error}"));
+        }
         // Covers from `<id>.jpg` next to the tracks are repaired once at library start.
         if let Err(error) = db.repair_missing_thumbnails() {
             unidtk_api::log(format!("mp3-player: thumbnail repair failed: {error}"));
@@ -137,10 +140,10 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Shutdown without joins: the analysis latch, the spectrum-capture flag, and a
-    /// best-effort playback pause. Exit does not wait for heavy threads.
+    /// Signal analysis, spectrum capture, live recording, and playback to stop.
     pub fn begin_shutdown(&self) {
         begin_shutdown();
+        self.sync.cancel_recordings();
         if let Ok(guard) = self.audio.lock() {
             if let Some(audio) = guard.as_ref() {
                 audio.detach_for_shutdown();
@@ -245,6 +248,9 @@ unidtk_api::module_commands! {
         write "sync_playlist" "Sync one playlist with its source" |this, playlist_id: String| block(crate::commands::sync_playlist(&this.app_state()?, playlist_id));
         write "sync_all" "Sync every playlist" |this| block(crate::commands::sync_all(&this.app_state()?));
         read_ui "sync_tasks" "Running and finished sync tasks" |this| block(crate::commands::sync_tasks(&this.app_state()?));
+        write "sync_record" "Record a live source for a chosen duration" |this, task_id: String, duration_seconds: u64| this.app_state()?.sync.start_recording(task_id, duration_seconds);
+        write "sync_cancel" "Cancel a download or live recording" |this, task_id: String| this.app_state()?.sync.cancel(task_id);
+        write "sync_retry" "Retry a download or live recording" |this, task_id: String| this.app_state()?.sync.retry(task_id);
         write(long) "update_ytdlp" "Update yt-dlp" |this| block(crate::commands::update_ytdlp(&this.app_state()?));
         write "player_load_queue" "Play a list of tracks" |this, track_ids: Vec<String>, start_index: usize| block(crate::commands::player_load_queue(&this.app_state()?, track_ids, start_index));
         write "player_load_view_queue" "Play the tracks of a library view" |this, playlist_id: Option<String>, search: Option<String>, sort_key: Option<String>, sort_dir: Option<String>, start_index: usize| block(crate::commands::player_load_view_queue( &this.app_state()?, playlist_id, search, sort_key, sort_dir, start_index, ) );
@@ -372,6 +378,7 @@ impl unidtk_api::Module for Mp3PlayerModule {
     fn suspend(&self) -> Result<(), String> {
         SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(state) = self.state() {
+            state.sync.cancel_recordings();
             state.set_visualizer_enabled(false)?;
             let _ = state.player.set_pause(true);
         }
@@ -750,6 +757,81 @@ pub async fn sync_tasks(state: &AppState) -> Result<Vec<SyncTask>, String> {
 
 pub async fn update_ytdlp(state: &AppState) -> Result<String, String> {
     update_yt_dlp(state.config.clone()).await
+}
+
+#[cfg(test)]
+mod live_recording_smoke_test {
+    use super::*;
+    use std::{fs, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}};
+
+    struct TestLibrary(PathBuf);
+
+    impl Drop for TestLibrary {
+        fn drop(&mut self) {
+            if let (Ok(directory), Ok(temp)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize()) {
+                if directory.parent() == Some(temp.as_path()) {
+                    let _ = fs::remove_dir_all(directory);
+                }
+            }
+        }
+    }
+
+    async fn wait_for_status(sync: &SyncManager, id: &str, expected: &str) -> SyncTask {
+        let result = tokio::time::timeout(Duration::from_secs(110), async {
+            loop {
+                if let Some(task) = sync.tasks().into_iter().find(|task| task.id == id) {
+                    if task.status == expected {
+                        return task;
+                    }
+                    assert!(
+                        !matches!(task.status.as_str(), "error" | "partial" | "cancelled" | "done"),
+                        "expected {expected}, found {}: {:?}", task.status, task.message,
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await;
+        result.unwrap_or_else(|_| {
+            let _ = sync.cancel(id.to_string());
+            panic!("Timed out waiting for {expected}");
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live YouTube URL, yt-dlp, FFmpeg and a configured browser profile"]
+    async fn live_source_can_be_recorded_and_published() {
+        let url = std::env::var("UNIDTK_MP3_TEST_LIVE_URL").expect("set UNIDTK_MP3_TEST_LIVE_URL");
+        let dir = std::env::temp_dir().join(format!(
+            "unidtk-live-test-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let library = TestLibrary(dir);
+        let config = ConfigStore::for_test(library.0.join("config.toml"), {
+            let mut config = AppConfig::for_test(library.0.join("music"));
+            config.cookies_browser =
+                std::env::var("UNIDTK_MP3_TEST_COOKIES_BROWSER").unwrap_or_else(|_| "firefox".into());
+            config
+        });
+        let db = Database::new(crate::library::db::memory_module_db());
+        let sync = SyncManager::new(db.clone(), config);
+
+        let id = sync.start_url(url, None).unwrap();
+        let resolved = wait_for_status(&sync, &id, "awaiting_duration").await;
+        assert!(!resolved.label.starts_with("http"));
+        assert!(db.list_playlists().unwrap().is_empty());
+        let id = sync.start_recording(id, 12).unwrap();
+        let completed = wait_for_status(&sync, &id, "done").await;
+        assert_eq!(completed.progress_pct, Some(100.0));
+        let playlists = db.list_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].track_count, 1);
+        assert!(db.playlist_is_recording(&playlists[0].id).unwrap());
+        let tracks = db.list_playlist_tracks(&playlists[0].id).unwrap();
+        assert_eq!(tracks[0].ext.as_deref(), Some("m4a"));
+        assert!(fs::metadata(&tracks[0].path).unwrap().len() > 0);
+        assert!(sync.start_all().unwrap().is_empty());
+    }
 }
 
 // --- Player -----------------------------------------------------------------
