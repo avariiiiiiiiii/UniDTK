@@ -215,9 +215,11 @@ fn spawn_attach_worker(
 }
 
 pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(), String> {
+    let host_started = Instant::now();
     crate::desktop_host::ensure_dpi_awareness();
     let _instance = crate::desktop_host::acquire_single_instance()?;
     let supervised = std::env::args().any(|arg| arg == "--supervised");
+    crate::desktop_host::note(&format!("host: start supervised={supervised}"));
     let inspector = Inspector::new()?;
     let (width, height) = crate::desktop_host::primary_size();
     let state_inspector = inspector.clone();
@@ -276,6 +278,7 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
                     "supervisor: start gen={} nonce={} ws_port={:?}",
                     handshake.generation, handshake.instance_nonce, handshake.ws_port
                 ));
+                self.ui.update(|state, _| state.note_supervisor_started());
                 if let (Some(port), Some(token)) = (handshake.ws_port, handshake.ws_token) {
                     let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
                     let attached = hwnd != 0 && crate::desktop_host::window_is_attached(hwnd);
@@ -474,8 +477,12 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
         };
         let inspector = on_window.clone();
         let ui = handle.clone();
-        // Start the deadline after window creation, so GPU initialization cannot spend it.
-        ui.update(|state, _| state.start_snapshot_deadline());
+        crate::desktop_host::note(&format!(
+            "host: window+gpu ready in {} ms",
+            host_started.elapsed().as_millis()
+        ));
+        // Start the deadline only after both window/GPU init and the supervisor `Start` handshake.
+        ui.update(|state, _| state.note_window_ready());
         // r[kernel.no-blocking-main-thread], r[kernel.main-thread-once]: shell
         // discovery and retries stay on a worker; only the final attach is on UI.
         spawn_attach_worker(

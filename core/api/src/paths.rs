@@ -111,7 +111,7 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
     }
 
     let mut curr = install;
-    for _ in 0..5 {
+    for _ in 0..8 {
         for sub in ["target/release", "target/debug"] {
             let p = curr.join(sub).join(name);
             if p.is_file() {
@@ -123,6 +123,7 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
             "opt/singbox",
             "opt/byedpi",
             "opt/libmpv",
+            "opt/onnxruntime",
             "opt/tdlib-native/win32-x64",
         ] {
             let p = curr.join(opt).join(name);
@@ -158,7 +159,7 @@ pub fn resolve_asset(relative_path: &str) -> Option<PathBuf> {
     }
 
     let mut curr = install;
-    for _ in 0..5 {
+    for _ in 0..8 {
         let p = curr.join("opt/models").join(relative_path);
         if p.is_file() {
             return Some(p);

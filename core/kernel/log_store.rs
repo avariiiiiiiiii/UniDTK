@@ -88,6 +88,9 @@ pub struct LogStore {
     db: Arc<Database>,
 }
 
+/// Bound the log store's redb page cache (instead of redb's 1 GiB default).
+const LOG_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
 impl LogStore {
     /// Open or create the log database. Tables stay absent until the first write.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -96,12 +99,22 @@ impl LogStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
         }
 
+        let mut builder = Database::builder();
+        builder.set_cache_size(LOG_CACHE_BYTES);
         let db = if path.exists() {
-            Database::open(path).map_err(|e| format!("Failed to open log redb: {e}"))?
+            builder.open(path).map_err(|e| format!("Failed to open log redb: {e}"))?
         } else {
-            Database::create(path).map_err(|e| format!("Failed to create log redb: {e}"))?
+            builder.create(path).map_err(|e| format!("Failed to create log redb: {e}"))?
         };
         Ok(Self { db: Arc::new(db) })
+    }
+
+    /// Persist pending `Durability::Eventual` commits cleanly before process exit
+    /// so the next cold start does not pay redb's crash-recovery repair cost.
+    pub fn sync_checkpoint(&self) -> Result<(), String> {
+        let mut txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        txn.set_durability(redb::Durability::Immediate);
+        txn.commit().map_err(|e| e.to_string())
     }
 
     /// Canonical path: `%LOCALAPPDATA%\UniDTK\unidtk_logs.redb`.

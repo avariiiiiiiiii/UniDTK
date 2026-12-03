@@ -53,7 +53,10 @@ pub(crate) struct Slot {
 }
 
 enum StartupData {
-    AwaitingWindow,
+    /// Waiting for both the window (GPU ready) and the supervisor's `Start` handshake.
+    /// Pre-spawning the host overlaps DX12 startup with kernel module init, so the 750 ms
+    /// snapshot deadline must not begin until both gates have cleared.
+    AwaitingReady { window: bool, supervisor: bool },
     Waiting(Instant),
     Released,
 }
@@ -142,7 +145,11 @@ impl Host {
         let motion = layout.as_ref().map_or_else(|| crate::motion::Motion::new(crate::motion::Profile::Balanced, 1.0), |l| l.theme.motion());
         let mut host = Host {
             inspector,
-            startup_data: if layout.is_none() { StartupData::AwaitingWindow } else { StartupData::Released },
+            startup_data: if layout.is_none() {
+                StartupData::AwaitingReady { window: false, supervisor: false }
+            } else {
+                StartupData::Released
+            },
             show_requested: false,
             layout,
             time: LocalTime::now(),
@@ -187,9 +194,21 @@ impl Host {
         host
     }
 
-    pub(crate) fn start_snapshot_deadline(&mut self) {
-        if matches!(self.startup_data, StartupData::AwaitingWindow) {
-            self.startup_data = StartupData::Waiting(Instant::now() + Duration::from_millis(750));
+    pub(crate) fn note_window_ready(&mut self) {
+        if let StartupData::AwaitingReady { window, supervisor } = &mut self.startup_data {
+            *window = true;
+            if *supervisor {
+                self.startup_data = StartupData::Waiting(Instant::now() + Duration::from_millis(750));
+            }
+        }
+    }
+
+    pub(crate) fn note_supervisor_started(&mut self) {
+        if let StartupData::AwaitingReady { window, supervisor } = &mut self.startup_data {
+            *supervisor = true;
+            if *window {
+                self.startup_data = StartupData::Waiting(Instant::now() + Duration::from_millis(750));
+            }
         }
     }
 
@@ -464,6 +483,12 @@ impl Host {
             return;
         }
         let strength = self.theme().glass_grain;
+        if strength <= 0.0 {
+            if self.grain_made_for.take().is_some() {
+                self.grain.set(1, 1, vec![0, 0, 0, 0]);
+            }
+            return;
+        }
         let (w, h) = self.grain_size();
         let size = ((w * self.scale).round().max(1.0) as u32, (h * self.scale).round().max(1.0) as u32);
         let made_for = (size.0, size.1, strength.to_bits());
@@ -1875,7 +1900,7 @@ fn toast_wait(state: &mut Host, tx: &mut Tx) -> bool {
 /// runs, then none), the toast's end, the menu's slide-out and the arrange settle. An idle
 /// desk wakes only when a widget asks (the clock once a second or once a minute).
 pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
-    if matches!(state.startup_data, StartupData::AwaitingWindow) { return toast_wait(state, tx); }
+    if matches!(state.startup_data, StartupData::AwaitingReady { .. }) { return toast_wait(state, tx); }
     if let StartupData::Waiting(deadline) = state.startup_data {
         let complete = state.layout.is_some()
             && state.menu.disabled_modules.ready().is_some()

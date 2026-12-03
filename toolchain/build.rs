@@ -177,9 +177,11 @@ fn watch_frontend_tree(path: &Path) {
 }
 
 fn copy_native_binaries(target_dir: &Path) {
+    let _ = std::fs::remove_file(target_dir.join("DirectML.dll"));
     let opt_dirs = [
         Path::new("../opt/tdlib-native/win32-x64"),
         Path::new("../opt/libmpv"),
+        Path::new("../opt/onnxruntime"),
         Path::new("../opt/singbox"),
         Path::new("../opt/byedpi"),
     ];
@@ -666,6 +668,7 @@ fn main() {
     embed_dotenv();
     println!("cargo:rerun-if-changed=../opt/tdlib-native/win32-x64");
     println!("cargo:rerun-if-changed=../opt/libmpv");
+    println!("cargo:rerun-if-changed=../opt/onnxruntime");
     println!("cargo:rerun-if-changed=../opt/singbox");
     println!("cargo:rerun-if-changed=../opt/byedpi");
 
@@ -737,12 +740,11 @@ fn main() {
     );
 
     // tauri_build copies bundle.resources into the profile directory unconditionally, but
-    // the destination in this window is often already in use: the running `udtk` (which also
-    // launches this build) has mapped libmpv-2.dll/DirectML.dll as its own imports, ort holds
-    // its own DirectML symlink, and antivirus scans the large files; everywhere this gives
-    // os error 32. Filling the profile is already done by our staging
-    // (copy_native_binaries/stage_dist) plus the cargo binaries themselves; the installer
-    // resources are read by a separate bundler process directly from tauri.conf.json.
+    // the destination in this window is often already in use: antivirus scans large files
+    // such as libmpv-2.dll/onnxruntime.dll and concurrent copies fail with os error 32.
+    // Filling the profile is already done by our staging (copy_native_binaries/stage_dist)
+    // plus the cargo binaries themselves; the installer resources are read by a separate
+    // bundler process directly from tauri.conf.json.
     // We disable the resource copy: a non-object in RFC 7386 (json_patch::merge) replaces
     // the value, so an empty array clears the list without touching the rest of the config.
     let mut cfg: serde_json::Value = std::env::var("TAURI_CONFIG")

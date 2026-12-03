@@ -52,6 +52,9 @@ pub struct UniDtkDatabase {
     db: Arc<Database>,
 }
 
+/// Bound redb's page cache so the kernel does not grow toward redb's 1 GiB default.
+const DATA_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 impl UniDtkDatabase {
     /// Open or create the database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -60,18 +63,31 @@ impl UniDtkDatabase {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
         }
 
+        let mut builder = Database::builder();
+        builder.set_cache_size(DATA_CACHE_BYTES);
         let db = if path.exists() {
-            Database::open(path).map_err(|e| format!("Failed to open redb: {e}"))?
+            builder.open(path).map_err(|e| format!("Failed to open redb: {e}"))?
         } else {
-            Database::create(path).map_err(|e| format!("Failed to create redb: {e}"))?
+            builder.create(path).map_err(|e| format!("Failed to create redb: {e}"))?
         };
 
-        let txn = db.begin_write().map_err(|e| format!("Failed to begin write: {e}"))?;
-        {
-            let _ = txn.open_table(WIDGET_SETTINGS).map_err(|e| e.to_string())?;
-            let _ = txn.open_table(FOLDERS).map_err(|e| e.to_string())?;
+        // Avoid a synchronous fsync write transaction on normal startups when
+        // both kernel tables already exist.
+        let needs_init = match db.begin_read() {
+            Ok(read_txn) => {
+                read_txn.open_table(WIDGET_SETTINGS).is_err()
+                    || read_txn.open_table(FOLDERS).is_err()
+            }
+            Err(_) => true,
+        };
+        if needs_init {
+            let txn = db.begin_write().map_err(|e| format!("Failed to begin write: {e}"))?;
+            {
+                let _ = txn.open_table(WIDGET_SETTINGS).map_err(|e| e.to_string())?;
+                let _ = txn.open_table(FOLDERS).map_err(|e| e.to_string())?;
+            }
+            txn.commit().map_err(|e| format!("Failed to commit: {e}"))?;
         }
-        txn.commit().map_err(|e| format!("Failed to commit: {e}"))?;
 
         Ok(Self { db: Arc::new(db) })
     }

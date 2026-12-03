@@ -288,6 +288,16 @@ pub static MP3_PLAYER_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = 
         },
     },
     unidtk_api::manifest::ModuleDependency {
+        id: "onnxruntime",
+        description: "ONNX Runtime CPU DLL (loaded lazily by AI DJ)",
+        severity: unidtk_api::manifest::DependencySeverity::Optional,
+        kind: unidtk_api::manifest::DependencyKind::DynamicLibrary {
+            file_name: "onnxruntime.dll",
+            companions: &[],
+            min_bytes: 5_000_000,
+        },
+    },
+    unidtk_api::manifest::ModuleDependency {
         id: "ai-dj-model",
         description: "MAEST Discogs ONNX model weights for AI DJ analysis",
         severity: unidtk_api::manifest::DependencySeverity::Optional,

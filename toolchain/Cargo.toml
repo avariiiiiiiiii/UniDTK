@@ -53,7 +53,6 @@ tauri-plugin-fs = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
-mimalloc = { version = "0.1", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 # The desktop host's engine, our copy of Rune (core/rune/UPSTREAM.md), the window
 # handle type Rune lends out, and the encoder of the host's inspector shots.

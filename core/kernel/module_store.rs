@@ -108,13 +108,29 @@ impl RedbStoreFactory {
         if tables.is_empty() {
             return moved;
         }
+        // Check read-only first: normal startups have no legacy tables, so skip
+        // taking a synchronous Immediate write transaction altogether.
+        let present: Vec<(&'static str, String)> = match db.begin_read() {
+            Ok(read_txn) => tables
+                .iter()
+                .filter(|(table_name, _)| {
+                    let def: TableDefinition<&str, &[u8]> = TableDefinition::new(table_name);
+                    read_txn.open_table(def).is_ok()
+                })
+                .cloned()
+                .collect(),
+            Err(_) => return moved,
+        };
+        if present.is_empty() {
+            return moved;
+        }
         let mut txn = match db.begin_write() {
             Ok(txn) => txn,
             Err(_) => return moved,
         };
         // One-off operation: durability matters more than speed.
         txn.set_durability(Durability::Immediate);
-        for (table_name, prefix) in tables {
+        for (table_name, prefix) in &present {
             let def: TableDefinition<&str, &[u8]> = TableDefinition::new(table_name);
             let rows: Vec<(String, Vec<u8>)> = match txn.open_table(def) {
                 Ok(table) => table
@@ -131,6 +147,7 @@ impl RedbStoreFactory {
                 Err(_) => continue,
             };
             if rows.is_empty() {
+                let _ = txn.delete_table(def);
                 continue;
             }
             {
@@ -153,14 +170,17 @@ impl RedbStoreFactory {
     }
 
     fn handle(&self, path: &Path) -> Result<Arc<Database>, String> {
+        const MODULE_STORE_CACHE_BYTES: usize = 2 * 1024 * 1024;
         let mut guard = self.handles.lock().map_err(|e| e.to_string())?;
         if let Some(db) = guard.get(path) {
             return Ok(Arc::clone(db));
         }
+        let mut builder = Database::builder();
+        builder.set_cache_size(MODULE_STORE_CACHE_BYTES);
         let db = if path.exists() {
-            Database::open(path).map_err(|e| format!("open {}: {e}", path.display()))?
+            builder.open(path).map_err(|e| format!("open {}: {e}", path.display()))?
         } else {
-            Database::create(path).map_err(|e| format!("create {}: {e}", path.display()))?
+            builder.create(path).map_err(|e| format!("create {}: {e}", path.display()))?
         };
         let db = Arc::new(db);
         guard.insert(path.to_path_buf(), Arc::clone(&db));

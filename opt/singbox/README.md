@@ -1,34 +1,53 @@
-# sing-box (extended fork) — bundled VPN core
+# sing-box (extended fork, minimal build) — bundled VPN core
 
 Upstream sing-box cannot dial **XHTTP** (Xray's `xhttp`/`splithttp` transport).
-The user's subscription contains XHTTP servers, so we bundle a fork that can.
+UniDTK bundles a minimal custom build of `shtorm-7/sing-box-extended` that
+registers only the protocols and transports UniDTK actually uses, compiled
+without unused stacks (gVisor, QUIC, WireGuard, Tailscale, ACME, Tor, Clash API,
+Admin Panel, ShadowSocks, VMess, SSH, etc.).
 
 - Source: https://github.com/shtorm-7/sing-box-extended
-- Release: `v1.14.0-extended-2.7.1` (asset: `sing-box-1.14.0-extended-2.7.1-windows-amd64.zip`)
-- Asset sha256 (zip): `5a1e40d2e4ae6648d141f9bf048fdc9a9e133fe679c3e4a58b5ad6b79faf2707`
-- Binary sha256 (`sing-box.exe`): `d4fe7f5e0b5e6a2e4250aed33e083cb01e9a80432063b3f714c9d5ec4e480864`
+- Tag: `v1.14.6-extended-2.7.4` (commit `ec8956ae07d2c0103b19d56b02f0c798e802a68b`)
+- Custom entrypoint: `opt/singbox/unidtk_vpn_core_main.go`
+- Registered protocols:
+  - Inbounds: `tun` (system stack), `socks`
+  - Outbounds: `direct`, `vless`, `trojan` (with `ws`, `grpc`, `xhttp` transports and `uTLS` + `Reality`)
+  - DNS: `tcp`, `udp`, `local`
+  - CLI commands: `run`, `check`, `version`
+- Build tags: `-tags "with_utls"` (`CGO_ENABLED=0`, Go 1.26.5 `windows/amd64`)
+- Runtime tuning:
+  - `sing-tun/tun_windows.go`: Wintun ring capacity lowered from `0x800000` (8 MiB × 2 = 16 MiB pinned) to `0x100000` (1 MiB × 2 = 2 MiB; ~800 packets per direction, multi-Gbps headroom).
+  - `GOMAXPROCS` defaults to `2` (overridable via `GOMAXPROCS` env) to avoid 16-P runtime overhead on a single-user desktop tunnel.
+- Shipped as: `unidtk-vpn-core.exe` (`21,970,432 bytes` / ~20.95 MiB, down from 89.1 MB prebuilt)
+- Binary sha256 (`opt/singbox/sing-box.exe`, gitignored): `ba30467d1474e6305e7f7884b2391c00c777c32917ebb9b71d3a1eb48d4b3b04`
 
-## Why a fork
+## Rebuilding from source
 
-- Upstream sing-box (1.12.12 installed with Happ; docs as of 1.14) supports
-  HTTP / WebSocket / QUIC / gRPC / HTTPUpgrade transports — **no xhttp**.
-  Verified empirically: `sing-box check` → `unknown transport type: xhttp`.
-- The fork adds `"transport": { "type": "xhttp", ... }`. Verified live against the
-  subscription's XHTTP server: `curl --socks5 → HTTP 204`.
+```powershell
+git clone --depth 1 --branch v1.14.6-extended-2.7.4 https://github.com/shtorm-7/sing-box-extended.git sing-box-extended
+# Copy sing-tun from GOMODCACHE and lower Wintun ring capacity from 0x800000 (8 MiB) to 0x100000 (1 MiB)
+# in tun_windows.go (`adapter.StartSession(0x100000)`), then point go.mod via:
+#   replace github.com/sagernet/sing-tun => ../sing-tun-patched
+New-Item -ItemType Directory -Force sing-box-extended\cmd\unidtk-vpn-core
+Copy-Item opt\singbox\unidtk_vpn_core_main.go sing-box-extended\cmd\unidtk-vpn-core\main.go
+Push-Location sing-box-extended
+$env:CGO_ENABLED = "0"
+$env:GOOS = "windows"
+$env:GOARCH = "amd64"
+go build -trimpath -tags "with_utls" `
+  -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.6-extended-2.7.4-unidtk-min -s -w -buildid=" `
+  -o ..\opt\singbox\sing-box.exe ./cmd/unidtk-vpn-core
+Pop-Location
+```
+
+(If `"stack": "mixed"` is ever needed on a host where the Windows `system` TUN stack
+misbehaves, add `with_gvisor` to `-tags` — producing a ~23.5 MiB binary.)
 
 ## Usage notes
 
 - `x_padding_bytes` is mandatory in the fork's xhttp transport (padding cannot be
   disabled): use `"100-1000"`.
-- The plain `sing-box.exe` from the `.zip` runs unelevated. The `SFW-*.exe` release
-  variant ships a `requireAdministrator` manifest and is **not** used here.
-- The binary is gitignored (89 MB); this README pins version + hashes.
-
-## Live verification (2026-09-11, real subscription)
-
-| Transport | Result |
-|---|---|
-| tcp + reality + `xtls-rprx-vision` (#11, default server) | HTTP 204 |
-| xhttp + reality (Обход#13) | HTTP 204 |
-| xhttp #9 (СПб) | server-side failure — identical via xray |
-| gRPC servers | server-side failure — identical via xray |
+- The plain binary runs unelevated; elevated TUN creation is handled separately by
+  `vpn-helper.exe` via the `UniDTKSingbox` scheduled task.
+- The binary is gitignored; this README and `unidtk_vpn_core_main.go` pin the exact
+  source commit, entrypoint, build flags, and SHA-256.

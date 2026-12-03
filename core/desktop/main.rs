@@ -4,9 +4,6 @@
 //! half (`modules/<id>/native`, `r[shell.widget-contract]`). `toolchain/build.rs` fails the
 //! build when a native half is missing from this list.
 
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 static WIDGETS: &[&unidtk_shell::widget::WidgetType] = &[
     &unidtk_native_clock::WIDGET,
     &unidtk_native_glyph_bar::WIDGET,

@@ -166,6 +166,7 @@ pub struct AiDj {
 impl AiDj {
     /// Ensure the ONNX session and model are loaded and ready.
     pub fn ensure_session_ready(&self) -> Result<(), String> {
+        ensure_ort_initialized()?;
         let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
             let model_path = find_model_path()?;
@@ -1176,7 +1177,7 @@ pub fn find_model_path() -> Result<std::path::PathBuf, String> {
 
     // Dev run from a checkout: `udtk build` puts the model in `target/release/models`,
     // while the source lives in `opt/models` — we walk the repository tree.
-    for ancestor in install.ancestors().take(4).skip(1) {
+    for ancestor in install.ancestors().take(8).skip(1) {
         candidates.push(ancestor.join("opt").join("models").join(MODEL_REL));
     }
 
@@ -1192,11 +1193,30 @@ pub fn find_model_path() -> Result<std::path::PathBuf, String> {
     ))
 }
 
+/// Load `onnxruntime.dll` lazily on first AI DJ inference so `unidtk.exe` never
+/// maps ONNX Runtime or DirectML at process start.
+fn ensure_ort_initialized() -> Result<(), String> {
+    static ORT_INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    ORT_INIT
+        .get_or_init(|| {
+            let dll = unidtk_api::paths::resolve_binary("onnxruntime.dll").ok_or_else(|| {
+                "onnxruntime.dll not found in install directory or opt/onnxruntime".to_string()
+            })?;
+            let builder = ort::init_from(&dll).map_err(|e| {
+                format!("Failed to load ONNX Runtime from {}: {e}", dll.display())
+            })?;
+            let _ = builder.commit();
+            Ok(())
+        })
+        .clone()
+}
+
 /// Run ONNX inference on mel spectrogram.
 fn run_onnx_inference(mel_spec: &[Vec<f32>]) -> Result<Vec<f32>, String> {
     if mel_spec.is_empty() {
         return Err("Mel spectrogram is empty".to_string());
     }
+    ensure_ort_initialized()?;
 
     let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none() {
@@ -1294,6 +1314,7 @@ mod tests {
 
     #[test]
     fn test_load_onnx_model() {
+        ensure_ort_initialized().expect("onnxruntime.dll must load in repo tests");
         let path = find_model_path();
         let path = path.expect("find_model_path must succeed in repo tests");
         let session = ort::session::Session::builder()

@@ -20,6 +20,14 @@ const MARKER: &str = "mods/explorer/migrated-from-kernel";
 /// Copies the old tabs and sort into the Explorer's slice once. Returns whether this
 /// call copied anything.
 pub fn migrate_if_needed(db: &Arc<Database>) -> Result<bool, String> {
+    // Fast read-only check first so normal startups never take redb's write lock.
+    if let Ok(read_txn) = db.begin_read() {
+        if let Ok(kv) = read_txn.open_table(MODULE_KV) {
+            if kv.get(MARKER).map_err(|e| e.to_string())?.is_some() {
+                return Ok(false);
+            }
+        }
+    }
     let txn = db.begin_write().map_err(|e| e.to_string())?;
     let copied = {
         let mut kv = txn.open_table(MODULE_KV).map_err(|e| e.to_string())?;

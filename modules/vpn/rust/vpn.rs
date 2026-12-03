@@ -63,18 +63,25 @@ fn migrate_settings(store: &SettingsStore, declared: &dyn ModuleSettings) {
         unidtk_api::log(format!("vpn: moved into the settings contract: {}", moved.join(", ")));
     }
     // A remembered server from the one-subscription days is a plain tag; it becomes the
-    // key of the first subscription's server of that name.
+    // key of the first subscription's server of that name. Check read-only first so
+    // normal startups skip an unconditional synchronous redb write transaction.
     if let Ok((_, subscriptions)) = store.subscriptions() {
         if let Some(first) = subscriptions.first() {
             let plain = |tag: &str| !subscriptions.iter().any(|sub| tag.starts_with(&format!("{}/", sub.id)));
-            let _ = store.update(|settings| {
-                if let Some(tag) = settings.last_tag.take() {
-                    settings.last_tag = Some(if plain(&tag) { format!("{}/{tag}", first.id) } else { tag });
-                }
-                if !settings.default_tag.is_empty() && plain(&settings.default_tag) {
-                    settings.default_tag = format!("{}/{}", first.id, settings.default_tag);
-                }
+            let needs_prefix = store.read().is_ok_and(|settings| {
+                settings.last_tag.as_deref().is_some_and(plain)
+                    || (!settings.default_tag.is_empty() && plain(&settings.default_tag))
             });
+            if needs_prefix {
+                let _ = store.update(|settings| {
+                    if let Some(tag) = settings.last_tag.take() {
+                        settings.last_tag = Some(if plain(&tag) { format!("{}/{tag}", first.id) } else { tag });
+                    }
+                    if !settings.default_tag.is_empty() && plain(&settings.default_tag) {
+                        settings.default_tag = format!("{}/{}", first.id, settings.default_tag);
+                    }
+                });
+            }
         }
     }
 }
@@ -960,11 +967,10 @@ fn build_singbox_config(
 
     json!({
         // sing-box runs hidden, so route its log to a file for post-mortem
-        // diagnosis of TUN/route failures. "info" (rather than "warn") makes
-        // sing-box log each new connection it routes through the TUN, which is
-        // the connection-level evidence for whether the tunnel is actually
-        // carrying traffic.
-        "log": { "level": "info", "output": singbox_log, "timestamp": true },
+        // diagnosis of TUN/route failures. "warn" avoids per-connection disk
+        // writes and string allocations during normal browsing while still
+        // recording startup, routing, and handshake errors.
+        "log": { "level": "warn", "output": singbox_log, "timestamp": true },
         "dns": {
             // Resolve through the proxy, NOT `direct`. Sending system DNS as
             // plaintext UDP straight to 8.8.8.8 gets blocked or hijacked on
@@ -996,7 +1002,7 @@ fn build_singbox_config(
                 "mtu": 1280,
                 "auto_route": true,
                 "strict_route": true,
-                "stack": "mixed"
+                "stack": "system"
             },
             {
                 // Local SOCKS inbound: the watchdog, the readiness probe and
@@ -1099,28 +1105,100 @@ fn task_stop(task_name: &str) {
     let _ = schtasks(&["/end", "/tn", task_name]);
 }
 
-fn interface_is_connected(name: &str) -> Result<bool, String> {
-    let output = Command::new("cmd.exe")
-        .args(["/C", "chcp 65001 >NUL & netsh interface show interface"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("netsh interface query failed: {e}"))?;
+#[derive(Debug, Clone)]
+struct AdapterSnapshot {
+    friendly_name: String,
+    oper_up: bool,
+    ipv4_addrs: Vec<std::net::Ipv4Addr>,
+}
 
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+#[cfg(windows)]
+fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        buffer.resize((size as usize).div_ceil(8).max(1), 0);
+        let adapter = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let result = unsafe {
+            GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(adapter), &mut size)
+        };
+        if result == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if result != NO_ERROR.0 {
+            return Err(format!("GetAdaptersAddresses failed: {result}"));
+        }
+        let mut out = Vec::new();
+        let mut current = adapter;
+        while !current.is_null() {
+            let entry = unsafe { &*current };
+            let friendly_name = if entry.FriendlyName.is_null() {
+                String::new()
+            } else {
+                unsafe { entry.FriendlyName.to_string().unwrap_or_default() }
+            };
+            let oper_up = entry.OperStatus == IfOperStatusUp;
+            let mut ipv4_addrs = Vec::new();
+            let mut unicast = entry.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let address = unsafe { &(*unicast).Address };
+                if address.iSockaddrLength >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                    && !address.lpSockaddr.is_null()
+                {
+                    let sockaddr = unsafe { &*(address.lpSockaddr as *const SOCKADDR_IN) };
+                    if sockaddr.sin_family == AF_INET {
+                        let ip = u32::from_be(unsafe { sockaddr.sin_addr.S_un.S_addr });
+                        ipv4_addrs.push(std::net::Ipv4Addr::from(ip));
+                    }
+                }
+                unicast = unsafe { (*unicast).Next };
+            }
+            out.push(AdapterSnapshot {
+                friendly_name,
+                oper_up,
+                ipv4_addrs,
+            });
+            current = entry.Next;
+        }
+        return Ok(out);
     }
+    Err("GetAdaptersAddresses exceeded retry limit".into())
+}
 
+#[cfg(not(windows))]
+fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
+    Ok(Vec::new())
+}
+
+fn adapter_matches_connected(adapters: &[AdapterSnapshot], name: &str) -> bool {
     let target = name.to_ascii_lowercase();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().any(|line| {
-        let line = line.trim();
-        line.to_ascii_lowercase().contains(&target)
-            && !line.contains("Отключен")
-            && !line.to_ascii_lowercase().contains("disconnected")
-    }))
+    adapters
+        .iter()
+        .any(|a| a.oper_up && a.friendly_name.to_ascii_lowercase().contains(&target))
+}
+
+fn adapter_matches_address(adapters: &[AdapterSnapshot], name: &str, address: &str) -> bool {
+    let Ok(want) = address.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let target = name.to_ascii_lowercase();
+    adapters.iter().any(|a| {
+        a.friendly_name.to_ascii_lowercase().contains(&target) && a.ipv4_addrs.contains(&want)
+    })
+}
+
+fn interface_is_connected(name: &str) -> Result<bool, String> {
+    let adapters = query_adapters()?;
+    Ok(adapter_matches_connected(&adapters, name))
 }
 
 // Substring match, not the exact adapter name: Happ's tun2proxy engine uses
@@ -1137,29 +1215,47 @@ fn active_happ_tun_present() -> Result<bool, String> {
 /// this connect). A stale adapter from a dead core still reports "connected",
 /// and a TUN sing-box failed to address would otherwise read as ready.
 fn interface_has_address(name: &str, address: &str) -> bool {
-    let output = Command::new("cmd.exe")
-        .args(["/C", "chcp 65001 >NUL & netsh interface ipv4 show addresses"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(output) = output else { return false };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let target = name.to_ascii_lowercase();
-    // `netsh` prints one block per adapter, its header at column 0 and the fields
-    // indented; the header is localized, so a block is recognised by indentation
-    // rather than by its wording.
-    let mut in_adapter = false;
-    for line in stdout.lines() {
-        if !line.starts_with(' ') && !line.starts_with('\t') && !line.trim().is_empty() {
-            in_adapter = line.to_ascii_lowercase().contains(&target);
-            continue;
-        }
-        if in_adapter && line.contains(address) {
+    let Ok(adapters) = query_adapters() else {
+        return false;
+    };
+    adapter_matches_address(&adapters, name, address)
+}
+
+/// True if any running process has the bundled VPN core's executable name.
+/// Used on `bring_up` to skip the ~5-6 s elevated stop task on a clean cold boot.
+#[cfg(windows)]
+fn any_vpn_core_running() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let target = unidtk_api::paths::VPN_CORE_EXE_NAME;
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return true;
+        };
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found_match = false;
+        let mut ok = Process32FirstW(snapshot, &mut entry).is_ok();
+        while ok {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(target) {
+                found_match = true;
+                break;
+            }
+            ok = Process32NextW(snapshot, &mut entry).is_ok();
         }
+        let _ = CloseHandle(snapshot);
+        found_match
     }
+}
+
+#[cfg(not(windows))]
+fn any_vpn_core_running() -> bool {
     false
 }
 
@@ -1407,11 +1503,11 @@ fn validate_singbox_config(path: &std::path::Path) -> Result<(), String> {
 
 fn port_is_open(port: u16) -> bool {
     use std::net::TcpStream;
-    // Slightly longer connect timeout so slow-booting sing-box inbounds are not
-    // falsely reported as down during the initial bind polling window.
+    // Loopback SYN/SYN-ACK is sub-millisecond when listening; 150 ms still covers
+    // heavy startup load without wasting 500 ms per closed-port probe.
     TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().unwrap(),
-        Duration::from_millis(500),
+        Duration::from_millis(150),
     )
     .is_ok()
 }
@@ -1586,23 +1682,31 @@ fn bring_up(
         result
     });
 
-    // Always start from a clean slate: stop any prior run and wait for it to
-    // actually release the SOCKS port and TUN adapter before continuing.
-    let stop_nonce = perform_stop();
-    let stop_wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10));
-    if !wait_until_stopped(stop_wait, stop_nonce.as_deref()) {
-        return Err("previous VPN processes did not shut down in time; try again".into());
+    // Start from a clean slate: if a prior core, SOCKS listener, or TUN adapter
+    // is present, stop it and wait before starting the new core. On a clean cold
+    // boot nothing is running, so skip the ~5-6 s elevated stop round-trip.
+    let core_running = any_vpn_core_running();
+    let tun_up = interface_is_connected(TUN_NAME).unwrap_or(true);
+    let socks_up = port_is_open(SOCKS_PORT);
+    if core_running || tun_up || socks_up {
+        let stop_nonce = perform_stop();
+        let stop_wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10));
+        if !wait_until_stopped(stop_wait, stop_nonce.as_deref()) {
+            return Err("previous VPN processes did not shut down in time; try again".into());
+        }
+        if port_is_open(SOCKS_PORT) {
+            return Err(format!(
+                "local SOCKS port {SOCKS_PORT} is still in use after stopping; refusing to start"
+            ));
+        }
+    } else {
+        unidtk_api::log("vpn: clean state on bring_up (no core/socks/tun); skipping stop task");
     }
 
     let happ_active = active_happ_tun_present()?;
     unidtk_api::log(format!("vpn: happ-default-tun active={happ_active}"));
     if happ_active {
         return Err("Happ VPN/TUN is active; disconnect Happ before starting wallpaper VPN".into());
-    }
-    if port_is_open(SOCKS_PORT) {
-        return Err(format!(
-            "local SOCKS port {SOCKS_PORT} is still in use after stopping; refusing to start"
-        ));
     }
 
     // The proxy's own hostname cannot be resolved through the proxy (`#538`):
@@ -1625,7 +1729,9 @@ fn bring_up(
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
     )
     .map_err(|e| format!("write sing-box config failed: {e}"))?;
-    validate_singbox_config(&singbox_config_path())?;
+    // Schema validation (`sing-box check`) spawns a full cold copy of the core
+    // (~8 s under Defender on cold boot). Skip it on the happy path; run it only
+    // in the `!tun_ready` diagnostic branch below to surface schema rejections.
 
     // Re-check Happ right before claiming the TUN, not just once at the top
     // of bring_up(): the stop/start sequence above already took several
@@ -1679,12 +1785,19 @@ fn bring_up(
         unidtk_api::log("vpn: wallpaper TUN interface never became connected");
         log_tail_file("singbox", &singbox_log_path(), 40);
         log_network_snapshot("singbox-failed");
+        let schema_err = validate_singbox_config(&singbox_config_path()).err();
+        if let Some(ref err) = schema_err {
+            unidtk_api::log(format!("vpn: config validation failed: {err}"));
+        }
         // Happ can come up in the ~5s it took sing-box to fail, i.e. after our
         // last check above — surface that as the likely cause instead of the
         // generic message, since users otherwise have no way to tell "server
         // is dead" apart from "Happ is fighting you for the TUN".
         let happ_suspect = active_happ_tun_present().unwrap_or(false);
         let _ = perform_stop();
+        if let Some(err) = schema_err {
+            return Err(err);
+        }
         return Err(if happ_suspect {
             "sing-box could not bring up the wallpaper TUN interface — Happ's VPN/TUN is active \
              and likely conflicting; fully quit Happ (not just its toggle) and try again"
@@ -2011,10 +2124,6 @@ pub fn ping_all(
     if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
         return Err(format!("write multi ping config failed: {e}"));
     }
-    if let Err(e) = validate_singbox_config(&cfg_path) {
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(e);
-    }
 
     let child = match Command::new(singbox_exe())
         .args(["run", "-c"])
@@ -2049,17 +2158,20 @@ pub fn ping_all(
             let _ = std::fs::remove_file(&self.cfg_path);
         }
     }
-    let guard = PingChildGuard {
+    let mut guard = PingChildGuard {
         child: Some(child),
         cfg_path: cfg_path.clone(),
     };
 
-    // Give sing-box a moment to begin binding sockets before polling (a cold
-    // start takes longer than the previous xray-based flow).
-    std::thread::sleep(Duration::from_millis(600));
-
-    // Wait briefly for inbounds to initialize
+    // Wait briefly for inbounds to initialize; bail immediately if sing-box exits
+    // (e.g., rejected config) and run `check` only on that error path.
     for _ in 0..60 {
+        if let Some(child) = guard.child.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                validate_singbox_config(&cfg_path)?;
+                return Err("sing-box exited before binding ping inbounds".into());
+            }
+        }
         let any_open = (0..servers.len()).any(|i| port_is_open(base_port + i as u16));
         if any_open {
             break;
@@ -3049,6 +3161,36 @@ mod subscription_tests {
             config["route"]["rules"][0]["process_name"][0],
             unidtk_api::paths::VPN_CORE_EXE_NAME
         );
+        assert_eq!(tun["stack"], "system");
+        assert_eq!(config["log"]["level"], "warn");
+    }
+
+    #[test]
+    fn native_adapter_matchers_check_oper_status_name_and_ipv4() {
+        let adapters = vec![
+            super::AdapterSnapshot {
+                friendly_name: "wallpaper-tun".into(),
+                oper_up: true,
+                ipv4_addrs: vec!["172.19.0.1".parse().unwrap()],
+            },
+            super::AdapterSnapshot {
+                friendly_name: "happ-default-tun".into(),
+                oper_up: false,
+                ipv4_addrs: vec!["172.19.0.5".parse().unwrap()],
+            },
+            super::AdapterSnapshot {
+                friendly_name: "Happ-TUN".into(),
+                oper_up: true,
+                ipv4_addrs: vec!["172.20.0.1".parse().unwrap()],
+            },
+        ];
+        assert!(super::adapter_matches_connected(&adapters, "wallpaper-tun"));
+        assert!(super::adapter_matches_connected(&adapters, "happ"));
+        assert!(!super::adapter_matches_connected(&adapters[..2], "happ"));
+        assert!(!super::adapter_matches_connected(&adapters, "missing-tun"));
+        assert!(super::adapter_matches_address(&adapters, "wallpaper-tun", "172.19.0.1"));
+        assert!(!super::adapter_matches_address(&adapters, "wallpaper-tun", "172.19.0.5"));
+        assert!(!super::adapter_matches_address(&adapters, "wallpaper-tun", "not-an-ip"));
     }
 
     #[test]

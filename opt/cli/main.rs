@@ -1539,6 +1539,17 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     } else if !release_dir.join("libmpv-2.dll").exists() {
         return Err(format!("{} is missing and target/release has no copy", dll_src.display()));
     }
+    let ort_src = root.join("opt/onnxruntime/onnxruntime.dll");
+    if ort_src.exists() {
+        let ort_dst = release_dir.join("onnxruntime.dll");
+        let unchanged = matches!((sha256_of(&ort_dst), sha256_of(&ort_src)), (Ok(a), Ok(b)) if a == b);
+        if !unchanged {
+            std::fs::copy(&ort_src, &ort_dst)
+                .map_err(|e| format!("cannot copy {}: {e}", ort_src.display()))?;
+        }
+    } else if !release_dir.join("onnxruntime.dll").exists() {
+        return Err(format!("{} is missing and target/release has no copy", ort_src.display()));
+    }
     // The binaries used to be copied into the data directory as well and
     // mirrored into `opt/`. Now there is exactly one copy: `target/release` in a
     // dev run, and the install directory, filled by the installer, in the
@@ -1730,6 +1741,7 @@ fn run_installer_and_verify(
         "vpn-helper.exe",
         "unidtk-desktop.exe",
         "libmpv-2.dll",
+        "onnxruntime.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
     ] {
         let (a, b) = (

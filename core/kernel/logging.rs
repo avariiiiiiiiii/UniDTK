@@ -200,6 +200,8 @@ pub fn flush() {
     // A batch the flusher took before this call may still be on its way to disk:
     // wait for it, but not for ever (the flusher may be gone).
     wait_until_written(&WRITTEN, target, FLUSH_WAIT);
+    // Sync Eventual commits cleanly so the next cold start avoids redb recovery.
+    let _ = queue.store.sync_checkpoint();
 }
 
 /// Wait until `written` reaches `target`; false if `timeout` ran out first.

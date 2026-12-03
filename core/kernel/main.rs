@@ -37,8 +37,6 @@ mod start_menu;
 use crate::unidtk_db::UniDtkDatabase;
 use crate::log_store::LogStore;
 
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -887,16 +885,6 @@ fn build_tray_icon_rgba() -> Image<'static> {
     Image::new_owned(buf, 16, 16)
 }
 
-#[tauri::command(async)]
-fn trim_process_memory() -> Result<(), String> {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-    Ok(())
-}
-
 fn load_env_into_process() {
     let mut dir = std::env::current_exe()
         .ok()
@@ -1554,20 +1542,6 @@ fn main() {
         result
     });
 
-    // Periodic memory trimmer: periodically returns unused/dormant working set pages to Windows.
-    #[cfg(windows)]
-    let _ = std::thread::Builder::new()
-        .name("mem-trimmer".to_string())
-        .spawn(|| {
-            use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                unsafe {
-                    let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                }
-            }
-        });
-
     tauri::Builder::default()
         .on_page_load(|_, _| log_line("startup: WebView page load callback"))
         .plugin(tauri_plugin_dialog::init())
@@ -1596,7 +1570,6 @@ fn main() {
             }
             let kernel_commands = for_this_runtime(tauri::generate_handler![
             session_info,
-            trim_process_memory,
             // wallpaper-only
             attach_wallpaper,
             detach_wallpaper,
@@ -1701,18 +1674,6 @@ fn main() {
                         log_line(format!("setup: redb open failed (file log only): {error}"));
                     }
                 }
-
-                // Logs live in their own file; a failure here degrades to the
-                // plain-text unidtk.log instead of aborting the app.
-                match logs_bootstrap.join().unwrap_or_else(|_| Err("logs bootstrap panicked".into())) {
-                    Ok(log_store) => {
-                        app.manage(log_store);
-                        log_line("setup: log store ready (unidtk_logs.redb)");
-                    }
-                    Err(error) => {
-                        log_line(format!("setup: log redb open failed (file log only): {error}"));
-                    }
-                }
             }
 
             let initial_mode = std::env::var("UNIDTK_DESK_HOST")
@@ -1725,6 +1686,28 @@ fn main() {
                         .unwrap_or(HostMode::Web)
                 });
             set_current_host_mode(initial_mode);
+
+            // Pre-spawn the native host as soon as the mode is known so its process load,
+            // DX12 initialization, and desktop attachment overlap with log-store join,
+            // tray setup, module `init()`, and WS startup.
+            if initial_mode == HostMode::Native {
+                if let Err(err) = host_supervisor::prewarm_host() {
+                    log_line(format!("setup: native host prewarm failed (will retry at start): {err}"));
+                }
+            }
+
+            // Logs live in their own file; a failure here degrades to the
+            // plain-text unidtk.log instead of aborting the app.
+            match logs_bootstrap.join().unwrap_or_else(|_| Err("logs bootstrap panicked".into())) {
+                Ok(log_store) => {
+                    app.manage(log_store);
+                    log_line("setup: log store ready (unidtk_logs.redb)");
+                }
+                Err(error) => {
+                    log_line(format!("setup: log redb open failed (file log only): {error}"));
+                }
+            }
+
             log_line(format!("setup: desk_host={}", initial_mode.as_str()));
 
             let disabled_mods = disabled_module_set(app.handle());

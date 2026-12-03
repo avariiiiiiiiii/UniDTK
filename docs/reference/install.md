@@ -46,4 +46,4 @@ Every task runs a native binary directly, with its arguments. `powershell.exe`, 
 
 r[install.embed-or-bundle]
 
-A component with a library API is embedded in process (libmpv, as `libmpv-2.dll`; TDLib, as `tdjson.dll`). A component without one is bundled as a separate program (sing-box, ByeDPI as `ciadpi.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks that each is present.
+A component with a library API is embedded in process (libmpv as `libmpv-2.dll`, loaded lazily via `LoadLibraryExW`; ONNX Runtime CPU as `onnxruntime.dll`, loaded lazily via `ort` `load-dynamic` on first AI DJ inference without `DirectML.dll`; TDLib as `tdjson.dll`). A component without one is bundled as a separate program (`unidtk-vpn-core.exe`, ByeDPI as `ciadpi.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks that each is present.

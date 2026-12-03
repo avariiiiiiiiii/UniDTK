@@ -151,9 +151,16 @@ pub fn make(source: &Source, size: (u32, u32), sigma: f32) -> Option<RgbaImage> 
             .ok()?
             .decode()
             .ok()?;
-        // Laid out at full size first, as Windows lays it out, then reduced.
-        let full = lay_out(&picture, source.placement, source.colour, size);
-        image::imageops::resize(&full, small.0, small.1, FilterType::Triangle)
+        // For scale-to-display placements, lay out directly at `small` instead of allocating
+        // a full-resolution intermediate RGBA buffer (~8-33 MB) only to quarter-downscale it.
+        // `Center` and `Tile` depend on unscaled source pixels relative to display dimensions.
+        match source.placement {
+            Placement::Center | Placement::Tile => {
+                let full = lay_out(&picture, source.placement, source.colour, size);
+                image::imageops::resize(&full, small.0, small.1, FilterType::Triangle)
+            }
+            _ => lay_out(&picture, source.placement, source.colour, small),
+        }
     };
     Some(blur(&laid_out, sigma / DOWNSCALE))
 }

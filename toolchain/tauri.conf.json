@@ -141,13 +141,13 @@
       "../opt/tdlib-native/win32-x64/libssl-3-x64.dll": "libssl-3-x64.dll",
       "../opt/tdlib-native/win32-x64/z.dll": "z.dll",
       "../opt/libmpv/libmpv-2.dll": "libmpv-2.dll",
+      "../opt/onnxruntime/onnxruntime.dll": "onnxruntime.dll",
       "../opt/singbox/sing-box.exe": "unidtk-vpn-core.exe",
       "../opt/byedpi/ciadpi.exe": "ciadpi.exe",
       "../scheduler-tasks/": "scheduler-tasks",
       "../target/release/udtk.exe": "udtk.exe",
       "../target/release/vpn-helper.exe": "vpn-helper.exe",
-      "../target/release/unidtk-desktop.exe": "unidtk-desktop.exe",
-      "../opt/directml/DirectML.dll": "DirectML.dll"
+      "../target/release/unidtk-desktop.exe": "unidtk-desktop.exe"
     },
     "windows": {
       "nsis": {

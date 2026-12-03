@@ -442,7 +442,7 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
 }
 
 /// The views (textures, buffers) every bind group of a device may hold at once.
-const MAX_VIEW_DESCRIPTORS: u32 = 65_536;
+const MAX_VIEW_DESCRIPTORS: u32 = 4_096;
 
 pub struct Gpu {
     pub instance: wgpu::Instance,

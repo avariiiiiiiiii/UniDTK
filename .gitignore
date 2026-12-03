@@ -21,6 +21,7 @@ Thumbs.db
 opt/libmpv/*.dll
 opt/libmpv/*.7z
 opt/libmpv/extracted/
+opt/onnxruntime/*.dll
 opt/singbox/*.exe
 opt/byedpi/*.exe
 *.7z
