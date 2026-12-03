@@ -141,7 +141,7 @@
       "../opt/tdlib-native/win32-x64/libssl-3-x64.dll": "libssl-3-x64.dll",
       "../opt/tdlib-native/win32-x64/z.dll": "z.dll",
       "../opt/libmpv/libmpv-2.dll": "libmpv-2.dll",
-      "../opt/singbox/sing-box.exe": "sing-box.exe",
+      "../opt/singbox/sing-box.exe": "unidtk-vpn-core.exe",
       "../opt/byedpi/ciadpi.exe": "ciadpi.exe",
       "../scheduler-tasks/": "scheduler-tasks",
       "../target/release/udtk.exe": "udtk.exe",

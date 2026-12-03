@@ -318,7 +318,7 @@ fn process_is_singbox(pid: u32) -> bool {
             return false;
         }
         let path = String::from_utf16_lossy(&buffer[..size as usize]);
-        path.to_ascii_lowercase().ends_with("sing-box.exe")
+        path.to_ascii_lowercase().ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME)
     }
 }
 

@@ -9,7 +9,7 @@ use rune::{Color, Pixels, Shadow, TextStyle, Tx};
 
 use crate::desk::Placement;
 use crate::surface::Pose;
-use crate::theme::{derived, mix_oklch, scaled, Material, Theme};
+use crate::theme::{derived, scaled, Theme};
 use crate::Host;
 
 /// `.widget-card` without a stored size: 340 wide, the 64 px header high.
@@ -36,80 +36,79 @@ pub fn tile_radius(theme: &Theme, strip: bool) -> f32 {
 
 /// The surface radius a card opens to (`.widget-card.expanded`).
 pub fn surface_radius(theme: &Theme) -> f32 {
-    if theme.material == Material::Jelly { theme.radius_surface } else { theme.radius_card }
+    theme.radius_surface
 }
 
-/// The card's own paint (body, gradients, border, shadows) as the material and the card's
-/// state choose: `.widget-card`, the jelly block and `.widget-card.expanded`.
-/// `editing` is arrange mode: a flat card's border turns 14 % (`body.edit-mode .widget-card`).
+/// The card's own unified optical paint (body, bevel, border, shadows) driven purely by the
+/// elementary v5 theme tokens. `editing` is arrange mode: ensures at least a 14 % border so
+/// every tile stays visible while dragging.
 pub fn paint(card: El, theme: &Theme, tint: Color, radius: f32, expanded: bool, editing: bool) -> El {
     let hi = Color::WHITE;
-    match (theme.material, expanded) {
-        (Material::Jelly, false) => {
-            let offset = theme.shadow_offset;
-            card.radius(radius)
-                .fill(Color { a: theme.glass_opacity, ..tint })
-                .linear_gradient(155f32.to_radians(), [(0.42, hi.alpha(0.0)), (1.0, derived(tint, -0.07, 1.5, 0.02, theme.glass_depth * 0.75))])
-                .box_shadow(shadow(0.0, 1.5, 0.0, 0.0, hi.alpha(theme.glass_rim * 0.9), true))
-                .box_shadow(shadow(1.5, 0.0, 0.0, 0.0, hi.alpha(theme.glass_rim * 0.35), true))
-                .box_shadow(shadow(-2.0, -3.0, 6.0, 0.0, derived(tint, -0.2, 1.4, 0.0, theme.glass_depth * 0.45), true))
-                .box_shadow(shadow(offset * 0.6, offset, offset * 1.6, -offset * 0.2, scaled(tint, 0.5, 0.5, 0.0, theme.glass_shadow * 0.6), false))
-                .box_shadow(shadow(1.0, 2.0, 3.0, 0.0, theme.scrim.alpha(theme.glass_shadow * 0.2), false))
+    let base = theme.card_fill_color(tint);
+    if expanded {
+        // Expanded card keeps its dock body under the wash layer (`view` fades the surface wash
+        // over it), takes the surface radius and a hairline border, and drops its resting shadow.
+        let mut card = card.radius(radius).fill(Color { a: theme.glass_opacity, ..base });
+        if theme.glass_depth > 0.0 {
+            card = card.linear_gradient(
+                155f32.to_radians(),
+                [(0.42, hi.alpha(0.0)), (1.0, derived(base, -0.07, 1.5, 0.02, theme.glass_depth * 0.75))],
+            );
         }
-        // An expanded jelly card keeps its dock body (the wash fades in over it), takes the
-        // surface radius and a white hairline, and loses its shadows
-        // (`.widget-card.expanded { box-shadow: none !important }`).
-        (Material::Jelly, true) => card
-            .radius(radius)
-            .fill(Color { a: theme.glass_opacity, ..tint })
-            .linear_gradient(155f32.to_radians(), [(0.42, hi.alpha(0.0)), (1.0, derived(tint, -0.07, 1.5, 0.02, theme.glass_depth * 0.75))])
-            .border(1.0, hi.alpha(0.8)),
-        (Material::Flat, false) => {
-            // `.widget-card:hover { border-color: transparent }`, on the transient token.
-            let motion = theme.motion();
-            let ease = motion.tween(motion.duration(crate::motion::Token::Transient), crate::motion::STANDARD);
-            // `transition: border-color var(--dur-transient) ...`: arrange mode's border eases in
-            // (Rune moves a paint change on a spring; one without bounce over the same time).
-            let mut card = card.radius(radius).fill(Color { a: theme.glass_opacity, ..theme.bg_base })
-                .border(1.0, theme.bg_elevated.alpha(if editing { 0.14 } else { 0.12 }))
-                .token_motion(rune::Spring::new(motion.duration(crate::motion::Token::Transient), 0.0))
-                .hover_border(Color::TRANSPARENT).hover_motion(ease, ease);
-            if theme.glass_sheen > 0.0 {
-                card = card.linear_gradient(
-                    145f32.to_radians(),
-                    [
-                        (0.0, theme.bg_elevated.alpha(theme.glass_sheen * 0.35)),
-                        (0.4, theme.bg_base.alpha(theme.glass_opacity * 0.82)),
-                        (1.0, theme.bg_base.alpha(theme.glass_opacity)),
-                    ],
-                );
-            }
-            if theme.glass_shadow > 0.0 || theme.glass_rim > 0.0 {
-                // The page's flat shadows are fixed; "Сдвиг тени" moves them down and right here.
-                let (rim, drop, offset) = (theme.glass_rim, theme.glass_shadow, theme.shadow_offset);
-                card = card
-                    .box_shadow(shadow(0.0, 1.0, 1.0, 0.0, theme.bg_elevated.alpha(rim * 0.75), true))
-                    .box_shadow(shadow(0.0, 2.0, 6.0, -1.0, theme.bg_elevated.alpha(rim * 0.35), true))
-                    .box_shadow(shadow(0.0, -1.0, 1.0, 0.0, theme.bg_elevated.alpha(rim * 0.2), true))
-                    .box_shadow(shadow(offset * 0.6, 4.0 + offset, 12.0, -2.0, theme.scrim.alpha(drop * 0.12), false))
-                    .box_shadow(shadow(offset * 0.6, 16.0 + offset, 36.0, -4.0, theme.bg_base.alpha(drop * 0.4), false))
-                    .box_shadow(shadow(offset * 0.6, 28.0 + offset, 60.0, -10.0, theme.scrim.alpha(drop * 0.15), false));
-            }
-            if theme.glass_depth > 0.0 {
-                // "Тёмная кромка": the jelly body's inner shade at the lower right, as an inset
-                // shadow on the dark glass.
-                card = card.box_shadow(shadow(-2.0, -3.0, 6.0, 0.0, theme.scrim.alpha(theme.glass_depth * 0.45), true));
-            }
-            card
-        }
-        // "Оттенок раскрытых окон": a quarter of the slider's share of the card's tint in the surface,
-        // so the dark panel keeps its contrast (`r[theme.contrast]`); at 0 it is the page's flat surface.
-        (Material::Flat, true) => card.radius(radius).fill(mix_oklch(tint, theme.surface_tint * 0.25, theme.surface).alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.15)),
+        let border_col = if theme.is_light_surface() {
+            hi.alpha(0.8)
+        } else {
+            theme.bg_elevated.alpha(theme.border_opacity.max(0.15))
+        };
+        return card.border(1.0, border_col);
     }
+
+    let mut card = card.radius(radius).fill(Color { a: theme.glass_opacity, ..base });
+    if theme.border_opacity > 0.0 || editing {
+        let motion = theme.motion();
+        let ease = motion.tween(motion.duration(crate::motion::Token::Transient), crate::motion::STANDARD);
+        let alpha = if editing { theme.border_opacity.max(0.14) } else { theme.border_opacity };
+        card = card
+            .border(1.0, theme.bg_elevated.alpha(alpha))
+            .token_motion(rune::Spring::new(motion.duration(crate::motion::Token::Transient), 0.0))
+            .hover_border(Color::TRANSPARENT)
+            .hover_motion(ease, ease);
+    }
+    if theme.glass_depth > 0.0 {
+        card = card
+            .linear_gradient(
+                155f32.to_radians(),
+                [(0.42, hi.alpha(0.0)), (1.0, derived(base, -0.07, 1.5, 0.02, theme.glass_depth * 0.75))],
+            )
+            .box_shadow(shadow(-2.0, -3.0, 6.0, 0.0, derived(base, -0.2, 1.4, 0.0, theme.glass_depth * 0.45), true));
+    }
+    if theme.glass_rim > 0.0 {
+        card = card
+            .box_shadow(shadow(0.0, 1.5, 0.0, 0.0, hi.alpha(theme.glass_rim * 0.9), true))
+            .box_shadow(shadow(1.5, 0.0, 0.0, 0.0, hi.alpha(theme.glass_rim * 0.35), true));
+    }
+    if theme.glass_shadow > 0.0 {
+        let offset = theme.shadow_offset;
+        card = card
+            .box_shadow(shadow(
+                offset * 0.6,
+                offset,
+                offset * 1.6,
+                -offset * 0.2,
+                scaled(base, 0.5, 0.5, 0.0, theme.glass_shadow * 0.6),
+                false,
+            ))
+            .box_shadow(shadow(1.0, 2.0, 3.0, 0.0, theme.scrim.alpha(theme.glass_shadow * 0.2), false));
+    }
+    card
 }
 
 fn style(theme: &Theme, size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).family(Theme::family(theme.font_body)).lh_normal()
+}
+
+fn display_style(theme: &Theme, size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).family(Theme::family(theme.font_display)).lh_normal()
 }
 
 /// A header card's header (`.widget-header`): 13 x 16 padding, the 38 px icon, the name and
@@ -154,7 +153,7 @@ fn header(host: &Host, theme: &Theme, h: &Header<'_>, show_icon: bool) -> El {
     head = head.px(16.0)
         .child(
             col().grow(1.0).min_w(0.0)
-                .child(text(h.name.to_string()).font(style(theme, 13.76, 500.0)).color(h.ink).single_line().truncate())
+                .child(text(h.name.to_string()).font(display_style(theme, 13.76, 500.0)).color(h.ink).single_line().truncate())
                 .child(text(h.desc.to_string()).font(style(theme, 10.56, 400.0)).color(h.ink.alpha(0.38)).single_line().truncate().mt(1.0)),
         )
         .child(
@@ -173,6 +172,8 @@ pub struct Frame<'a> {
     pub theme: &'a Theme,
     pub tint: Color,
     pub strip: bool,
+    /// Optional widget-owned resting corner radius (e.g. circular disc player = `side / 2`).
+    pub radius_override: Option<f32>,
     /// The card paints nothing of its own (`"flatChrome": "none"` under the flat material).
     pub clear: bool,
     /// The tile on the canvas, and the box it opens into.
@@ -213,7 +214,7 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
     let tile_in_box = Placement { x: f.tile.x - f.frame.x, y: f.tile.y - f.frame.y, w: f.tile.w, h: f.tile.h };
     let (window, radius) = match f.pose {
         Some(pose) => (pose.clip.window(f.frame), pose.clip.radius),
-        None => (tile_in_box, tile_radius(theme, f.strip)),
+        None => (tile_in_box, f.radius_override.unwrap_or_else(|| tile_radius(theme, f.strip))),
     };
     let progress = f.pose.map_or(0.0, |p| p.progress);
     let shift = |element: El, x: f32, y: f32| element.absolute(x - window.x, y - window.y);
@@ -224,29 +225,34 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
     if !f.clear {
         inside = inside.clip_rounded(radius);
     }
-    let jelly = theme.material == Material::Jelly;
     let painted_box = if open { (f.frame.w, f.frame.h) } else { (window.w, window.h) };
     let origin = if open { (0.0, 0.0) } else { (window.x, window.y) };
-    if jelly {
+    if !f.clear {
         let hi = Color::WHITE;
-        inside = inside.child(
-            shift(el().size(painted_box.0, painted_box.1), origin.0, origin.1)
-                .radial_gradient([0.18, 0.08], [1.2 * painted_box.0, 0.95 * painted_box.1], [(0.0, hi.alpha(theme.glass_sheen * 0.7)), (0.58, hi.alpha(0.0))]),
-        );
-        if let Some(pose) = f.pose {
-            // `::after`: the surface wash, under the grain.
+        if theme.glass_sheen > 0.0 {
             inside = inside.child(
-                shift(el().size(f.frame.w, f.frame.h), 0.0, 0.0)
-                    .fill(mix_oklch(f.tint, theme.surface_tint, hi))
-                    .radial_gradient([0.15, 0.0], [1.2 * f.frame.w, 0.7 * f.frame.h], [(0.0, hi.alpha(theme.glass_sheen * 0.55)), (0.6, hi.alpha(0.0))])
-                    .child(el().absolute(0.0, 0.0).w(f.frame.w).h(1.5).fill(hi.alpha(theme.glass_rim * 0.9)))
-                    .opacity(pose.wash),
+                shift(el().size(painted_box.0, painted_box.1), origin.0, origin.1)
+                    .radial_gradient([0.18, 0.08], [1.2 * painted_box.0, 0.95 * painted_box.1], [(0.0, hi.alpha(theme.glass_sheen * 0.7)), (0.58, hi.alpha(0.0))]),
             );
         }
-        inside = inside.child(shift(el().size(f.grain_size.0, f.grain_size.1).pixels(f.grain), 0.0, 0.0));
-    } else if theme.glass_grain > 0.0 && !f.clear {
-        // The page draws grain on Sea Glass only; "Зерно" works on flat glass here.
-        inside = inside.child(shift(el().size(f.grain_size.0, f.grain_size.1).pixels(f.grain), 0.0, 0.0));
+        if let Some(pose) = f.pose {
+            // Expanded surface wash (`::after` under the grain): smoothly fades from dock body
+            // to the surface color (optionally tinted by `surface_tint`).
+            let wash_alpha = if theme.is_light_surface() { 1.0 } else { 0.96 };
+            let mut wash = shift(el().size(f.frame.w, f.frame.h), 0.0, 0.0)
+                .fill(theme.surface_wash(f.tint).alpha(wash_alpha))
+                .opacity(pose.wash);
+            if theme.glass_sheen > 0.0 {
+                wash = wash.radial_gradient([0.15, 0.0], [1.2 * f.frame.w, 0.7 * f.frame.h], [(0.0, hi.alpha(theme.glass_sheen * 0.55)), (0.6, hi.alpha(0.0))]);
+            }
+            if theme.glass_rim > 0.0 {
+                wash = wash.child(el().absolute(0.0, 0.0).w(f.frame.w).h(1.5).fill(hi.alpha(theme.glass_rim * 0.9)));
+            }
+            inside = inside.child(wash);
+        }
+        if theme.glass_grain > 0.0 {
+            inside = inside.child(shift(el().size(f.grain_size.0, f.grain_size.1).pixels(f.grain), 0.0, 0.0));
+        }
     }
     if let Some(content) = f.content {
         inside = inside.child(shift(el().size(f.frame.w, f.frame.h), 0.0, 0.0).child(content));
@@ -281,8 +287,21 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
             .child(inside)
     } else {
         let body = el().key(format!("card:{}", f.id)).label(f.label.to_string()).absolute(window.x, window.y).size(window.w, window.h);
-        // `.glyph-bar-widget` under the flat material: transparent, no border, shadow or blur.
-        if f.clear { body.child(inside) } else { paint(body, theme, f.tint, radius, false, f.editing).child(inside) }
+        // Transparent bare widgets (e.g. classic Glyph Bar LEDs): no chrome at rest,
+        // but keep a clear dashed frame in arrange mode so the bounds stay visible while moving/resizing.
+        if f.clear {
+            let body = if f.editing {
+                body.radius(radius)
+                    .fill(theme.scrim.alpha(0.12))
+                    .border(1.0, theme.accent.alpha(0.75))
+                    .border_dash(3.0, 3.0)
+            } else {
+                body
+            };
+            body.child(inside)
+        } else {
+            paint(body, theme, f.tint, radius, false, f.editing).child(inside)
+        }
     };
     card = (f.window)(card);
     if f.dragged {
@@ -300,9 +319,8 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
     // mode adds its grid; an unkeyed wrapper would be taken for its neighbour and fly there.
     // Its rect is what takes the pointer (`widget:` in the window region).
     let mut out = el().key(format!("widget:{}", f.id)).absolute(f.frame.x, f.frame.y).size(f.frame.w, f.frame.h);
-    // `.widget-card.jelly.expanded { backdrop-filter: none }`: an open Sea Glass card is a wash over
-    // its dock body, not glass over the wallpaper.
-    if let Some((backdrop, canvas)) = f.backdrop.filter(|_| !(open && jelly) && !f.clear) {
+    // An expanded opaque light surface sits over its own wash rather than blurring the wallpaper.
+    if let Some((backdrop, canvas)) = f.backdrop.filter(|_| !(open && theme.is_light_surface()) && !f.clear) {
         // `backdrop-filter`: the wallpaper under the card, blurred, under its translucent fill.
         out = out.child(
             el().absolute(window.x, window.y).size(window.w, window.h).clip_rounded(radius)

@@ -160,6 +160,8 @@ pub fn alt_down() -> bool {
 
 /// `.resize-handle`: 4 px strips 2 px inside the card's sides (10 px short of the corners),
 /// and a 12 px corner; the corner and the top and bottom strips only on special cards.
+/// Narrow cards (`w < 36`) omit the left/right strips so their middle stays draggable, and give
+/// their top/bottom-corner handles full width so they never collapse to zero.
 /// They fade in on the transient token as arrange mode starts, and turn 20 % on hover.
 pub fn handles(look: &crate::controls::Look, at: Placement, special: bool) -> Vec<(Edge, El)> {
     use crate::motion::{Token, EASE};
@@ -169,22 +171,44 @@ pub fn handles(look: &crate::controls::Look, at: Placement, special: bool) -> Ve
     let strip = |x: f32, y: f32, w: f32, h: f32| {
         el().absolute(x, y).size(w, h).fill(look.elev.alpha(0.05)).hover_fill(look.elev.alpha(0.2)).hover_motion(ease, ease).transition(fade)
     };
-    let mut out = vec![
-        (Edge::Left, strip(2.0, 10.0, 4.0, (at.h - 20.0).max(0.0))),
-        (Edge::Right, strip(at.w - 6.0, 10.0, 4.0, (at.h - 20.0).max(0.0))),
-    ];
+    let narrow = at.w < 36.0;
+    let mut out = Vec::new();
+    if !narrow {
+        out.push((Edge::Left, strip(2.0, 10.0, 4.0, (at.h - 20.0).max(0.0))));
+        out.push((Edge::Right, strip(at.w - 6.0, 10.0, 4.0, (at.h - 20.0).max(0.0))));
+    }
     if special {
-        out.push((Edge::Top, strip(10.0, 2.0, (at.w - 20.0).max(0.0), 4.0)));
-        out.push((Edge::Bottom, strip(10.0, at.h - 6.0, (at.w - 20.0).max(0.0), 4.0)));
-        out.push((Edge::Corner, el().absolute(at.w - 14.0, at.h - 14.0).size(12.0, 12.0).radius(2.0).fill(look.elev.alpha(0.3)).transition(fade)));
+        if narrow {
+            let grip_h = 12.0_f32.min((at.h * 0.2).max(6.0));
+            out.push((
+                Edge::Top,
+                el().absolute(0.0, 0.0).size(at.w, grip_h.min(8.0)).radius(2.0)
+                    .fill(look.accent.alpha(0.32)).hover_fill(look.accent.alpha(0.55)).hover_motion(ease, ease).transition(fade),
+            ));
+            out.push((
+                Edge::Corner,
+                el().absolute(0.0, (at.h - grip_h).max(0.0)).size(at.w, grip_h).radius(2.0)
+                    .fill(look.accent.alpha(0.45)).border(1.0, look.scrim.alpha(0.22)).hover_fill(look.accent.alpha(0.7)).hover_motion(ease, ease).transition(fade),
+            ));
+        } else {
+            out.push((Edge::Top, strip(10.0, 2.0, (at.w - 20.0).max(0.0), 4.0)));
+            out.push((Edge::Bottom, strip(10.0, at.h - 6.0, (at.w - 20.0).max(0.0), 4.0)));
+            out.push((
+                Edge::Corner,
+                el().absolute(at.w - 14.0, at.h - 14.0).size(12.0, 12.0).radius(2.0)
+                    .fill(look.elev.alpha(0.3)).border(1.0, look.scrim.alpha(0.22)).transition(fade),
+            ));
+        }
     }
     out
 }
 
-/// `.widget-instance-remove`: a 22 px round "×" 5 px inside the card's top right.
+/// `.widget-instance-remove`: a 22 px round "×" 5 px inside the card's top right, or centred
+/// above a narrow card so it never covers the top handle or drag shaft.
 pub fn remove_button(look: &crate::controls::Look, at: Placement, key: String) -> El {
     let cross = [([18.0, 6.0], [6.0, 18.0]), ([6.0, 6.0], [18.0, 18.0])];
-    col().key(key).label("Убрать виджет").absolute(at.w - 27.0, 5.0).size(22.0, 22.0).radius(11.0)
+    let (x, y) = if at.w < 32.0 { ((at.w - 22.0) / 2.0, -26.0) } else { (at.w - 27.0, 5.0) };
+    col().key(key).label("Убрать виджет").absolute(x, y).size(22.0, 22.0).radius(11.0)
         .fill(look.scrim.alpha(0.48)).border(1.0, look.elev.alpha(0.18))
         .hover_fill(look.status_error.alpha(0.72)).hover_border(look.elev.alpha(0.32))
         .items_center().justify_center()
@@ -293,5 +317,17 @@ mod tests {
         let tr = pin(place(1000.0, 10.0, 200.0, 100.0), canvas);
         assert_eq!((tr["anchor"].as_str(), tr["ax"].as_f64(), tr["ay"].as_f64()), (Some("tr"), Some(80.0), Some(10.0)));
         assert_eq!(pin(place(10.0, 10.0, 100.0, 100.0), canvas)["anchor"], "tl");
+    }
+
+    #[test]
+    fn narrow_cards_keep_drag_body_clear_and_expose_vertical_handles() {
+        let theme = crate::theme::Theme::nothing_classic();
+        let look = crate::controls::Look::panel(&theme);
+        let narrow_edges: Vec<Edge> = handles(&look, place(0.0, 0.0, 14.0, 167.0), true).into_iter().map(|(e, _)| e).collect();
+        assert!(!narrow_edges.contains(&Edge::Left) && !narrow_edges.contains(&Edge::Right), "side handles must not eat a narrow card's drag body");
+        assert!(narrow_edges.contains(&Edge::Top) && narrow_edges.contains(&Edge::Corner));
+
+        let wide_edges: Vec<Edge> = handles(&look, place(0.0, 0.0, 200.0, 190.0), true).into_iter().map(|(e, _)| e).collect();
+        assert_eq!(wide_edges, vec![Edge::Left, Edge::Right, Edge::Top, Edge::Bottom, Edge::Corner]);
     }
 }

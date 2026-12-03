@@ -52,11 +52,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// How long a snapshot may be served before the payload says it is stale.
 /// Comfortably above [`REFRESH`], so a normal cycle never shows the warning.
-const FRESH_FOR: u64 = 20 * 60;
+pub const FRESH_FOR: u64 = 20 * 60;
 
 /// Public-IP identity refreshes independently every thirty minutes. Weather
 /// coordinates are obtained anew from the Windows device API each cycle.
-const LOCATION_FOR: u64 = 30 * 60;
+pub const LOCATION_FOR: u64 = 30 * 60;
 const GEO_TIMEOUT: Duration = Duration::from_secs(20);
 const NAME_FOR: u64 = 30 * 60;
 
@@ -66,7 +66,7 @@ const NAME_FOR: u64 = 30 * 60;
 /// honest only inside that radius: the claim about a place can never be
 /// tighter than the fix it is based on. A Wi-Fi fix claims metres, an IP
 /// estimate claims kilometres, and a name must follow the weaker of the two.
-const PLACE_MIN_RADIUS_M: f64 = 1_000.0;
+pub const PLACE_MIN_RADIUS_M: f64 = 1_000.0;
 
 /// How long a provider that could not be reached is left alone. A blocked host
 /// must not be probed on every refresh cycle, but a network hiccup must not
@@ -199,6 +199,11 @@ pub struct WeatherSnapshot {
     pub daylight_seconds: Option<u32>,
     #[serde(default)]
     pub timezone: Option<String>,
+    /// UTC offset of the observed place in seconds, as Open-Meteo reports it.
+    /// Allows native interfaces without browser `Intl.DateTimeFormat` to render
+    /// sunrise, sunset, and forecast windows in the place's local wall clock.
+    #[serde(default)]
+    pub utc_offset_seconds: Option<i32>,
 }
 
 /// Provider hourly precipitation refers to the hour ENDING at `at`, in UTC.
@@ -234,6 +239,7 @@ impl WeatherSnapshot {
             sunset_at: None,
             daylight_seconds: None,
             timezone: None,
+            utc_offset_seconds: None,
         }
     }
     fn clear_weather(&mut self, status: &str) {
@@ -1052,6 +1058,11 @@ fn snapshot_from_response(
     let precipitation_forecast = precipitation_hours(&parsed.hourly, observed_at);
     let (sunrise_at, sunset_at, daylight_seconds) = daylight_values(&parsed.daily, &parsed.utc_offset_seconds, observed_at);
     let timezone = parsed.timezone.as_str().filter(|v| !v.is_empty() && v.len() <= 100 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))).map(str::to_owned);
+    let utc_offset_seconds = parsed
+        .utc_offset_seconds
+        .as_i64()
+        .filter(|v| (-86400..=86400).contains(v))
+        .map(|v| v as i32);
     let current = parsed
         .current
         .ok_or_else(|| "open-meteo answer carried no current conditions".to_string())?;
@@ -1127,6 +1138,7 @@ fn snapshot_from_response(
         sunset_at,
         daylight_seconds,
         timezone,
+        utc_offset_seconds,
     })
 }
 
@@ -2396,9 +2408,13 @@ mod tests {
         assert!(snapshot.precipitation_forecast.is_empty());
         assert_eq!(snapshot.sunrise_at, None);
         assert_eq!(snapshot.timezone, None);
+        assert_eq!(snapshot.utc_offset_seconds, None);
         let mut old = serde_json::to_value(&snapshot).unwrap();
-        for key in ["precipitationForecast", "sunriseAt", "sunsetAt", "daylightSeconds", "timezone"] { old.as_object_mut().unwrap().remove(key); }
+        for key in ["precipitationForecast", "sunriseAt", "sunsetAt", "daylightSeconds", "timezone", "utcOffsetSeconds"] { old.as_object_mut().unwrap().remove(key); }
         assert_eq!(serde_json::from_value::<WeatherSnapshot>(old).unwrap(), snapshot);
+        let with_offset = provider_snapshot(r#"{"current":{"temperature_2m":7},"timezone":"Europe/Moscow","utc_offset_seconds":10800}"#).unwrap();
+        assert_eq!(with_offset.timezone.as_deref(), Some("Europe/Moscow"));
+        assert_eq!(with_offset.utc_offset_seconds, Some(10800));
     }
 
     #[test]
@@ -2409,12 +2425,14 @@ mod tests {
         snapshot.sunset_at = Some(226800);
         snapshot.daylight_seconds = Some(43200);
         snapshot.timezone = Some("Europe/Moscow".into());
+        snapshot.utc_offset_seconds = Some(10800);
         snapshot.clear_weather("denied");
         assert!(snapshot.precipitation_forecast.is_empty());
         assert_eq!(snapshot.sunrise_at, None);
         assert_eq!(snapshot.sunset_at, None);
         assert_eq!(snapshot.daylight_seconds, None);
         assert_eq!(snapshot.timezone, None);
+        assert_eq!(snapshot.utc_offset_seconds, None);
     }
 
     #[test]
@@ -2810,6 +2828,7 @@ mod tests {
             sunset_at: None,
             daylight_seconds: None,
             timezone: None,
+            utc_offset_seconds: None,
         }
     }
 

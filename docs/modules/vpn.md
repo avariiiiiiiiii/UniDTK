@@ -18,7 +18,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | :--- | :--- |
 | [modules/vpn/rust/vpn.rs](../../modules/vpn/rust/vpn.rs) | The module: subscription, configuration, connect, disconnect, status, shutdown (2,240 lines). |
 | [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache. |
-| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops `sing-box.exe` with the rights of its scheduled task. |
+| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops `unidtk-vpn-core.exe` (our bundled sing-box binary) with the rights of its scheduled task. |
 | [modules/vpn/native/lib.rs](../../modules/vpn/native/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
 | [modules/vpn/native/settings.rs](../../modules/vpn/native/settings.rs) | The native menu pane for the subscription, auto-connect, and the home server. |
 | [scheduler-tasks/UniDTKSingboxTask.xml](../../scheduler-tasks/UniDTKSingboxTask.xml) | Task `UniDTKSingbox`, which runs `vpn-helper.exe start`. |
@@ -32,7 +32,7 @@ The VPN stores settings and the server cache in its `ModuleDb` slice. Each setti
 
 The Rune panel reads `subscription_revision` from `vpn_status` on open and on its three-second poll while visible. A new revision closes the picker, discards its previous tags and latency measurements, and prompts a visible panel to fetch the current list. List, ping and connect requests from Rune pass the revision in `subscriptionRevision`. The kernel checks it before acting, and the panel ignores replies for revisions it has discarded. Older clients can omit the argument and continue to receive the existing response shapes.
 
-Binaries live next to the program (`sing-box.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
+Binaries live next to the program (`unidtk-vpn-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
 
 | State file | Written by | Meaning |
 | :--- | :--- | :--- |
@@ -40,7 +40,7 @@ Binaries live next to the program (`sing-box.exe`, `vpn-helper.exe`), in the ins
 | `vpn_servers.json` | legacy import | Cache of the parsed server list. An explicit empty redb list supersedes this file after a subscription change. |
 | `singbox_config.json` | the module | The configuration sing-box runs with. |
 | `singbox.log` | sing-box | Log file of the running core. |
-| `vpn_core.pid` | the helper | PID of the running `sing-box.exe`. |
+| `vpn_core.pid` | the helper | PID of the running `unidtk-vpn-core.exe`. |
 | `vpn_stop.cutoff` | the module | The stop request: a nonce on line 1. |
 | `vpn_stop.done` | the helper | The nonce of the stop that has finished. |
 | `logs/vpn_helper.log` | the helper | Log of helper actions, one timestamped line each; moved to `.1` past 1 MB. |
@@ -196,7 +196,7 @@ This server now serves only the user's traffic. As long as the outbound's `serve
 
 The rules are checked in this order:
 
-1. `process_name: sing-box.exe` goes to `direct`. This is the self-bypass rule: sing-box's own connections must never enter the TUN, or it would route itself into its own tunnel.
+1. `process_name: unidtk-vpn-core.exe` goes to `direct`. This is the self-bypass rule: the VPN core's own connections must never enter the TUN, or it would route itself into its own tunnel.
 2. `action: sniff` reads the domain name from the connection, so that domain rules work.
 3. `action: hijack-dns` takes DNS queries into sing-box's own DNS.
 4. `domain_suffix: [".ru"]` goes to `direct`. Russian domains use the normal network.
@@ -230,7 +230,7 @@ The helper reads both lines. Line 1 is the nonce. Line 2 tells it who asked: a r
 `stop()` in the helper reads the nonce and then:
 
 - Reads the PID from `vpn_core.pid`.
-- Checks that the process at that PID really is `sing-box.exe`. The check asks Windows for the image path (`QueryFullProcessImageNameW`) and tests whether it ends with `sing-box.exe`. If the PID has been reused by another program, it is not killed.
+- Checks that the process at that PID really is `unidtk-vpn-core.exe`. The check asks Windows for the image path (`QueryFullProcessImageNameW`) and tests whether it ends with `unidtk-vpn-core.exe`. If the PID has been reused by another program, it is not killed.
 - Terminates the process and waits at most 2,000 ms for it to exit. The log says `terminated` only when `TerminateProcess` succeeded; otherwise it names the Win32 error.
 - Removes `vpn_core.pid`.
 - Writes the nonce to `vpn_stop.done`. This happens even when nothing was killed, because the app's waiter treats the marker as "the stop has run".
@@ -280,7 +280,7 @@ If the epoch is unchanged, `connect()`:
 
 `bring_up()` runs these steps in order:
 
-1. `ensure_binaries_present()` checks that `sing-box.exe` and `vpn-helper.exe` exist.
+1. `ensure_binaries_present()` checks that `unidtk-vpn-core.exe` and `vpn-helper.exe` exist.
 2. A thread reads the current public IP without the tunnel. This is the baseline for later comparison. It runs in parallel with everything below. The proxy's own hostname is resolved on a second thread beside it (`resolve_ipv4`, 4-second bound); its failure is the connect's error, and no configuration is written.
 3. `perform_stop()` fires the stop protocol, and `wait_until_stopped` waits for it, at most 10 s of the budget. If the wait times out, the connect fails with `previous VPN processes did not shut down in time`.
 4. `active_happ_tun_present()` refuses to continue if a Happ tunnel is active (Step 7).
@@ -338,7 +338,7 @@ Before it spawns, `start` checks whether the recorded PID is still a sing-box pr
 
 As described in Step 4. The helper always writes the done marker, because a hung kill would otherwise stall every connect and disconnect for its full timeout.
 
-After the recorded kill it sweeps for orphaned cores: every running process whose image is exactly our bundled `sing-box.exe` is terminated (`sweep_orphaned_cores`). A core can outlive its PID file when the helper dies between the spawn and the write, or when the app is killed first; its TUN then stays up with no record left to kill, and every later connect would fail on `previous VPN processes did not shut down in time`. The image path is compared in full, so another program called `sing-box` is never touched.
+After the recorded kill it sweeps for orphaned cores: every running process whose image is exactly our bundled `unidtk-vpn-core.exe` is terminated (`sweep_orphaned_cores`). A core can outlive its PID file when the helper dies between the spawn and the write, or when the app is killed first; its TUN then stays up with no record left to kill, and every later connect would fail on `previous VPN processes did not shut down in time`. The image path is compared in full, so another program's sing-box process is never touched.
 
 ### 6.3 `probe`
 
@@ -508,7 +508,7 @@ Verification:
 
 ## Summary
 
-- The app runs as the normal user. The tiny `vpn-helper.exe`, started through Task Scheduler, starts and stops the elevated `sing-box.exe`, which is the process that creates the TUN.
+- The app runs as the normal user. The tiny `vpn-helper.exe`, started through Task Scheduler, starts and stops the elevated `unidtk-vpn-core.exe`, which is the process that creates the TUN.
 - A subscription is either plain text or base64; both are accepted, and anything else is an error.
 - The sing-box configuration sends Russian domains and the helper's own traffic directly, and everything else through the proxy. DNS goes through the proxy over TCP. The configuration is checked with `sing-box check` before it is used.
 - Stop requests carry a nonce. The helper writes it back, and the app waits for that nonce, the closed port, and the vanished TUN, so an old stop can never be mistaken for the current one.

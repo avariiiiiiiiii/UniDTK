@@ -9,7 +9,7 @@ use rune::{Color, TextStyle};
 use serde_json::{json, Value};
 use unidtk_shell::controls::readable_on;
 use unidtk_shell::motion::{Token, STANDARD};
-use unidtk_shell::widget::{Act, Material, Theme, View};
+use unidtk_shell::widget::{Act, Theme, View};
 
 use crate::graph::{self, GRAPH_POPUP_SIZE};
 use crate::library::{popup_shell, POPUP_SIZE};
@@ -317,7 +317,7 @@ impl SettingsState {
 /// Draws the Settings overlay (`320x330` or `380x536` when graph is expanded).
 pub fn view(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let jelly = theme.is_light_surface();
     let active_mode = PlayMode::from_flags(player.auto_shuffle, player.ai_dj_pref);
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);
     let accent_font = TextStyle::new(10.0, 500.0).family(Theme::family(theme.font_display)).tracking(0.4).lh_normal();

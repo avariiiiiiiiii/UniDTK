@@ -66,39 +66,43 @@ body.edit-mode .micrographics-card.mg-empty { opacity: 1; }
 body.edit-mode .micrographics-card.mg-empty .mg-recovery { display: block; }
 @media (prefers-reduced-motion: reduce) { .widget-card.micrographics-card { transition: none; } }
 
-/* Jelly material (schema v4). Classic (flat) never matches these rules.
-   pills: the card stays transparent; each group run gets a tinted pill
-   (drawn by widget.js into .mg-pills) and atoms take that group's ink.
-   panel: the whole flow sits on one jelly card. */
+/* Micrographics backdrop layout (schema v5):
+   bare: transparent floating text directly on the desktop (Classic default).
+   pills: each group run gets a tinted pill (drawn by widget.js into .mg-pills).
+   panel: the whole flow sits on one card surface. */
 .mg-pills { position: absolute; inset: 0; pointer-events: none; }
-:root[data-material="jelly"] .widget-card.micrographics-card { color: rgb(var(--fg-rgb)); }
-:root[data-material="jelly"] .mg-pill { position: absolute; border-radius: var(--theme-radius-strip); isolation: isolate; }
-:root[data-material="jelly"][data-mg-layout="pills"] .micrographics-card .mg-atom { --fg-rgb: var(--mg-ink); color: rgb(var(--fg-rgb)); }
-:root[data-material="jelly"][data-mg-layout="panel"] .widget-card.micrographics-card {
-  --card-tint: var(--tint-mg-date);
-  --fg-rgb: var(--ink-tint-mg-date);
+:root[data-mg-layout="pills"] .mg-pill { position: absolute; border-radius: var(--theme-radius-strip); isolation: isolate; }
+:root[data-card-coloring="palette"][data-mg-layout="pills"] .micrographics-card .mg-atom { --fg-rgb: var(--mg-ink); color: rgb(var(--fg-rgb)); }
+:root[data-mg-layout="panel"] .widget-card.micrographics-card {
   background-color: var(--jelly-body) !important;
   background-image: var(--jelly-sheen), var(--jelly-depth) !important;
+  border: 1px solid rgba(var(--bg-elev-rgb), var(--theme-border-opacity));
   box-shadow: var(--jelly-shadow) !important;
   border-radius: var(--theme-radius-card);
 }
-/* Accents: light convex sub-pills with ink text, never dark slabs. */
-:root[data-material="jelly"] .micrographics-card :is(.mg-chip, .mg-disk, .mg-burst) {
+:root[data-card-coloring="palette"][data-mg-layout="panel"] .widget-card.micrographics-card {
+  --card-tint: var(--tint-mg-date);
+  --fg-rgb: var(--ink-tint-mg-date);
+  color: rgb(var(--fg-rgb));
+}
+/* Light-surface accents: light convex sub-pills with ink text, never dark slabs. */
+:root[data-surface-tone="light"] .widget-card.micrographics-card { color: rgb(var(--fg-rgb)); }
+:root[data-surface-tone="light"] .micrographics-card :is(.mg-chip, .mg-disk, .mg-burst) {
   color: rgb(var(--fg-rgb));
   background: linear-gradient(170deg, rgba(var(--jelly-hi-rgb), 0.95), rgba(var(--jelly-hi-rgb), 0.72));
   box-shadow: inset 0 1px 0 rgba(var(--jelly-hi-rgb), 1), 0 1px 3px rgba(var(--fg-rgb), 0.22);
 }
-:root[data-material="jelly"] .micrographics-card .mg-outline {
+:root[data-surface-tone="light"] .micrographics-card .mg-outline {
   border-color: transparent;
   background: rgba(var(--jelly-hi-rgb), 0.38);
   box-shadow: inset 0 1px 0 rgba(var(--jelly-hi-rgb), 0.7);
 }
-:root[data-material="jelly"] .micrographics-card .mg-daytrack {
+:root[data-surface-tone="light"] .micrographics-card .mg-daytrack {
   border: none;
   border-radius: var(--r-full);
   background: linear-gradient(to right, rgb(var(--fg-rgb)) 0 var(--mg-day-progress, 0%), rgba(var(--fg-rgb), 0.18) var(--mg-day-progress, 0%));
 }
-:root[data-material="jelly"] .micrographics-card .mg-val { font-weight: 500; }
+:root[data-surface-tone="light"] .micrographics-card .mg-val { font-weight: 500; }
 
 .cal-header {
   font-family: var(--font-accent);

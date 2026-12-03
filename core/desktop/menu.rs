@@ -14,10 +14,10 @@ use rune::{Color, Shadow, TextEdit, Tx};
 use serde_json::Value;
 
 use crate::controls::{self, ButtonKind, Look};
-use crate::desk::Layout;
-use crate::motion::{Token, EXPO_OUT, STANDARD, SURFACE_EXIT};
+use crate::desk::{Layout, Placement};
+use crate::motion::Token;
 use crate::settings;
-use crate::theme::{mix_oklch, scaled, Material, Theme};
+use crate::theme::{scaled, Theme};
 use crate::toast::{Action, Toasts};
 
 /// What the menu needs from the host it lives in.
@@ -63,7 +63,6 @@ pub trait MenuHost: Sized + 'static {
 pub(crate) enum View {
     Desk,
     Look,
-    ModuleSettings(settings::Session),
 }
 
 /// A value the menu asked the kernel for.
@@ -106,6 +105,22 @@ impl<T> Loaded<T> {
     }
 }
 
+/// Right-click context menu anchored to a theme card in the "Вид" strip (`r[shell.one-morph]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeMenu {
+    pub id: String,
+    pub is_builtin: bool,
+    pub morph: crate::surface::Morph,
+}
+
+/// Floating dropdown menu open for one widget's variant selector in the "Вид" tab (`r[shell.one-morph]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantMenu {
+    pub module_id: String,
+    pub theme_id: String,
+    pub morph: crate::surface::Morph,
+}
+
 /// The sheet over the menu: one widget's or one folder's settings (`popup.js`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sheet {
@@ -114,12 +129,11 @@ pub enum Sheet {
 }
 
 pub struct Menu {
-    /// The panel is in the tree: open, or sliding out.
+    /// The panel is in the tree: open, or folding back into `hit:menu-button`.
     pub shown: bool,
     pub open: bool,
-    /// When the slide-out ends and the panel leaves the tree (the page's 700 ms fallback is
-    /// the transition's own end here).
-    pub closing_until: Option<std::time::Instant>,
+    /// Surface morph driving the side panel open/close from `hit:menu-button` (`r[motion.clip-morph]`).
+    pub panel_morph: Option<crate::surface::Morph>,
     pub(crate) view: View,
     settings_generation: u64,
     /// The sheet open, or `None` while it folds back into its row.
@@ -127,10 +141,24 @@ pub struct Menu {
     /// The sheet drawn: the open one, or the one folding, with its morph out of the row that
     /// opened it (`openSurface({ origin })`, `r[shell.one-morph]`).
     pub sheet_shown: Option<(Sheet, crate::surface::Morph)>,
+    /// Settings session shown inside the open widget sheet (stays drawn while the sheet folds
+    /// out, dropped with `sheet_shown`; `active_settings` rejects writes once `sheet` is `None`).
+    pub(crate) sheet_settings: Option<settings::Session>,
     /// Where each "Настроить…" row and the panel lie in the window, for the sheet's origin.
     pub rects: std::collections::HashMap<String, [f32; 4]>,
     pub fine_open: bool,
-    pub preset_name: TextEdit,
+    /// Inline rename active on a custom theme card: `(preset_id, text_edit)`.
+    pub theme_rename: Option<(String, TextEdit)>,
+    /// Fallback edit buffer for a dismissed theme rename field (prevents panic on late edit events).
+    pub(crate) rename_scratch: TextEdit,
+    /// Right-click context menu open for a theme card in the top strip.
+    pub theme_menu: Option<ThemeMenu>,
+    /// Floating dropdown open for one widget's variant selector.
+    pub variant_menu: Option<VariantMenu>,
+    /// Live horizontal scroll `(offset_x, max_x)` of `menu-theme-strip` for wheel & arrow buttons.
+    pub strip_scroll: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    /// Newly created custom theme id waiting for `desk-layout-changed` so the strip scrolls to "+".
+    pub pending_scroll_to_add: Option<String>,
     /// `previousColors`: what "Перемешать цвета" replaced, for its undo.
     pub previous_colors: Option<Value>,
     /// Commands in flight, by control key (`runOnce`): their controls are disabled.
@@ -162,14 +190,20 @@ impl Default for Menu {
         Menu {
             shown: false,
             open: false,
-            closing_until: None,
+            panel_morph: None,
             view: View::Desk,
             settings_generation: 0,
             sheet: None,
             sheet_shown: None,
+            sheet_settings: None,
             rects: std::collections::HashMap::new(),
             fine_open: false,
-            preset_name: TextEdit::new("").max_chars(32),
+            theme_rename: None,
+            rename_scratch: TextEdit::new("").max_chars(32),
+            theme_menu: None,
+            variant_menu: None,
+            strip_scroll: Default::default(),
+            pending_scroll_to_add: None,
             previous_colors: None,
             busy: HashSet::new(),
             disabled_modules: Loaded::Loading,
@@ -192,16 +226,27 @@ impl Default for Menu {
 
 impl Menu {
     pub(crate) fn active_settings(&mut self, generation: u64) -> Option<&mut dyn settings::Settings> {
-        match &mut self.view {
-            View::ModuleSettings(session) if self.open && session.generation == generation => {
-                Some(session.settings.as_mut())
-            }
+        if !self.open || self.sheet.is_none() {
+            return None;
+        }
+        match &mut self.sheet_settings {
+            Some(session) if session.generation == generation => Some(session.settings.as_mut()),
             _ => None,
         }
     }
 }
 
-/// Opens the menu, or closes it when open (`openMenu` toggles). Arrange mode keeps it shut.
+/// Panel frame and opener button rect (`hit:menu-button`) for the side menu surface morph.
+pub(crate) fn panel_geometry(canvas: (f32, f32)) -> (Placement, Placement) {
+    let width = (canvas.0 - 24.0).min(420.0).max(0.0);
+    let height = (canvas.1 - 24.0).max(0.0);
+    let frame = Placement { x: canvas.0 - 12.0 - width, y: 12.0, w: width, h: height };
+    let opener = Placement { x: canvas.0 - 18.0 - 36.0, y: 18.0, w: 36.0, h: 36.0 };
+    (frame, opener)
+}
+
+/// Opens the menu, or closes it when open (`openMenu` toggles). Reverses smoothly if clicked
+/// mid-close (`r[motion.reversal]`). Arrange mode keeps it shut.
 pub fn toggle<S: MenuHost>(state: &mut S, tx: &mut Tx) {
     if state.arranging() {
         return;
@@ -215,44 +260,114 @@ pub fn toggle<S: MenuHost>(state: &mut S, tx: &mut Tx) {
     } else {
         (View::Desk, "hit:tab:desk")
     };
+    let theme = Theme::normalize(&state.theme_record());
+    let motion = theme.motion();
+    let (frame, opener) = panel_geometry(state.canvas());
+    let now = std::time::Instant::now();
     let menu = state.menu();
+    let morph = match menu.panel_morph.take() {
+        Some(mut morph) => {
+            morph.sync_frame(frame, opener);
+            morph.target_radius = theme.radius_surface.min(frame.w.min(frame.h) / 2.0).max(0.0);
+            morph.reopen(now);
+            morph
+        }
+        None => crate::surface::Morph::open_popup("menu", &motion, frame, opener, 11.0, theme.radius_surface, now),
+    };
     menu.shown = true;
     menu.open = true;
-    menu.closing_until = None;
+    menu.panel_morph = Some(morph);
     show_view(state, view, tx);
+    tx.instant();
+    crate::surface::keep_frames(tx);
     // `panel.querySelector(#tab-…).focus()`.
     tx.focus(tab, false);
 }
 
-/// `closeMenu`: slides out, then leaves the tree.
+/// Starts the close morph on an open variant dropdown; returns true if one was open.
+pub fn close_variant_menu<S: MenuHost>(state: &mut S, tx: &mut Tx) -> bool {
+    let menu = state.menu();
+    let Some(popup) = menu.variant_menu.as_mut() else {
+        return false;
+    };
+    if !popup.morph.is_open() {
+        return false;
+    }
+    popup.morph.close(std::time::Instant::now());
+    tx.instant();
+    crate::surface::keep_frames(tx);
+    true
+}
+
+/// Starts the close morph on an open theme context menu; returns true if one was open.
+pub fn close_theme_menu<S: MenuHost>(state: &mut S, tx: &mut Tx) -> bool {
+    let menu = state.menu();
+    let Some(popup) = menu.theme_menu.as_mut() else {
+        return false;
+    };
+    if !popup.morph.is_open() {
+        return false;
+    }
+    popup.morph.close(std::time::Instant::now());
+    tx.instant();
+    crate::surface::keep_frames(tx);
+    true
+}
+
+/// `closeMenu`: folds back into `hit:menu-button` via `surface::Morph`, then leaves the tree.
 pub fn close<S: MenuHost>(state: &mut S, tx: &mut Tx) {
     if !state.menu_ref().open {
         return;
     }
-    // The theme shown, a draft being edited included: dragging the animation length changes
-    // the next close, not only the one after the slider is let go.
-    let duration = Theme::normalize(&state.theme_record()).motion().duration(Token::Motion);
+    close_theme_menu(state, tx);
+    close_variant_menu(state, tx);
+    if state.menu_ref().theme_rename.is_some() {
+        crate::menu_look::finish_rename(state, true, tx);
+    }
+    let now = std::time::Instant::now();
     let menu = state.menu();
     menu.open = false;
-    // The sheet stays drawn and slides out with the panel (`settle` drops it).
+    // The sheet stays drawn and folds out with the panel (`frame_due` drops it).
     menu.sheet = None;
     menu.highlight = None;
-    menu.closing_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(duration));
+    if let Some(morph) = menu.panel_morph.as_mut() {
+        morph.close(now);
+    } else {
+        menu.shown = false;
+    }
+    tx.instant();
     crate::surface::keep_frames(tx);
     // `opener.focus()` (`restoreFocus`); in arrange mode the opener is gone and nothing happens.
     tx.focus("hit:menu-button", false);
 }
 
-/// `handleMenuEscape`: close the sheet first, then step back from module settings to "Стол"
-/// or close the menu. Return false when the menu is already closed.
+/// `handleMenuEscape`: LIFO dismissal (`r[motion.lifo-stack]`) — dropdown/theme context menu,
+/// theme inline rename, sheet, then menu. A second Escape while a popup is already folding
+/// finalizes it immediately and closes the next layer.
 pub fn escape<S: MenuHost>(state: &mut S, tx: &mut Tx) -> bool {
     if !state.menu_ref().open {
         return false;
     }
+    if close_variant_menu(state, tx) {
+        return true;
+    }
+    if state.menu_ref().variant_menu.is_some() {
+        state.menu().variant_menu = None;
+        tx.instant();
+    }
+    if close_theme_menu(state, tx) {
+        return true;
+    }
+    if state.menu_ref().theme_menu.is_some() {
+        state.menu().theme_menu = None;
+        tx.instant();
+    }
+    if state.menu_ref().theme_rename.is_some() {
+        crate::menu_look::finish_rename(state, false, tx);
+        return true;
+    }
     if state.menu_ref().sheet.is_some() {
         close_sheet(state, tx);
-    } else if matches!(state.menu_ref().view, View::ModuleSettings(_)) {
-        back_to_desk(state, tx, true);
     } else {
         close(state, tx);
         // From the keyboard, so the opener shows its ring (`:focus-visible`).
@@ -261,29 +376,80 @@ pub fn escape<S: MenuHost>(state: &mut S, tx: &mut Tx) -> bool {
     true
 }
 
-/// The poll's part: the panel leaves the tree when its slide-out has run.
-pub fn settle<S: MenuHost>(state: &mut S, now: std::time::Instant) -> Option<std::time::Instant> {
-    let until = state.menu_ref().closing_until?;
-    if now >= until {
-        let menu = state.menu();
-        menu.shown = false;
-        menu.closing_until = None;
-        // The sheet slid out with the panel.
-        menu.sheet_shown = None;
-        if matches!(menu.view, View::ModuleSettings(_)) {
-            menu.view = View::Desk;
+/// Steps every menu surface morph (`panel_morph`, `sheet_shown`, `variant_menu`, `theme_menu`):
+/// returns `(running, dropped)` so `shell::poll` keeps drawing while any morph moves and draws
+/// one final cleanup frame when a closed surface leaves the tree.
+pub fn frame_due<S: MenuHost>(state: &mut S, now: std::time::Instant) -> (bool, bool) {
+    let menu = state.menu();
+    let mut running = false;
+    let mut dropped = false;
+    if let Some(morph) = menu.panel_morph.as_ref() {
+        let pose = morph.pose(now);
+        if pose.done && !morph.is_open() {
+            menu.panel_morph = None;
+            menu.shown = false;
+            menu.open = false;
+            menu.sheet_shown = None;
+            menu.sheet_settings = None;
+            menu.variant_menu = None;
+            menu.theme_menu = None;
+            dropped = true;
+        } else if !pose.done {
+            running = true;
         }
-        return None;
     }
-    Some(until)
+    if let Some((_, morph)) = menu.sheet_shown.as_ref() {
+        let pose = morph.pose(now);
+        if pose.done && !morph.is_open() {
+            menu.sheet_shown = None;
+            menu.sheet_settings = None;
+            dropped = true;
+        } else if !pose.done {
+            running = true;
+        }
+    }
+    if let Some(popup) = menu.variant_menu.as_ref() {
+        let pose = popup.morph.pose(now);
+        if pose.done && !popup.morph.is_open() {
+            menu.variant_menu = None;
+            dropped = true;
+        } else if !pose.done {
+            running = true;
+        }
+    }
+    if let Some(popup) = menu.theme_menu.as_ref() {
+        let pose = popup.morph.pose(now);
+        if pose.done && !popup.morph.is_open() {
+            menu.theme_menu = None;
+            dropped = true;
+        } else if !pose.done {
+            running = true;
+        }
+    }
+    (running, dropped)
 }
 
 /// Opens `sheet` grown out of the element keyed `origin` (its row's "Настроить…"), or out of
-/// the middle of the panel when that is not on screen. The sheet's first control takes focus
-/// (`onOpened`).
+/// the middle of the panel when that is not on screen. When `sheet` is a widget that has
+/// declared or native settings, loads its settings pane directly inside the sheet.
 pub fn open_sheet<S: MenuHost>(state: &mut S, sheet: Sheet, origin: &str, tx: &mut Tx) {
     let theme = Theme::normalize(&state.theme_record());
     let motion = theme.motion();
+    let pane: Option<Box<dyn settings::Settings>> = match &sheet {
+        Sheet::Widget(id) => {
+            let declared = state.menu_ref().setting_modules.shown().is_some_and(|ids| ids.contains(id));
+            let live = state.settings_factory(id).map(|make| make());
+            match (declared, live) {
+                (true, live) => Some(Box::new(crate::settings_pane::Composite {
+                    generic: crate::settings_pane::GenericPane::new(id),
+                    live,
+                })),
+                (false, Some(live)) => Some(live),
+                (false, None) => None,
+            }
+        }
+        Sheet::Folder(_) => None,
+    };
     let menu = state.menu();
     let now = std::time::Instant::now();
     let panel = menu.rects.get("hit:menu").copied().unwrap_or([0.0, 0.0, 420.0, 600.0]);
@@ -302,6 +468,18 @@ pub fn open_sheet<S: MenuHost>(state: &mut S, sheet: Sheet, origin: &str, tx: &m
     };
     menu.sheet = Some(sheet.clone());
     menu.sheet_shown = Some((sheet, morph));
+    let load_generation = if let Some(pane) = pane {
+        menu.settings_generation += 1;
+        let generation = menu.settings_generation;
+        menu.sheet_settings = Some(settings::Session { generation, settings: pane });
+        Some(generation)
+    } else {
+        menu.sheet_settings = None;
+        None
+    };
+    if let Some(generation) = load_generation {
+        settings::run(state, generation, tx, |pane, act| pane.load(act));
+    }
     tx.instant();
     crate::surface::keep_frames(tx);
     tx.focus("hit:menu-sheet", false);
@@ -320,78 +498,22 @@ pub fn close_sheet<S: MenuHost>(state: &mut S, tx: &mut Tx) {
     if let Some((_, morph)) = menu.sheet_shown.as_mut() {
         morph.close(std::time::Instant::now());
     }
+    tx.instant();
     crate::surface::keep_frames(tx);
-}
-
-/// The poll's part for the sheet: true while its morph runs or has just ended, so the desk
-/// draws the next frame; a folded sheet leaves the tree.
-pub fn sheet_frame_due<S: MenuHost>(state: &mut S, now: std::time::Instant) -> bool {
-    let menu = state.menu();
-    let Some((_, morph)) = menu.sheet_shown.as_ref() else { return false };
-    let pose = morph.pose(now);
-    if pose.done && !morph.is_open() {
-        menu.sheet_shown = None;
-        return true;
-    }
-    !pose.done
 }
 
 /// `showView`: the desk reads its lists again each time it is shown.
 pub fn show_view<S: MenuHost>(state: &mut S, view: View, tx: &mut Tx) {
+    close_theme_menu(state, tx);
+    close_variant_menu(state, tx);
+    if state.menu_ref().theme_rename.is_some() {
+        crate::menu_look::finish_rename(state, true, tx);
+    }
     let desk = matches!(view, View::Desk);
     state.menu().view = view;
     if desk {
         crate::menu_desk::load(state, tx);
     }
-}
-
-pub fn open_module_settings<S: MenuHost>(state: &mut S, id: &str, tx: &mut Tx) {
-    let menu = state.menu_ref();
-    if !menu.open || !matches!(&menu.sheet, Some(Sheet::Widget(shown)) if shown == id) {
-        return;
-    }
-    // The declared fields when the module has any (`r[modules.settings-contract]`), with the
-    // module's own pane below them as its live section; else the module's pane alone.
-    let declared = state.menu_ref().setting_modules.shown().is_some_and(|ids| ids.contains(id));
-    let live = state.settings_factory(id).map(|make| make());
-    let pane: Box<dyn settings::Settings> = match (declared, live) {
-        (true, live) => Box::new(crate::settings_pane::Composite { generic: crate::settings_pane::GenericPane::new(id), live }),
-        (false, Some(live)) => live,
-        (false, None) => return,
-    };
-    close_sheet(state, tx);
-    let menu = state.menu();
-    menu.settings_generation += 1;
-    let generation = menu.settings_generation;
-    menu.view = View::ModuleSettings(settings::Session { generation, settings: pane });
-    settings::run(state, generation, tx, |pane, act| pane.load(act));
-    tx.focus("hit:module-settings-back", false);
-}
-
-fn back_to_desk<S: MenuHost>(state: &mut S, tx: &mut Tx, keyboard: bool) {
-    if state.menu_ref().open && matches!(state.menu_ref().view, View::ModuleSettings(_)) {
-        show_view(state, View::Desk, tx);
-        tx.focus("hit:tab:desk", keyboard);
-    }
-}
-
-fn module_settings_pane<S: MenuHost>(session: &settings::Session, look: &Look) -> El {
-    let chevron = [([15.0, 18.0], [9.0, 12.0]), ([9.0, 12.0], [15.0, 6.0])];
-    let back = row().key("hit:module-settings-back").label("Стол").focusable(true)
-        .min_h(32.0).mt(4.0).pl(4.0).pr(8.0).py(4.0).gap(4.0).radius(9.0).items_center()
-        .hover(look.elev.alpha(0.1))
-        .child(el().size(14.0, 14.0).shape(controls::glyph(&chevron, look.fg.alpha(0.85), 2.0)))
-        .child(text("Стол").font(look.font(13.0, 400.0)).color(look.fg.alpha(0.85)).single_line())
-        .on_key(|state: &mut S, event: &rune::KeyEvent, tx: &mut Tx| {
-            if event.key == rune::Key::Enter {
-                back_to_desk(state, tx, true);
-                return true;
-            }
-            false
-        })
-        .on_press_tx(|state: &mut S, tx: &mut Tx| back_to_desk(state, tx, false));
-    let view = settings::View::new(look, session.generation);
-    col().w_full().child(row().child(back)).child(session.settings.pane(&view))
 }
 
 /// `runOnce`: the control stays disabled while its command is in flight; an error becomes the
@@ -440,34 +562,80 @@ pub fn undo_toast<S: MenuHost>(state: &mut S, message: String, undo: Action<S>) 
     state.toasts().undo(message, undo);
 }
 
-/// The panel's paint in each material (`.menu-container`, and the jelly panel recipe), `w` x
-/// `h` points: the sheen is `120% 95%` of the panel itself, and a jelly panel wears the grain
-/// under its content (`::before`).
-fn panel_paint<S: MenuHost>(state: &S, panel: El, theme: &Theme, look: &Look, (w, h): (f32, f32)) -> El {
-    let hi = Color::WHITE;
-    match theme.material {
-        Material::Flat => {
-            let mut panel = panel.fill(look.surface.alpha(0.97)).border(1.0, look.elev.alpha(0.12)).border_layout();
-            if theme.glass_grain > 0.0 {
-                // Grain is Sea Glass's on the page; "Зерно" reaches the flat panel here.
-                let (grain, grain_size) = state.grain();
-                panel = panel.child(el().absolute(0.0, 0.0).size(w, h).clip_rounded(theme.radius_surface).child(el().size(grain_size.0, grain_size.1).pixels(grain)));
-            }
-            surface_shadow(panel, theme, look)
-        }
-        Material::Jelly => {
-            let tint = theme.tint("panel", "calm", "lilac");
-            let offset = theme.shadow_offset;
-            let (grain, grain_size) = state.grain();
-            panel
-                .fill(mix_oklch(tint, theme.surface_tint, hi))
-                .radial_gradient([0.18, 0.08], [1.2 * w, 0.95 * h], [(0.0, hi.alpha(theme.glass_sheen * 0.7)), (0.58, hi.alpha(0.0))])
-                .child(el().absolute(0.0, 0.0).size(w, h).clip_rounded(theme.radius_surface).child(el().size(grain_size.0, grain_size.1).pixels(grain)))
-                .border(1.0, hi.alpha(0.75)).border_layout()
-                .box_shadow(Shadow { y: 1.5, color: hi.alpha(theme.glass_rim * 0.9), inset: true, ..Shadow::default() })
-                .box_shadow(Shadow { y: offset * 2.0, blur: offset * 5.0, color: scaled(tint, 0.4, 1.0, 0.02, theme.glass_shadow * 0.4), ..Shadow::default() })
-        }
+fn panel_border_color(theme: &Theme, look: &Look) -> Color {
+    if theme.is_light_surface() && theme.border_opacity <= 0.0 {
+        Color::WHITE.alpha(0.75)
+    } else {
+        look.elev.alpha(theme.border_opacity.max(0.12))
     }
+}
+
+/// Interior paint of a panel surface (fill, sheen, grain, inset rim) without outer drop shadows,
+/// so the outer drop shadow can live on the unclipped morph window shell.
+fn panel_inner_paint<S: MenuHost>(state: &S, panel: El, theme: &Theme, look: &Look, (w, h): (f32, f32)) -> El {
+    let hi = Color::WHITE;
+    let light = theme.is_light_surface();
+    let fill = theme.panel_surface_color().alpha(if light { 1.0 } else { 0.97 });
+    let mut panel = panel.fill(fill);
+    if theme.glass_sheen > 0.0 {
+        panel = panel.radial_gradient(
+            [0.18, 0.08],
+            [1.2 * w, 0.95 * h],
+            [(0.0, hi.alpha(theme.glass_sheen * 0.7)), (0.58, hi.alpha(0.0))],
+        );
+    }
+    if theme.glass_grain > 0.0 {
+        let (grain, grain_size) = state.grain();
+        panel = panel.child(
+            el().absolute(0.0, 0.0)
+                .size(w, h)
+                .clip_rounded(theme.radius_surface)
+                .child(el().size(grain_size.0, grain_size.1).pixels(grain)),
+        );
+    }
+    if theme.glass_rim > 0.0 {
+        panel = panel.box_shadow(Shadow { y: 1.5, color: hi.alpha(theme.glass_rim * 0.9), inset: true, ..Shadow::default() });
+    }
+    if !(theme.glass_shadow > 0.0 && light) {
+        let rim = if theme.glass_shadow > 0.0 {
+            look.elev.alpha(theme.glass_rim * 0.4)
+        } else {
+            look.elev.alpha(0.08)
+        };
+        panel = panel.box_shadow(Shadow { y: 1.0, color: rim, inset: true, ..Shadow::default() });
+    }
+    panel
+}
+
+/// Outer drop shadow(s) of a panel surface; when `reserve_only` is true, attaches transparent
+/// shadows with the exact same blur/offset geometry so `SetWindowRgn` reserves the full shadow
+/// reach once on the fixed-size `hit:menu` wrapper without GPU overdraw or per-frame region churn.
+fn panel_outer_shadow(element: El, theme: &Theme, look: &Look, reserve_only: bool) -> El {
+    let alpha = |c: Color| if reserve_only { Color::TRANSPARENT } else { c };
+    if theme.glass_shadow > 0.0 && theme.is_light_surface() {
+        let tint = theme.panel_surface_color();
+        let offset = theme.shadow_offset;
+        element.box_shadow(Shadow {
+            y: offset * 2.0,
+            blur: offset * 5.0,
+            color: alpha(scaled(tint, 0.4, 1.0, 0.02, theme.glass_shadow * 0.4)),
+            ..Shadow::default()
+        })
+    } else if theme.glass_shadow > 0.0 {
+        element
+            .box_shadow(Shadow { y: 24.0, blur: 70.0, spread: -6.0, color: alpha(look.scrim.alpha(theme.glass_shadow * 0.65)), ..Shadow::default() })
+            .box_shadow(Shadow { y: 12.0, blur: 30.0, spread: -4.0, color: alpha(theme.bg_base.alpha(theme.glass_shadow * 0.35)), ..Shadow::default() })
+    } else {
+        element.box_shadow(Shadow { y: 28.0, blur: 90.0, color: alpha(look.scrim.alpha(0.8)), ..Shadow::default() })
+    }
+}
+
+/// The panel's unified paint driven by the elementary v5 tokens (`panel_surface_color`,
+/// `glass_sheen`, `glass_grain`, `glass_rim`, `glass_shadow`, `shadow_offset`, `border_opacity`).
+fn panel_paint<S: MenuHost>(state: &S, panel: El, theme: &Theme, look: &Look, (w, h): (f32, f32)) -> El {
+    let border_col = panel_border_color(theme, look);
+    let panel = panel.border(1.0, border_col).border_layout();
+    panel_inner_paint(state, panel, theme, look, (w, h))
 }
 
 /// `--theme-surface-shadow`: the computed one when the theme has a glass shadow, else the
@@ -480,7 +648,7 @@ pub fn surface_shadow(element: El, theme: &Theme, look: &Look) -> El {
             .box_shadow(Shadow { y: 12.0, blur: 30.0, spread: -4.0, color: theme.bg_base.alpha(theme.glass_shadow * 0.35), ..Shadow::default() })
     } else {
         element
-            .box_shadow(Shadow { y: 28.0, blur: 90.0, color: Color::BLACK.alpha(0.8), ..Shadow::default() })
+            .box_shadow(Shadow { y: 28.0, blur: 90.0, color: look.scrim.alpha(0.8), ..Shadow::default() })
             .box_shadow(Shadow { y: 1.0, color: look.elev.alpha(0.08), inset: true, ..Shadow::default() })
     }
 }
@@ -512,75 +680,121 @@ pub fn opener<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Opti
     )
 }
 
-/// The panel: right, top and bottom 12 px, `min(420px, 100vw - 24px)` wide, sliding in from
-/// past the right edge on `expoOut` and out on `surfaceExit`, its opacity on the transient
-/// token.
+/// The panel: right, top and bottom 12 px, `min(420px, 100vw - 24px)` wide, morphing out of
+/// `hit:menu-button` via `surface::Morph` (`r[motion.clip-morph]`, `r[shell.one-morph]`).
 pub fn panel<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Option<El> {
-    if !state.menu_ref().shown {
-        return None;
-    }
+    let morph = state.menu_ref().panel_morph.as_ref()?;
+    let now = std::time::Instant::now();
+    let pose = morph.pose(now);
+    let (frame, _) = panel_geometry(canvas);
+    let width = frame.w;
+    let height = frame.h;
+    let window = pose.clip.window(frame);
     let look = Look { busy: std::rc::Rc::new(state.menu_ref().busy.clone()), ..Look::panel(theme) };
-    let open = state.menu_ref().open;
-    let width = (canvas.0 - 24.0).min(420.0);
-    let motion = theme.motion();
-    let slide = motion.tween(motion.duration(Token::Motion), if open { EXPO_OUT } else { SURFACE_EXIT });
-    let fade = motion.tween(motion.duration(Token::Transient), STANDARD);
     let view = &state.menu_ref().view;
-    let module_settings = matches!(view, View::ModuleSettings(_));
 
     let close_cross = [([18.0, 6.0], [6.0, 18.0]), ([6.0, 6.0], [18.0, 18.0])];
     let header = row().w_full().justify_between().items_center().pl(20.0).pr(16.0).pt(16.0).pb(8.0)
-        .child(text("Настройки").font(look.font(17.0, 600.0)).color(look.fg).single_line())
+        .child(text("Настройки").font(look.display_font(17.0, 600.0)).color(look.fg).single_line())
         .child(controls::icon_button(&look, "hit:menu-close".into(), "Закрыть (Esc)", &close_cross, 16.0, |state: &mut S, tx: &mut Tx| close(state, tx)));
-    let tabs = (!module_settings).then(|| {
-        el().w_full().px(16.0).pb(8.0).child(controls::tabs(
-            &look,
-            &[("desk", "Стол"), ("look", "Вид")],
-            if matches!(view, View::Look) { "look" } else { "desk" },
-            |state: &mut S, id: &str, tx: &mut Tx| show_view(state, if id == "look" { View::Look } else { View::Desk }, tx),
-        ))
-    });
-    let pane = match view {
-        View::Desk => crate::menu_desk::pane(state, &look),
-        View::Look => crate::menu_look::pane(state, &look),
-        View::ModuleSettings(session) => module_settings_pane::<S>(session, &look),
-    };
+    let tabs = el().w_full().px(16.0).pb(8.0).child(controls::tabs(
+        &look,
+        &[("desk", "Стол"), ("look", "Вид")],
+        if matches!(view, View::Look) { "look" } else { "desk" },
+        |state: &mut S, id: &str, tx: &mut Tx| show_view(state, if id == "look" { View::Look } else { View::Desk }, tx),
+    ));
     let overflow = state.menu_ref().overflow.clone();
     let gutter = if overflow.get() { 11.0 } else { 0.0 };
-    let body_key = if module_settings { "module-settings-body" } else { "menu-body" };
-    let body = col().key(body_key).w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).pl(16.0).pr(16.0 + gutter).pt(4.0).pb(16.0)
-        .on_scroll_offset(move |at: rune::ScrollPos| overflow.set(at.max[1] > 0.5))
-        .child(pane);
-    let body = if module_settings && !open { body.inert() } else { body };
+    let pane = match view {
+        View::Desk => crate::menu_desk::pane(state, &look),
+        View::Look => crate::menu_look::pane(state, &look, gutter),
+    };
+    let mut body = col().key("menu-body").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).pt(4.0).pb(16.0)
+        .on_scroll_offset(move |at: rune::ScrollPos| overflow.set(at.max[1] > 0.5));
+    if matches!(view, View::Desk) {
+        body = body.pl(16.0).pr(16.0 + gutter);
+    }
+    let body = body.child(pane);
     let quit = controls::button(&look, "hit:menu-quit".into(), "Выйти из UniDTK", ButtonKind::Quiet, |state: &mut S, _tx: &mut Tx| {
         run_once(state, "menu-quit", "quit_app", serde_json::json!({}), |_, _, _| {});
     });
     let footer = el().w_full().px(16.0).pt(10.0).pb(14.0).border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.1)).child(row().child(quit));
 
-    let mut panel = col().key("hit:menu").label("Настройки")
-        .on_press(|_: &mut S| {})
-        .on_layout_tx(|state: &mut S, rect: [f32; 4], tx: &mut Tx| remember_rect(state, "hit:menu", rect, tx))
-        .absolute(canvas.0 - 12.0 - width, 12.0).w(width).h(canvas.1 - 24.0)
-        .radius(theme.radius_surface)
-        .offset(if open { 0.0 } else { width + 24.0 }, 0.0).offset_motion(slide)
-        .opacity(if open { 1.0 } else { 0.0 }).opacity_motion(fade)
-        .child(header);
-    panel = panel_paint(state, panel, theme, &look, (width, canvas.1 - 24.0));
-    if let Some(tabs) = tabs {
-        panel = panel.child(tabs);
-    }
-    panel = panel.child(body).child(footer);
-    if let Some((sheet, morph)) = state.menu_ref().sheet_shown.as_ref() {
-        // Laid out over the whole panel from the first frame; the clip grows out of the row.
-        let pose = morph.pose(std::time::Instant::now());
-        let window = pose.clip.window(morph.frame);
-        let height = canvas.1 - 24.0;
-        panel = panel.child(
-            el().absolute(window.x, window.y).size(window.w, window.h).clip_rounded(pose.clip.radius)
-                .child(el().absolute(-window.x, -window.y).size(width, height).child(crate::menu_desk::sheet(state, &look, theme, sheet, width, height))),
+    // Laid out at full panel size from the first frame; the outer morph window clips it.
+    let mut inner = col().w(width).h(height).padding(1.0).child(header);
+    inner = panel_inner_paint(state, inner, theme, &look, (width, height));
+    inner = inner.child(tabs).child(body).child(footer);
+    if let Some((sheet, sheet_morph)) = state.menu_ref().sheet_shown.as_ref() {
+        let sheet_pose = sheet_morph.pose(now);
+        let sheet_window = sheet_pose.clip.window(sheet_morph.frame);
+        inner = inner.child(
+            el().absolute(sheet_window.x, sheet_window.y).size(sheet_window.w, sheet_window.h).clip_rounded(sheet_pose.clip.radius)
+                .child(el().absolute(-sheet_window.x, -sheet_window.y).size(width, height).child(crate::menu_desk::sheet(state, &look, theme, sheet, width, height))),
         );
     }
-    Some(panel)
+
+    let clipped = el()
+        .absolute(0.0, 0.0)
+        .size(window.w, window.h)
+        .clip_rounded(pose.clip.radius)
+        .child(el().absolute(-window.x, -window.y).size(width, height).child(inner));
+
+    let mut shell = el()
+        .absolute(window.x, window.y)
+        .size(window.w, window.h)
+        .radius(pose.clip.radius)
+        .opacity(pose.opacity)
+        .child(clipped)
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(window.w, window.h)
+                .radius(pose.clip.radius)
+                .border(1.0, panel_border_color(theme, &look))
+                .inert(),
+        );
+    shell = panel_outer_shadow(shell, theme, &look, false);
+    if pose.open {
+        shell = shell.on_press_tx(|state: &mut S, tx: &mut Tx| {
+            close_theme_menu(state, tx);
+            close_variant_menu(state, tx);
+            if state.menu_ref().theme_rename.is_some() {
+                crate::menu_look::finish_rename(state, true, tx);
+            }
+        });
+    }
+
+    // Constant-size keyed outer wrapper keeps `SetWindowRgn` steady for the entire morph.
+    let mut out = el()
+        .key("hit:menu")
+        .label("Настройки")
+        .on_layout_tx(|state: &mut S, rect: [f32; 4], tx: &mut Tx| remember_rect(state, "hit:menu", rect, tx))
+        .absolute(frame.x, frame.y)
+        .size(width, height)
+        .child(shell);
+    out = panel_outer_shadow(out, theme, &look, true);
+    if !pose.open {
+        // Folding panel lets clicks pass straight through to `hit:menu-button` for instant reversal.
+        out = out.inert();
+    }
+    Some(out)
+}
+
+/// Floating right-click context menu for a theme card in the "Вид" strip, rendered as a sibling
+/// after `panel` so it is never clipped by the panel or horizontal scroll viewport.
+pub fn theme_context_menu<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Option<El> {
+    if !state.menu_ref().shown {
+        return None;
+    }
+    crate::menu_look::context_menu(state, theme, canvas)
+}
+
+/// Floating dropdown menu for one widget's variant selector in the "Вид" tab, rendered as an
+/// unclipped sibling after `panel` so `SetWindowRgn` covers it cleanly.
+pub fn variant_dropdown_menu<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Option<El> {
+    if !state.menu_ref().shown {
+        return None;
+    }
+    crate::menu_look::variant_dropdown_menu(state, theme, canvas)
 }
 
 /// `shortcutCount`: "1 ярлык", "2 ярлыка", "5 ярлыков".
@@ -602,7 +816,7 @@ pub fn sheet_frame<S: MenuHost>(state: &S, look: &Look, theme: &Theme, title: &s
     let frame = col().key("hit:menu-sheet").absolute(0.0, 0.0).w(width).h(height).radius(theme.radius_surface)
         .child(
             row().w_full().justify_between().items_center().pl(20.0).pr(16.0).pt(18.0).pb(8.0)
-                .child(text(title.to_string()).font(look.font(15.0, 600.0)).color(look.fg).single_line())
+                .child(text(title.to_string()).font(look.display_font(15.0, 600.0)).color(look.fg).single_line())
                 .child(controls::icon_button(look, "hit:sheet-close".into(), "Закрыть", &close_cross, 14.0, |state: &mut S, tx: &mut Tx| close_sheet(state, tx))),
         )
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).px(20.0).pb(20.0).child(body));

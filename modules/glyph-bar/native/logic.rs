@@ -7,7 +7,10 @@ pub const SEGMENTS: usize = 10;
 pub const GAP: f32 = 3.0;
 pub const SIDE_DEFAULT: f32 = 10.0;
 pub const SIDE_MIN: f32 = 6.0;
+pub const SIDE_RESIZE_MIN: f32 = 8.0;
 pub const SIDE_MAX: f32 = 64.0;
+/// Recovery LED side when a stored width was corrupted past `SIDE_MAX` (matches `metadata.json` `defaultPlacement.w`).
+pub const SIDE_RECOVER: f32 = 56.0;
 
 /// The system volume as the kernel reports it (`{level, muted}`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,6 +50,79 @@ pub fn height_for_side(side: f32) -> f32 {
 pub fn side_for_width(width: f32) -> f32 {
     let side = width.round();
     if (SIDE_MIN..=SIDE_MAX).contains(&side) { side } else { SIDE_DEFAULT }
+}
+
+/// Largest LED square side whose ten segments and nine gaps fit inside `max_h`.
+pub fn max_side_for_height(max_h: f32) -> f32 {
+    if !max_h.is_finite() || max_h <= 0.0 {
+        return SIDE_MAX;
+    }
+    let fit = ((max_h - GAP * (SEGMENTS as f32 - 1.0)) / SEGMENTS as f32).floor();
+    fit.clamp(SIDE_MIN, SIDE_MAX)
+}
+
+/// LED square side matching a target strip height.
+pub fn side_for_height(height: f32) -> f32 {
+    ((height - GAP * (SEGMENTS as f32 - 1.0)) / SEGMENTS as f32).round()
+}
+
+/// Normalizes a saved `(w, h)` for the Glyph Bar so its box always hugs the ten LED squares
+/// and fits within `max_h`. Oversized corrupted saves (`w > SIDE_MAX`, e.g. from the old
+/// unconstrained 64..800 resize) recover to `SIDE_RECOVER` capped to the canvas height.
+pub fn normalize_size(w: f32, _h: f32, max_h: f32) -> (f32, f32) {
+    let max_side = max_side_for_height(max_h);
+    let rounded = w.round();
+    let side = if !rounded.is_finite() || rounded < SIDE_MIN {
+        SIDE_DEFAULT.min(max_side)
+    } else if rounded > SIDE_MAX {
+        SIDE_RECOVER.min(max_side)
+    } else {
+        rounded.min(max_side)
+    };
+    (side, height_for_side(side))
+}
+
+/// Aspect-locked arrange-mode resize matching `unidtk-core.js`: width stays `8..=max_side` and
+/// height stays `10 * side + 9 * GAP` so the strip never breaks past `SIDE_MAX` or off the desk.
+pub fn resize_bar(
+    start: unidtk_shell::widget::Placement,
+    edge: unidtk_shell::widget::Edge,
+    delta: (f32, f32),
+    symmetric: bool,
+    canvas: (f32, f32),
+) -> unidtk_shell::widget::Placement {
+    use unidtk_shell::widget::{Edge, Placement};
+    let k = if symmetric { 2.0 } else { 1.0 };
+    let max_side = max_side_for_height(canvas.1).max(SIDE_RESIZE_MIN);
+    let raw_side = match edge {
+        Edge::Bottom => side_for_height(start.h + delta.1 * k),
+        Edge::Top => side_for_height(start.h - delta.1 * k),
+        Edge::Right => (start.w + delta.0 * k).round(),
+        Edge::Left => (start.w - delta.0 * k).round(),
+        Edge::Corner => {
+            let dx = delta.0 * k;
+            let dy = delta.1 * k;
+            if dx.abs() >= dy.abs() {
+                (start.w + dx).round()
+            } else {
+                side_for_height(start.h + dy)
+            }
+        }
+    };
+    let side = raw_side.clamp(SIDE_RESIZE_MIN, max_side);
+    let new_w = side;
+    let new_h = height_for_side(side);
+    let dw = new_w - start.w;
+    let dh = new_h - start.h;
+    let (x, y) = if symmetric {
+        (start.x - dw / 2.0, start.y - dh / 2.0)
+    } else {
+        (
+            if edge == Edge::Left { start.x - dw } else { start.x },
+            if edge == Edge::Top { start.y - dh } else { start.y },
+        )
+    };
+    Placement { x, y, w: new_w, h: new_h }
 }
 
 /// `glyphBarIndexAt`: the LED under a pointer `from_bottom` points above the bar's bottom edge.
@@ -156,5 +232,46 @@ mod tests {
         assert_eq!(index_at(12.8, 127.0), 1);
         assert_eq!(index_at(500.0, 127.0), 9);
         assert_eq!(index_at(-20.0, 127.0), 0);
+    }
+
+    #[test]
+    fn normalize_size_recovers_corrupted_oversized_and_fits_canvas() {
+        // Legacy/corrupted 283x745 recovers to defaultPlacement 56x587 on a 664px-tall canvas.
+        assert_eq!(normalize_size(283.0, 745.0, 664.0), (56.0, 587.0));
+        // Valid saved widths stay intact with locked 10*side + 27 height.
+        assert_eq!(normalize_size(14.0, 167.0, 664.0), (14.0, 167.0));
+        assert_eq!(normalize_size(20.0, 500.0, 664.0), (20.0, 227.0));
+        // 64px wide (667px tall) gently clamps to 63px (657px tall) so it fits inside 664px canvas.
+        assert_eq!(normalize_size(64.0, 667.0, 664.0), (63.0, 657.0));
+        // Too small resets to default 10x127.
+        assert_eq!(normalize_size(3.0, 40.0, 664.0), (10.0, 127.0));
+    }
+
+    #[test]
+    fn resize_locks_aspect_ratio_and_never_exceeds_canvas_or_resets_to_ten() {
+        use unidtk_shell::widget::{Edge, Placement};
+        let start = Placement { x: 100.0, y: 100.0, w: 14.0, h: 167.0 };
+        // Dragging right by +10 grows side 14 -> 24, height 167 -> 267.
+        let r = resize_bar(start, Edge::Right, (10.0, 0.0), false, (1224.0, 664.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (100.0, 100.0, 24.0, 267.0));
+        // Dragging left by -10 grows side 14 -> 24 and keeps the right edge anchored at 114.
+        let l = resize_bar(start, Edge::Left, (-10.0, 0.0), false, (1224.0, 664.0));
+        assert_eq!((l.x, l.w, l.h), (90.0, 24.0, 267.0));
+        // Dragging bottom by +100 grows side 14 -> 24, height -> 267.
+        let b = resize_bar(start, Edge::Bottom, (0.0, 100.0), false, (1224.0, 664.0));
+        assert_eq!((b.x, b.y, b.w, b.h), (100.0, 100.0, 24.0, 267.0));
+        // Dragging top by -100 grows side 14 -> 24 and keeps bottom edge anchored at 267.
+        let t = resize_bar(start, Edge::Top, (0.0, -100.0), false, (1224.0, 664.0));
+        assert_eq!((t.y, t.w, t.h), (0.0, 24.0, 267.0));
+        // Symmetric (Alt) keeps center anchored.
+        let sym = resize_bar(start, Edge::Right, (5.0, 0.0), true, (1224.0, 664.0));
+        assert_eq!((sym.x, sym.y, sym.w, sym.h), (95.0, 50.0, 24.0, 267.0));
+        // Shrinking stops at min 8x107, never jumping to 64.
+        let tiny = resize_bar(start, Edge::Bottom, (0.0, -500.0), false, (1224.0, 664.0));
+        assert_eq!((tiny.w, tiny.h), (8.0, 107.0));
+        // Growing hard caps at max side fitting 664px canvas (63x657), never blowing up to 283x745 or resetting to 10.
+        let huge = resize_bar(start, Edge::Corner, (300.0, 800.0), false, (1224.0, 664.0));
+        assert_eq!((huge.w, huge.h), (63.0, 657.0));
+        assert!(huge.h <= 664.0);
     }
 }

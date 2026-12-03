@@ -67,6 +67,7 @@ struct Leg {
     /// Seconds.
     duration: f32,
     from: Clip,
+    opacity_from: f32,
     wash_from: f32,
     wash_delay: f32,
     wash_duration: f32,
@@ -136,6 +137,10 @@ pub struct Morph {
     /// `calculateDuration` of this surface, in seconds.
     full: f32,
     leg: Leg,
+    /// Standalone popups (menu, dropdowns, context menus) fade in on open and fade out over
+    /// the last 20% of `surfaceExit` on close, matching `surface-manager.js`; card surfaces keep
+    /// opacity at 1.0 (`r[motion.clip-morph]`).
+    fade: bool,
     /// `None` keeps the original card-as-surface morph unchanged.
     overlay: Option<Overlay>,
 }
@@ -146,6 +151,8 @@ pub struct Pose {
     pub clip: Clip,
     /// 0 at the tile, 1 at the whole box: how far it is open, by the clip.
     pub progress: f32,
+    /// Surface opacity: always `1.0` for card/overlay morphs, animated for standalone popups.
+    pub opacity: f32,
     /// The jelly wash's opacity.
     pub wash: f32,
     /// The leg has run out.
@@ -164,12 +171,61 @@ impl Morph {
             origin_radius,
             target_radius,
             full,
-            leg: Leg { open: false, start: now, duration: 0.0, from: Clip { insets: [0.0; 4], radius: 0.0 }, wash_from: 0.0, wash_delay: 0.0, wash_duration: 0.0 },
+            leg: Leg {
+                open: false,
+                start: now,
+                duration: 0.0,
+                from: Clip { insets: [0.0; 4], radius: 0.0 },
+                opacity_from: 1.0,
+                wash_from: 0.0,
+                wash_delay: 0.0,
+                wash_duration: 0.0,
+            },
+            fade: false,
             overlay: None,
         };
         morph.leg.from = morph.closed();
         morph.reopen(now);
         morph
+    }
+
+    /// Starts opening a standalone popup surface (side menu, dropdown, context menu) from its
+    /// trigger `origin` into `frame` (`r[motion.clip-morph]`, `r[motion.no-hardcoded-ms]`).
+    /// Uses `calculateDuration`, clamps radii to half the shorter edge, clamps clip insets to
+    /// `frame` so adjacent triggers have no dead zone, and fades opacity cleanly on open/close.
+    pub fn open_popup(id: &str, motion: &Motion, frame: Placement, origin: Placement, origin_radius: f32, target_radius: f32, now: Instant) -> Morph {
+        let full = motion.surface_duration((frame.w, frame.h), (origin.w, origin.h));
+        let origin_radius = origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0);
+        let target_radius = target_radius.min(frame.w.min(frame.h) / 2.0).max(0.0);
+        let mut morph = Morph {
+            id: id.to_string(),
+            frame,
+            tile: origin,
+            origin_radius,
+            target_radius,
+            full,
+            leg: Leg {
+                open: false,
+                start: now,
+                duration: 0.0,
+                from: Clip { insets: [0.0; 4], radius: 0.0 },
+                opacity_from: 0.0,
+                wash_from: 0.0,
+                wash_delay: 0.0,
+                wash_duration: 0.0,
+            },
+            fade: true,
+            overlay: None,
+        };
+        morph.leg.from = morph.closed();
+        morph.reopen(now);
+        morph
+    }
+
+    /// Keeps a popup morph's target and origin aligned if the canvas or trigger moved.
+    pub fn sync_frame(&mut self, frame: Placement, tile: Placement) {
+        self.frame = frame;
+        self.tile = tile;
     }
 
     /// An independent popup from a tile-local zone translated to canvas coordinates.
@@ -221,11 +277,18 @@ impl Morph {
         }
     }
 
-    /// The clip at the tile.
+    /// The clip at the tile. Insets clamp to `frame`'s dimensions so an origin adjacent to
+    /// `frame` (such as a dropdown opened 4 px below its trigger) collapses cleanly onto the
+    /// adjacent edge without an invisible dead zone.
     fn closed(&self) -> Clip {
         let (f, t) = (self.frame, self.tile);
         Clip {
-            insets: [t.y - f.y, (f.x + f.w) - (t.x + t.w), (f.y + f.h) - (t.y + t.h), t.x - f.x].map(|v| v.max(0.0)),
+            insets: [
+                (t.y - f.y).clamp(0.0, f.h),
+                ((f.x + f.w) - (t.x + t.w)).clamp(0.0, f.w),
+                ((f.y + f.h) - (t.y + t.h)).clamp(0.0, f.h),
+                (t.x - f.x).clamp(0.0, f.w),
+            ],
             radius: self.origin_radius,
         }
     }
@@ -247,9 +310,10 @@ impl Morph {
             start: now,
             duration: self.full,
             from: pose.clip,
-            wash_from: pose.wash,
+            opacity_from: if self.fade { pose.opacity } else { 1.0 },
+            wash_from: if self.fade { 0.0 } else { pose.wash },
             wash_delay: 0.0,
-            wash_duration: 0.3 * self.full,
+            wash_duration: if self.fade { 0.0 } else { 0.3 * self.full },
         };
     }
 
@@ -285,9 +349,10 @@ impl Morph {
             start: now,
             duration,
             from: pose.clip,
-            wash_from: pose.wash,
-            wash_delay: 0.5 * duration,
-            wash_duration: 0.5 * duration,
+            opacity_from: if self.fade { pose.opacity } else { 1.0 },
+            wash_from: if self.fade { 0.0 } else { pose.wash },
+            wash_delay: if self.fade { 0.0 } else { 0.5 * duration },
+            wash_duration: if self.fade { 0.0 } else { 0.5 * duration },
         };
     }
 
@@ -314,29 +379,42 @@ impl Morph {
             let closed = overlay_clip(frame, self.tile, self.origin_radius).length();
             let progress = if closed > 0.0 { 1.0 - (clip.length() / closed).clamp(0.0, 1.0) } else if leg.open { 1.0 } else { 0.0 };
             let done = t >= 1.0 && fraction(overlay.resize.start, overlay.resize.duration, now) >= 1.0;
-            return Pose { clip, progress, wash: 0.0, done, open: leg.open };
+            return Pose { clip, progress, opacity: 1.0, wash: 0.0, done, open: leg.open };
         }
         let leg = self.leg;
         let elapsed = now.saturating_duration_since(leg.start).as_secs_f32();
         let t = if leg.duration > 0.0 { (elapsed / leg.duration).clamp(0.0, 1.0) } else { 1.0 };
-        let clip = if leg.open {
-            Clip::lerp(leg.from, self.full_open(), EXPO_OUT.eval(t))
+        let (clip, opacity) = if leg.open {
+            let e = EXPO_OUT.eval(t);
+            let clip = Clip::lerp(leg.from, self.full_open(), e);
+            let opacity = if self.fade { leg.opacity_from + (1.0 - leg.opacity_from) * e } else { 1.0 };
+            (clip, opacity)
         } else {
             let end = self.closed();
             let e = SURFACE_EXIT.eval(t);
             let middle = Clip { insets: std::array::from_fn(|i| leg.from.insets[i] + (end.insets[i] - leg.from.insets[i]) * 0.85), radius: self.origin_radius };
-            if e <= 0.8 { Clip::lerp(leg.from, middle, e / 0.8) } else { Clip::lerp(middle, end, (e - 0.8) / 0.2) }
+            let clip = if e <= 0.8 { Clip::lerp(leg.from, middle, e / 0.8) } else { Clip::lerp(middle, end, (e - 0.8) / 0.2) };
+            let opacity = if self.fade {
+                if e <= 0.8 { leg.opacity_from } else { leg.opacity_from * (1.0 - (e - 0.8) / 0.2) }
+            } else {
+                1.0
+            };
+            (clip, opacity)
         };
-        let wash_t = if leg.wash_duration > 0.0 { ((elapsed - leg.wash_delay) / leg.wash_duration).clamp(0.0, 1.0) } else { 1.0 };
-        let wash = if leg.open {
-            leg.wash_from + (1.0 - leg.wash_from) * EXPO_OUT.eval(wash_t)
+        let wash = if self.fade {
+            0.0
         } else {
-            leg.wash_from * (1.0 - SURFACE_EXIT.eval(wash_t))
+            let wash_t = if leg.wash_duration > 0.0 { ((elapsed - leg.wash_delay) / leg.wash_duration).clamp(0.0, 1.0) } else { 1.0 };
+            if leg.open {
+                leg.wash_from + (1.0 - leg.wash_from) * EXPO_OUT.eval(wash_t)
+            } else {
+                leg.wash_from * (1.0 - SURFACE_EXIT.eval(wash_t))
+            }
         };
         let closed = self.closed().length();
         let progress = if closed > 0.0 { 1.0 - (clip.length() / closed).clamp(0.0, 1.0) } else if leg.open { 1.0 } else { 0.0 };
         let done = elapsed >= leg.duration.max(leg.wash_delay + leg.wash_duration);
-        Pose { clip, progress, wash, done, open: leg.open }
+        Pose { clip, progress, opacity, wash, done, open: leg.open }
     }
 
     /// When the running leg ends.
@@ -487,5 +565,66 @@ mod tests {
         assert!(morph.is_open());
         let at_reopen = visible_rect(morph.frame_at(partial_close), morph.pose(partial_close).clip);
         assert!((at_reopen.w - before_reopen.w).abs() < 0.5 && (at_reopen.h - before_reopen.h).abs() < 0.5, "reopen preserves visible rect");
+    }
+
+    #[test]
+    fn a_popup_morph_fades_in_folds_out_on_surface_exit_and_reverses_without_jump() {
+        let now = Instant::now();
+        let frame = place(848.0, 12.0, 420.0, 696.0);
+        let button = place(1226.0, 18.0, 36.0, 36.0);
+        let mut morph = Morph::open_popup("menu", &motion(), frame, button, 11.0, 24.0, now);
+        let start = morph.pose(now);
+        assert_eq!(start.clip.window(frame), place(378.0, 6.0, 36.0, 36.0));
+        assert_eq!(start.clip.radius, 11.0);
+        assert_eq!(start.opacity, 0.0);
+        assert_eq!(start.wash, 0.0);
+
+        let mid_open = now + std::time::Duration::from_millis(60);
+        let mid = morph.pose(mid_open);
+        assert!(mid.opacity > 0.0 && mid.opacity < 1.0 && mid.progress > 0.0 && mid.progress < 1.0);
+
+        let opened = morph.ends();
+        let at_open = morph.pose(opened);
+        assert!(at_open.done && at_open.opacity == 1.0 && at_open.clip.insets == [0.0; 4]);
+
+        // Close holds opacity until e = 0.8 then fades over 0.8..1.0.
+        morph.close(opened);
+        let mut at_07 = opened;
+        while SURFACE_EXIT.eval((at_07 - opened).as_secs_f32() / morph.leg.duration) < 0.7 {
+            at_07 += std::time::Duration::from_micros(200);
+        }
+        assert_eq!(morph.pose(at_07).opacity, 1.0, "opacity holds through the first 80% of surfaceExit");
+
+        let mut at_09 = at_07;
+        while SURFACE_EXIT.eval((at_09 - opened).as_secs_f32() / morph.leg.duration) < 0.9 {
+            at_09 += std::time::Duration::from_micros(200);
+        }
+        let tail = morph.pose(at_09);
+        assert!(tail.opacity > 0.3 && tail.opacity < 0.7, "tail fades linearly over 0.8..1.0: {tail:?}");
+
+        // Mid-tail reversal preserves both clip and opacity without a jump.
+        morph.reopen(at_09);
+        let reversed = morph.pose(at_09);
+        assert_eq!(reversed.clip, tail.clip);
+        assert!((reversed.opacity - tail.opacity).abs() < 1e-5);
+        assert!(morph.pose(morph.ends()).opacity == 1.0);
+
+        // Zero motion scale completes immediately without stalling.
+        let instant = Morph::open_popup("menu", &Motion { profile: Profile::Balanced, scale: 0.0, reduced: false }, frame, button, 11.0, 24.0, now);
+        assert!(instant.pose(now).done && instant.pose(now).opacity == 1.0);
+    }
+
+    #[test]
+    fn a_popup_below_its_trigger_clamps_insets_without_a_dead_zone() {
+        let now = Instant::now();
+        let trigger = place(1060.0, 220.0, 162.0, 30.0);
+        let dropdown = place(1036.0, 254.0, 186.0, 280.0);
+        let morph = Morph::open_popup("variant-menu", &motion(), dropdown, trigger, 9.0, 14.0, now);
+        let start = morph.pose(now);
+        assert_eq!(start.clip.insets, [0.0, 0.0, 280.0, 24.0]);
+        assert_eq!(start.clip.window(dropdown), place(24.0, 0.0, 162.0, 0.0));
+        // Any positive elapsed time immediately reveals positive height — no 4 px dead zone.
+        let early = morph.pose(now + std::time::Duration::from_millis(5));
+        assert!(early.clip.window(dropdown).h > 0.0, "dropdown grows immediately from top edge");
     }
 }

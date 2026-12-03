@@ -1,7 +1,6 @@
-//! The theme the page computes in `core/ui/theme.js`, for the native host: the stored
-//! `config.theme` normalized as `normalizeTheme` does (the built-in preset of the same id is
-//! the base, Nothing Classic otherwise; malformed fields keep the base's value), and the
-//! colors the two materials derive from it (`styles.css`). The page keeps its copy until G5.
+//! The theme for the native host: the stored `config.theme` normalized onto schema v5 (the
+//! built-in preset of the same id is the base, Nothing Classic otherwise; malformed fields keep
+//! the base's value; v4 records migrate cleanly from `material` into elementary properties).
 //! `r[theme.tokens-only]`: widgets paint with these tokens and carry no colors of their own.
 
 use std::collections::BTreeMap;
@@ -10,7 +9,7 @@ use rune::color::hex;
 use rune::{Color, Family};
 use serde_json::Value;
 
-pub const SCHEMA_VERSION: u64 = 4;
+pub const SCHEMA_VERSION: u64 = 5;
 
 pub const PALETTE_SLOTS: [&str; 8] = ["neutral", "blue", "aqua", "mint", "lilac", "peach", "magenta", "coral"];
 
@@ -35,9 +34,7 @@ const PRESET_GEOMETRY: [(&str, f32, f32); 5] = [
 ];
 
 /// The font stacks a theme may name (`FONT_DISPLAY_OPTIONS`, `FONT_BODY_OPTIONS`,
-/// `FONT_MONO_OPTIONS`), and the family list Rune resolves for each. Ndot and Geist are
-/// embedded (`host.rs`); Segoe UI and Consolas load from the system. A CSS generic family
-/// (`monospace`, `sans-serif`, `system-ui`) is Rune's slot fallback.
+/// `FONT_MONO_OPTIONS`), and the family list Rune resolves for each.
 const FONT_STACKS: [(&str, &str); 7] = [
     ("'Ndot', monospace", "Ndot, Ndot 55"),
     ("'Geist', sans-serif", "Geist"),
@@ -51,18 +48,19 @@ const DISPLAY_FONTS: [&str; 4] = ["'Ndot', monospace", "'Geist', sans-serif", "'
 const BODY_FONTS: [&str; 4] = ["'Geist', sans-serif", "'Segoe UI', 'Geist', sans-serif", "system-ui, sans-serif", "'Ndot', monospace"];
 const MONO_FONTS: [&str; 3] = ["'Consolas', 'Courier New', monospace", "'Cascadia Code', 'Consolas', monospace", "ui-monospace, monospace"];
 
+/// Elementary card coloring mode: one shared base color + manual foreground, or per-widget
+/// palette tints with automatic OKLCH ink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Material {
-    /// Nothing Classic: dark glass cards.
-    Flat,
-    /// Sea Glass: pastel pebbles with sheen, bevel, grain and a drop shadow.
-    Jelly,
+pub enum CardColorMode {
+    Single,
+    Palette,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub id: String,
-    pub material: Material,
+    pub card_color_mode: CardColorMode,
+    pub border_opacity: f32,
     pub accent: Color,
     pub on_accent: Color,
     pub bg_base: Color,
@@ -97,6 +95,8 @@ pub struct Theme {
     palette: BTreeMap<String, Color>,
     tint_map: BTreeMap<String, String>,
     sizes: BTreeMap<String, (f32, f32)>,
+    /// Module-declared look options (`r[theme.module-contracts]`, e.g. `mgLayout`, `avatarColor`).
+    look_options: BTreeMap<String, Value>,
 }
 
 fn color(value: &str) -> Color {
@@ -122,7 +122,8 @@ impl Theme {
     pub fn nothing_classic() -> Theme {
         Theme {
             id: "nothing-dark".into(),
-            material: Material::Flat,
+            card_color_mode: CardColorMode::Single,
+            border_opacity: 0.12,
             accent: color("#d71921"),
             on_accent: Color::WHITE,
             bg_base: color("#0f121e"),
@@ -147,7 +148,7 @@ impl Theme {
             glass_grain: 0.0,
             glass_depth: 0.0,
             ink_depth: 0.3,
-            surface_tint: 0.35,
+            surface_tint: 0.0,
             shadow_offset: 0.0,
             radius_strip: 24.0,
             font_display: "'Ndot', monospace",
@@ -156,6 +157,10 @@ impl Theme {
             palette: SEA_PALETTE.iter().map(|(slot, value)| (slot.to_string(), color(value))).collect(),
             tint_map: [("panel", "lilac"), ("folder", "mint")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             sizes: PRESET_GEOMETRY.iter().map(|(id, w, h)| (id.to_string(), (*w, *h))).collect(),
+            look_options: [
+                ("mgLayout".to_string(), Value::String("bare".into())),
+                ("avatarColor".to_string(), Value::Bool(false)),
+            ].into_iter().collect(),
         }
     }
 
@@ -163,7 +168,8 @@ impl Theme {
     pub fn sea_glass() -> Theme {
         Theme {
             id: "sea-glass".into(),
-            material: Material::Jelly,
+            card_color_mode: CardColorMode::Palette,
+            border_opacity: 0.0,
             accent: color("#4a5fc1"),
             on_accent: Color::WHITE,
             bg_base: color("#f2f4f7"),
@@ -193,6 +199,10 @@ impl Theme {
             font_display: "'Ndot', monospace",
             font_body: "'Segoe UI', 'Geist', sans-serif",
             font_mono: "'Consolas', 'Courier New', monospace",
+            look_options: [
+                ("mgLayout".to_string(), Value::String("pills".into())),
+                ("avatarColor".to_string(), Value::Bool(true)),
+            ].into_iter().collect(),
             ..Theme::nothing_classic()
         }
     }
@@ -205,16 +215,18 @@ impl Theme {
         }
     }
 
-    /// `normalizeTheme`: the stored record onto the full schema. A built-in stored under an
-    /// older schema takes the current built-in style and keeps only its sizes.
+    /// `normalizeTheme`: the stored record onto schema v5. Built-ins under v3 or earlier take the
+    /// current built-in style (keeping only sizes); v4 records keep user values and migrate
+    /// `material` into `cardColorMode` and `borderOpacity`.
     pub fn normalize(raw: &Value) -> Theme {
         let Some(record) = raw.as_object() else { return Theme::nothing_classic() };
         let builtin = record.get("id").and_then(Value::as_str).and_then(Theme::builtin);
         let is_builtin = builtin.is_some();
         let mut theme = builtin.unwrap_or_else(Theme::nothing_classic);
-        let legacy = is_builtin && record.get("schemaVersion").and_then(Value::as_u64).is_none_or(|v| v < SCHEMA_VERSION);
-        if !legacy {
-            theme.apply(record);
+        let version = record.get("schemaVersion").and_then(Value::as_u64).unwrap_or(0);
+        let legacy_v3_builtin = is_builtin && version < 4;
+        if !legacy_v3_builtin {
+            theme.apply(record, version < SCHEMA_VERSION);
         }
         if let Some(sizes) = record.get("sizes").and_then(Value::as_object) {
             for (id, size) in sizes {
@@ -227,7 +239,7 @@ impl Theme {
         theme
     }
 
-    fn apply(&mut self, record: &serde_json::Map<String, Value>) {
+    fn apply(&mut self, record: &serde_json::Map<String, Value>, migrate_v4: bool) {
         let field = |key: &str| record.get(key).unwrap_or(&Value::Null);
         for (key, slot) in [
             ("accent", &mut self.accent),
@@ -253,7 +265,6 @@ impl Theme {
                 *slot = value;
             }
         }
-        // `NUM_FIELDS`: [min, max, rounded].
         for (key, slot, min, max, round) in [
             ("glassOpacity", &mut self.glass_opacity, 0.0, 1.0, false),
             ("glassRim", &mut self.glass_rim, 0.0, 1.0, false),
@@ -269,6 +280,7 @@ impl Theme {
             ("surfaceTint", &mut self.surface_tint, 0.0, 1.0, false),
             ("shadowOffset", &mut self.shadow_offset, 0.0, 24.0, true),
             ("radiusStrip", &mut self.radius_strip, 0.0, 999.0, true),
+            ("borderOpacity", &mut self.border_opacity, 0.0, 0.4, false),
         ] {
             if let Some(n) = field(key).as_f64().filter(|n| n.is_finite()) {
                 let n = n.clamp(min, max);
@@ -287,10 +299,41 @@ impl Theme {
         if let Some(profile) = field("motionProfile").as_str().and_then(|value| ["responsive", "balanced", "fluid"].into_iter().find(|p| *p == value)) {
             self.motion_profile = profile;
         }
-        match field("material").as_str() {
-            Some("flat") => self.material = Material::Flat,
-            Some("jelly") => self.material = Material::Jelly,
+        match field("cardColorMode").as_str() {
+            Some("single") => self.card_color_mode = CardColorMode::Single,
+            Some("palette") => self.card_color_mode = CardColorMode::Palette,
             _ => {}
+        }
+        if migrate_v4 {
+            let legacy_material = field("material").as_str();
+            if record.get("cardColorMode").is_none() {
+                match legacy_material {
+                    Some("single") | Some("flat") => self.card_color_mode = CardColorMode::Single,
+                    Some("palette") | Some("jelly") => self.card_color_mode = CardColorMode::Palette,
+                    _ => {}
+                }
+            }
+            if record.get("borderOpacity").is_none() {
+                match legacy_material {
+                    Some("jelly") => self.border_opacity = 0.0,
+                    Some("flat") => self.border_opacity = 0.12,
+                    _ => {}
+                }
+            }
+            if legacy_material == Some("flat") && (self.surface_tint - 0.35).abs() < 1e-4 {
+                self.surface_tint = 0.0;
+            }
+        }
+        if let Some(mg_layout) = field("mgLayout").as_str().filter(|v| matches!(*v, "bare" | "panel" | "pills")) {
+            let migrated = if migrate_v4 && field("material").as_str() == Some("flat") && mg_layout == "panel" {
+                "bare"
+            } else {
+                mg_layout
+            };
+            self.look_options.insert("mgLayout".into(), Value::String(migrated.into()));
+        }
+        if let Some(avatar) = field("avatarColor").as_bool() {
+            self.look_options.insert("avatarColor".into(), Value::Bool(avatar));
         }
         if let Some(palette) = field("palette").as_object() {
             for slot in PALETTE_SLOTS {
@@ -320,8 +363,7 @@ impl Theme {
             .map_or_else(|| default.to_string(), String::clone)
     }
 
-    /// `tintSlot`: the palette slot of a tint target, then of its role, then the module's
-    /// default.
+    /// `tintSlot`: the palette slot of a tint target, then of its role, then the module's default.
     pub fn tint(&self, target: &str, role: &str, default: &str) -> Color {
         let slot = self
             .tint_map
@@ -331,12 +373,69 @@ impl Theme {
         self.palette.get(slot).or_else(|| self.palette.get("neutral")).copied().unwrap_or(Color::WHITE)
     }
 
-    /// The text and stroke color of a widget with this tint: the tint's ink under jelly
-    /// (`--own-ink`), the theme's foreground under flat.
+    /// The opaque base color of a card: its palette tint in Palette mode, `bg_base` in Single mode.
+    pub fn card_fill_color(&self, tint: Color) -> Color {
+        match self.card_color_mode {
+            CardColorMode::Palette => tint,
+            CardColorMode::Single => self.bg_base,
+        }
+    }
+
+    /// The opaque wash color of an expanded card or popup owning `tint`.
+    pub fn surface_wash(&self, tint: Color) -> Color {
+        let base = self.card_fill_color(tint);
+        if self.surface_tint <= 0.0 {
+            self.surface
+        } else {
+            mix_oklch(base, self.surface_tint, self.surface)
+        }
+    }
+
+    /// The opaque color of a shell panel (side menu, explorer).
+    pub fn panel_surface_color(&self) -> Color {
+        let base = match self.card_color_mode {
+            CardColorMode::Palette => self.tint("panel", "calm", "lilac"),
+            CardColorMode::Single => self.bg_base,
+        };
+        if self.surface_tint <= 0.0 {
+            self.surface
+        } else {
+            mix_oklch(base, self.surface_tint, self.surface)
+        }
+    }
+
+    /// True when the panel surface is light (OKLCH L >= 0.58): drives light-vs-dark wells,
+    /// hover pills, and icon contrast automatically without a hardcoded material toggle.
+    pub fn is_light_surface(&self) -> bool {
+        oklch_of(self.panel_surface_color()).0 >= 0.58
+    }
+
+    /// True when the card with `tint` has a light body (OKLCH L >= 0.58).
+    pub fn is_light_card(&self, tint: Color) -> bool {
+        oklch_of(self.card_fill_color(tint)).0 >= 0.58
+    }
+
+    /// The text and stroke color of a widget with this tint: automatic same-hue ink in Palette
+    /// mode (dark ink on light cards, light ink on dark cards), manual `fg` in Single mode.
     pub fn ink_on(&self, tint: Color) -> Color {
-        match self.material {
-            Material::Jelly => ink_for(tint, self.ink_depth),
-            Material::Flat => self.fg,
+        match self.card_color_mode {
+            CardColorMode::Palette => ink_for(tint, self.ink_depth),
+            CardColorMode::Single => self.fg,
+        }
+    }
+
+    /// The text color of the side menu / shell panel.
+    pub fn panel_ink(&self) -> Color {
+        match self.card_color_mode {
+            CardColorMode::Palette => {
+                let surface = self.panel_surface_color();
+                if oklch_of(surface).0 >= 0.55 {
+                    ink_for(self.tint("panel", "calm", "lilac"), self.ink_depth)
+                } else {
+                    ink_for(surface, self.ink_depth)
+                }
+            }
+            CardColorMode::Single => self.fg,
         }
     }
 
@@ -345,10 +444,17 @@ impl Theme {
         self.sizes.get(widget).copied()
     }
 
-    /// CSS's `line-height: normal` of a theme font stack, as a share of the size: the first
-    /// font's own metrics (Ndot's and Geist's typographic ones, which they ask for; Segoe UI's
-    /// and Consolas's ascent and descent). What a laid-out height computes with; the text itself
-    /// is laid out with `TextStyle::lh_normal`.
+    /// Reads a string module look option (`r[theme.module-contracts]`, e.g. `"mgLayout"`).
+    pub fn look_str(&self, key: &str) -> Option<&str> {
+        self.look_options.get(key).and_then(Value::as_str)
+    }
+
+    /// Reads a boolean module look option (`r[theme.module-contracts]`, e.g. `"avatarColor"`).
+    pub fn look_bool(&self, key: &str) -> Option<bool> {
+        self.look_options.get(key).and_then(Value::as_bool)
+    }
+
+    /// CSS's `line-height: normal` of a theme font stack, as a share of the size.
     pub fn normal_line(stack: &str) -> f32 {
         match stack {
             "'Ndot', monospace" => 1.2,
@@ -431,10 +537,17 @@ pub fn oklch_in_gamut(l: f32, c: f32, h: f32, alpha: f32) -> Color {
     Color { r: clip(rgb[0]), g: clip(rgb[1]), b: clip(rgb[2]), a: alpha }
 }
 
-/// `inkFor`: the deep same-hue ink of a pastel.
-pub fn ink_for(pastel: Color, depth: f32) -> Color {
-    let (_, chroma, hue) = oklch_of(pastel);
-    oklch_in_gamut(depth, (chroma * 2.0 + 0.05).min(0.16), hue, 1.0)
+/// `inkFor`: readable same-hue ink for a tinted surface.
+/// Light surfaces (L >= 0.55, e.g. Sea Glass pastels) get deep same-hue ink at lightness `depth`;
+/// dark surfaces (L < 0.55, e.g. dark palette themes) get luminous same-hue light ink.
+pub fn ink_for(surface: Color, depth: f32) -> Color {
+    let (l, chroma, hue) = oklch_of(surface);
+    if l >= 0.55 {
+        oklch_in_gamut(depth, (chroma * 2.0 + 0.05).min(0.16), hue, 1.0)
+    } else {
+        let light = (1.0 - depth * 0.35).clamp(0.84, 0.94);
+        oklch_in_gamut(light, (chroma * 0.8 + 0.02).min(0.08), hue, 1.0)
+    }
 }
 
 /// `oklch(from tint calc(l + dl) calc(c * kc + dc) h / alpha)`.
@@ -452,7 +565,6 @@ pub fn scaled(tint: Color, kl: f32, kc: f32, dc: f32, alpha: f32) -> Color {
 /// `color-mix(in oklch, a share, b)`: hue the shorter way round, as CSS does.
 pub fn mix_oklch(a: Color, share: f32, b: Color) -> Color {
     let ((la, ca, ha), (lb, cb, hb)) = (oklch_of(a), oklch_of(b));
-    // An achromatic color has no hue; CSS takes the other one's.
     let (ha, hb) = match (ca < 1e-4, cb < 1e-4) {
         (true, false) => (hb, hb),
         (false, true) => (ha, ha),
@@ -478,7 +590,7 @@ mod tests {
         [1, 3, 5].map(|i| i32::from_str_radix(&value[i..i + 2], 16).unwrap())
     }
 
-    /// The theme stored on the development machine (the user's Sea Glass colors).
+    /// A v4 stored Sea Glass record with the user's own colours migrates to v5 intact.
     fn stored_theme() -> Theme {
         Theme::normalize(&json!({
             "id": "sea-glass", "schemaVersion": 4, "material": "jelly",
@@ -491,26 +603,34 @@ mod tests {
 
     #[test]
     fn the_clock_ink_is_the_one_the_page_paints() {
-        // Measured on the production desk (a screenshot of the web build, Sea Glass with a
-        // lilac of #cccbff): the clock's ring is rgb(46, 12, 120).
         let theme = stored_theme();
         let tint = theme.tint("clock", "calm", "lilac");
         assert_eq!(srgb(tint), [0xcc, 0xcb, 0xff]);
         let ink = srgb(theme.ink_on(tint));
         assert!(ink.iter().zip([46, 12, 120]).all(|(got, want)| (got - want).abs() <= 3), "ink {ink:?}");
         assert_eq!(srgb(theme.accent), [230, 207, 148]);
+        assert_eq!(theme.card_color_mode, CardColorMode::Palette);
+        assert!(theme.is_light_surface());
+    }
+
+    #[test]
+    fn dark_palette_cards_get_luminous_ink_automatically() {
+        let dark_blue = color("#16213e");
+        let ink = ink_for(dark_blue, 0.3);
+        let (l, _, _) = oklch_of(ink);
+        assert!(l >= 0.84, "dark card ink must stay light and readable (L={l})");
     }
 
     #[test]
     fn the_base_is_the_builtin_of_the_same_id_else_nothing_classic() {
-        assert_eq!(Theme::normalize(&json!({ "id": "sea-glass", "schemaVersion": 4 })), Theme::sea_glass());
-        let custom = Theme::normalize(&json!({ "id": "mine", "schemaVersion": 4, "glassOpacity": 0.5 }));
-        assert_eq!((custom.material, custom.glass_opacity, custom.id.as_str()), (Material::Flat, 0.5, "mine"));
+        assert_eq!(Theme::normalize(&json!({ "id": "sea-glass", "schemaVersion": 5 })), Theme::sea_glass());
+        let custom = Theme::normalize(&json!({ "id": "mine", "schemaVersion": 5, "glassOpacity": 0.5 }));
+        assert_eq!((custom.card_color_mode, custom.glass_opacity, custom.id.as_str()), (CardColorMode::Single, 0.5, "mine"));
         assert_eq!(Theme::normalize(&json!(null)), Theme::nothing_classic());
     }
 
     #[test]
-    fn a_builtin_from_an_older_schema_keeps_only_its_sizes() {
+    fn a_builtin_from_v3_keeps_only_its_sizes() {
         let legacy = Theme::normalize(&json!({ "id": "sea-glass", "schemaVersion": 3, "accent": "#000000", "sizes": { "clock": { "w": 300, "h": 280 } } }));
         assert_eq!(legacy.accent, Theme::sea_glass().accent);
         assert_eq!(legacy.size_of("clock"), Some((300.0, 280.0)));
@@ -519,13 +639,14 @@ mod tests {
     #[test]
     fn numbers_are_clamped_and_malformed_fields_keep_the_base() {
         let theme = Theme::normalize(&json!({
-            "id": "sea-glass", "schemaVersion": 4, "radiusCard": 50.4, "inkDepth": 0.9, "shadowOffset": 3.6,
-            "glassOpacity": "x", "accent": "nope", "fgRgb": "1, 2", "material": "glass", "fontDisplay": "Comic Sans",
+            "id": "sea-glass", "schemaVersion": 5, "radiusCard": 50.4, "inkDepth": 0.9, "shadowOffset": 3.6,
+            "glassOpacity": "x", "accent": "nope", "fgRgb": "1, 2", "cardColorMode": "glass", "fontDisplay": "Comic Sans",
+            "borderOpacity": 2.0,
             "palette": { "lilac": 5 }, "tintMap": { "clock": "purple" },
         }));
-        assert_eq!((theme.radius_card, theme.ink_depth, theme.shadow_offset), (32.0, 0.38, 4.0));
+        assert_eq!((theme.radius_card, theme.ink_depth, theme.shadow_offset, theme.border_opacity), (32.0, 0.38, 4.0, 0.4));
         let base = Theme::sea_glass();
-        assert_eq!((theme.glass_opacity, theme.accent, theme.fg, theme.material, theme.font_display), (base.glass_opacity, base.accent, base.fg, base.material, base.font_display));
+        assert_eq!((theme.glass_opacity, theme.accent, theme.fg, theme.card_color_mode, theme.font_display), (base.glass_opacity, base.accent, base.fg, base.card_color_mode, base.font_display));
         assert_eq!(srgb(theme.tint("clock", "calm", "lilac")), [0xc9, 0xb8, 0xf2]);
     }
 
@@ -537,9 +658,10 @@ mod tests {
     }
 
     #[test]
-    fn flat_widgets_paint_with_the_theme_foreground() {
+    fn single_color_widgets_paint_with_the_theme_foreground() {
         let classic = Theme::nothing_classic();
         assert_eq!(classic.ink_on(color("#cccbff")), Color::WHITE);
+        assert!(!classic.is_light_surface());
     }
 
     #[test]
@@ -561,5 +683,17 @@ mod tests {
     fn a_chroma_that_does_not_fit_srgb_is_reduced_not_clipped() {
         let (l, _, _) = oklch_of(oklch_in_gamut(0.3, 0.4, 4.7, 1.0));
         assert!((l - 0.3).abs() < 0.02);
+    }
+
+    #[test]
+    fn look_options_follow_presets_overrides_and_v4_flat_migration() {
+        assert_eq!(Theme::nothing_classic().look_str("mgLayout"), Some("bare"));
+        assert_eq!(Theme::sea_glass().look_str("mgLayout"), Some("pills"));
+        assert_eq!(Theme::normalize(&json!({ "id": "nothing-dark", "schemaVersion": 5, "mgLayout": "panel" })).look_str("mgLayout"), Some("panel"));
+        assert_eq!(Theme::normalize(&json!({ "id": "nothing-dark", "schemaVersion": 5, "mgLayout": "bogus" })).look_str("mgLayout"), Some("bare"));
+        let v4_flat = Theme::normalize(&json!({ "id": "custom-1", "schemaVersion": 4, "material": "flat", "mgLayout": "panel" }));
+        assert_eq!(v4_flat.look_str("mgLayout"), Some("bare"));
+        let v4_jelly = Theme::normalize(&json!({ "id": "custom-2", "schemaVersion": 4, "material": "jelly", "mgLayout": "panel" }));
+        assert_eq!(v4_jelly.look_str("mgLayout"), Some("panel"));
     }
 }

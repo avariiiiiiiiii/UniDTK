@@ -4,10 +4,10 @@
 
 use rune::el::{col, el, row, text, El};
 use rune::{Color, LineCap, Shadow, Shape, SurfaceFit, TextStyle};
-use unidtk_shell::widget::{Material, Placement, Theme, View};
+use unidtk_shell::widget::{Placement, Theme, View};
 
 use crate::logic::{arc_point, format_title, volume_toast, ARCS, ARC_RADIUS, RING_RADIUS};
-use crate::{Player, ZoneFlash};
+use crate::{Player, PlayerChrome, ZoneFlash};
 
 fn shadow(x: f32, y: f32, blur: f32, spread: f32, color: Color, inset: bool) -> Shadow {
     Shadow { x, y, blur, spread, color, inset }
@@ -59,7 +59,7 @@ pub fn bottom_zone_rect(tile: Placement) -> Placement {
 /// center accent dot, error line, and the 5 circular touch zones.
 pub fn content(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let has_backdrop = player.chrome != PlayerChrome::Bare;
     let (w, h) = (v.tile.w, v.tile.h);
     let side = w.min(h);
     let cx = w / 2.0;
@@ -74,7 +74,7 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
         true,
         2.0 * unit,
         LineCap::Butt,
-        v.ink.alpha(if jelly { 0.2 } else { 0.1 }),
+        v.ink.alpha(if has_backdrop { 0.2 } else { 0.1 }),
     );
     let fg_ring = Shape::new().stroke_with(
         ring_pts,
@@ -94,8 +94,8 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
         .radius(cover_r)
         .clip_rounded(cover_r)
         .fill(theme.bg_base.alpha(theme.glass_opacity * 0.5))
-        .border(2.0, theme.bg_elevated.alpha(0.7));
-    if !jelly {
+        .border(2.0, v.ink.alpha(0.45));
+    if !has_backdrop {
         cover_box = cover_box
             .box_shadow(shadow(0.0, 0.0, 0.0, 6.0, theme.scrim.alpha(0.6), false))
             .box_shadow(shadow(0.0, 16.0, 50.0, 0.0, theme.scrim.alpha(0.8), false));
@@ -207,10 +207,11 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
             .on_press_tx(v.on::<Player>(|p, act| p.press_next(act)));
 
         let middle = col().grow(1.5).h_full().child(zone_top).child(zone_play).child(zone_bottom);
+        let zone_clip = if player.chrome == PlayerChrome::Card { theme.radius_card } else { side / 2.0 };
         let zones = row()
             .absolute(0.0, 0.0)
             .size(w, h)
-            .clip_rounded(side / 2.0)
+            .clip_rounded(zone_clip)
             .child(zone_prev)
             .child(middle)
             .child(zone_next);
@@ -225,7 +226,7 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
 /// Every element extending outside the tile carries a `card:` key so `SetWindowRgn` includes it.
 pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let light = theme.is_light_surface();
     let (w, h) = (v.tile.w, v.tile.h);
     let side = w.min(h);
     let unit = (side / 100.0).max(0.5);
@@ -282,7 +283,7 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
         .px(12.0)
         .py(4.0)
         .radius(20.0);
-    if jelly {
+    if light {
         let off = theme.shadow_offset;
         title_pill = title_pill
             .linear_gradient(
@@ -306,7 +307,7 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
             .child(
                 text(title_text)
                     .font(title_style)
-                    .color(theme.bg_elevated)
+                    .color(v.ink)
                     .single_line()
                     .truncate(),
             );
@@ -332,7 +333,7 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
             .px(8.0)
             .py(3.0)
             .radius(12.0);
-        if jelly {
+        if light {
             badge = badge
                 .linear_gradient(
                     170f32.to_radians(),
@@ -345,9 +346,9 @@ pub fn tile_decor(player: &Player, v: &View<'_>) -> El {
             badge = badge
                 .fill(theme.scrim.alpha(0.6))
                 .border(1.0, theme.bg_elevated.alpha(0.4))
-                .box_shadow(shadow(0.0, 0.0, 8.0, 0.0, Color::WHITE.alpha(0.18), false))
-                .child(text("AI").font(icon_style).color(theme.fg))
-                .child(text(count_text).font(count_style).color(theme.fg.alpha(0.85)));
+                .box_shadow(shadow(0.0, 0.0, 8.0, 0.0, theme.bg_elevated.alpha(0.18), false))
+                .child(text("AI").font(icon_style).color(v.ink))
+                .child(text(count_text).font(count_style).color(v.ink.alpha(0.85)));
         }
         decor = decor.child(
             row()

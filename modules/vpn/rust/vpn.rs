@@ -13,8 +13,7 @@ mod subscription;
 use settings::{store, SettingsStore, Snapshot, VpnSettings};
 use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 
-/// What the VPN shows in the menu's declared fields (`r[modules.settings-contract]`). The
-/// home server is a record its own pane section draws.
+/// What the VPN shows in the menu's declared fields (`r[modules.settings-contract]`).
 const DECLARED_SETTINGS: &[SettingSpec] = &[
     SettingSpec {
         key: "subscriptions",
@@ -30,7 +29,6 @@ const DECLARED_SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::Switch { default: false },
         secret: false,
     },
-    SettingSpec { key: "home_server", label: "Домашний сервер", summary: "", kind: SettingKind::Record, secret: true },
 ];
 
 /// The kernel's keeper of [`DECLARED_SETTINGS`], from the module's context.
@@ -60,15 +58,6 @@ fn migrate_settings(store: &SettingsStore, declared: &dyn ModuleSettings) {
     }
     if record["auto_connect"] == true {
         move_value("auto_connect", json!(true));
-    }
-    if record["home_server"].is_object() {
-        // A record written from `HomeServerConfig::default()` holds port 0 (the derive, not
-        // the serde default): that is "never set", and the module's check refuses it.
-        let mut home = record["home_server"].clone();
-        if home["port"].as_u64().unwrap_or(0) == 0 {
-            home["port"] = json!(443);
-        }
-        move_value("home_server", home);
     }
     if !moved.is_empty() {
         unidtk_api::log(format!("vpn: moved into the settings contract: {}", moved.join(", ")));
@@ -124,35 +113,6 @@ fn publish_vpn_state() {
 // exists.
 const SINGBOX_TASK: &str = "UniDTKSingbox";
 const VPN_STOP_TASK: &str = "UniDTKVpnStop";
-
-/// Home-server submodule settings (a switchable split tunnel on the LAN).
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct HomeServerConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub host: String,
-    #[serde(default = "default_home_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub uuid: String,
-    #[serde(default)]
-    pub public_key: String,
-    #[serde(default)]
-    pub short_id: String,
-    #[serde(default)]
-    pub sni: String,
-    #[serde(default = "default_home_subnet")]
-    pub subnet: String,
-}
-
-fn default_home_port() -> u16 {
-    443
-}
-
-fn default_home_subnet() -> String {
-    "192.168.31.0/24".to_string()
-}
 
 /// UniDTK data directory (comes from the contract, not a local copy of the logic).
 fn data_dir() -> std::path::PathBuf {
@@ -970,67 +930,33 @@ fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_js
 }
 
 /// Full client config for the selected `server`: TUN in, local SOCKS in
-/// (readiness probe + watchdog), proxy out, and optional split-tunnel outbound
-/// for the home server's LAN if the home_server submodule is enabled.
+/// (readiness probe + watchdog), and proxy out.
 ///
 /// `dial` is the IPv4 literal sing-box connects to (see [`resolve_ipv4`]: the
 /// proxy's own hostname must never be resolved through the proxy, `#538`), and
 /// `tun` the TUN address chosen for this connect ([`pick_tun_address`]).
 fn build_singbox_config(
     server: &VpnServer,
-    home: &HomeServerConfig,
     dial: &str,
     tun: &str,
 ) -> serde_json::Value {
     let singbox_log = singbox_log_path().to_string_lossy().into_owned();
 
-    let mut outbounds = vec![
+    let outbounds = vec![
         build_singbox_outbound(server, "proxy", dial),
+        json!({ "type": "direct", "tag": "direct" }),
     ];
 
-    let mut rules = vec![
+    let rules = vec![
         // Self-bypass: sing-box's own dials must never enter the TUN,
         // or it would route itself into its own tunnel.
-        json!({ "outbound": "direct", "process_name": ["sing-box.exe"] }),
+        json!({ "outbound": "direct", "process_name": [unidtk_api::paths::VPN_CORE_EXE_NAME] }),
         json!({ "action": "sniff" }),
         json!({ "action": "hijack-dns", "protocol": "dns" }),
         // Keep Russian domains on the normal network interface; all
         // other TUN traffic uses `proxy`.
         json!({ "outbound": "direct", "domain_suffix": [".ru"] }),
     ];
-
-    if home.enabled && !home.host.trim().is_empty() {
-        let hs = home;
-        outbounds.push(json!({
-            "type": "vless",
-            "tag": "lan-home",
-            "server": hs.host.trim(),
-            "server_port": hs.port,
-            "uuid": hs.uuid.trim(),
-            "tls": {
-                "enabled": true,
-                "server_name": hs.sni.trim(),
-                "utls": { "enabled": true, "fingerprint": "chrome" },
-                "reality": {
-                    "enabled": true,
-                    "public_key": hs.public_key.trim(),
-                    "short_id": hs.short_id.trim()
-                }
-            }
-        }));
-
-        let subnet = if hs.subnet.trim().is_empty() {
-            "192.168.31.0/24"
-        } else {
-            hs.subnet.trim()
-        };
-        rules.push(json!({
-            "outbound": "lan-home",
-            "ip_cidr": [subnet]
-        }));
-    }
-
-    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
 
     json!({
         // sing-box runs hidden, so route its log to a file for post-mortem
@@ -1494,7 +1420,8 @@ fn ensure_binaries_present() -> Result<(), String> {
     let singbox = singbox_exe();
     if !singbox.exists() {
         return Err(format!(
-            "sing-box.exe not found at {} (bundled build missing?)",
+            "{} not found at {} (bundled build missing?)",
+            unidtk_api::paths::VPN_CORE_EXE_NAME,
             singbox.display()
         ));
     }
@@ -1622,7 +1549,6 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
 /// must not block `status()`/`select_server()` polling on the same lock.
 fn bring_up(
     server: &VpnServer,
-    home: &HomeServerConfig,
     epoch: u64,
     dial: Result<String, String>,
     deadline: Instant,
@@ -1688,22 +1614,12 @@ fn bring_up(
     let dial = dial?;
 
     // The TUN is chosen now, after the old adapter is gone (its address must not
-    // block the candidate) and before the config is written. The home-server
-    // subnet is excluded too: `strict_route` would take it away from its own
-    // split-tunnel outbound.
-    let mut occupied = occupied_v4_ranges();
-    if home.enabled {
-        let subnet = home.subnet.trim();
-        if let Some((network, prefix)) = subnet.split_once('/') {
-            if let (Some(network), Ok(prefix)) = (parse_v4(network), prefix.parse::<u8>()) {
-                occupied.push((network, prefix.min(32)));
-            }
-        }
-    }
+    // block the candidate) and before the config is written.
+    let occupied = occupied_v4_ranges();
     let (tun, tun_literal) = pick_tun_address(&occupied);
     unidtk_api::log(format!("vpn: tun address {tun} ({} held ranges)", occupied.len()));
 
-    let singbox_cfg = build_singbox_config(server, home, &dial, &tun);
+    let singbox_cfg = build_singbox_config(server, &dial, &tun);
     std::fs::write(
         singbox_config_path(),
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
@@ -2551,7 +2467,7 @@ pub fn connect(
     // Held to the end: a disconnect or a server check waits for this bring-up (and its
     // cleanup below) instead of running its stop in the middle of it.
     let _lifecycle = lifecycle();
-    let result = bring_up(&server, &settings_store.home_server(), epoch, dial, Instant::now() + CONNECT_BUDGET);
+    let result = bring_up(&server, epoch, dial, Instant::now() + CONNECT_BUDGET);
 
     let mut inner = runtime.inner.lock().unwrap();
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
@@ -2890,7 +2806,7 @@ pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
         description: "Sing-Box TUN/SOCKS routing core executable",
         severity: unidtk_api::manifest::DependencySeverity::Mandatory,
         kind: unidtk_api::manifest::DependencyKind::Executable {
-            file_name: "sing-box.exe",
+            file_name: unidtk_api::paths::VPN_CORE_EXE_NAME,
             probe_args: Some(&["version"]),
         },
     },
@@ -2981,7 +2897,7 @@ impl unidtk_api::Module for VpnModule {
     }
 
     /// Every subscription row is a link this module can fetch (an app's link is stored as
-    /// the address it carries), and none twice; the home server is a whole record.
+    /// the address it carries), and none twice.
     fn check_setting(&self, key: &str, _old: &serde_json::Value, new: serde_json::Value) -> Result<serde_json::Value, String> {
         match key {
             "subscriptions" => {
@@ -2998,13 +2914,6 @@ impl unidtk_api::Module for VpnModule {
                     kept.push(url);
                 }
                 Ok(json!(kept))
-            }
-            "home_server" => {
-                let config: HomeServerConfig = serde_json::from_value(new).map_err(|_| "Домашний сервер: запись не читается".to_string())?;
-                if config.port == 0 {
-                    return Err("Порт должен быть числом от 1 до 65535".into());
-                }
-                serde_json::to_value(config).map_err(|error| error.to_string())
             }
             _ => Ok(new),
         }
@@ -3126,7 +3035,7 @@ mod subscription_tests {
             "vless://id@ess.example:443?security=reality&sni=ess.example&pbk=k&sid=s#ess",
         )
         .unwrap();
-        let config = build_singbox_config(&server, &super::HomeServerConfig::default(), "64.188.82.140", "172.31.0.1/30");
+        let config = build_singbox_config(&server, "64.188.82.140", "172.31.0.1/30");
         let outbounds = config["outbounds"].as_array().unwrap();
         assert_eq!(outbounds[0]["server"], "64.188.82.140");
         assert_eq!(outbounds[0]["tls"]["server_name"], "ess.example");
@@ -3135,6 +3044,11 @@ mod subscription_tests {
         assert_eq!(tun["address"][0], "172.31.0.1/30");
         // The user's own traffic still resolves through the tunnel.
         assert_eq!(config["dns"]["servers"][0]["detour"], "proxy");
+        // Self-bypass must match the renamed UniDTK core executable so it never routes into its own TUN.
+        assert_eq!(
+            config["route"]["rules"][0]["process_name"][0],
+            unidtk_api::paths::VPN_CORE_EXE_NAME
+        );
     }
 
     #[test]
@@ -3262,7 +3176,7 @@ mod settings_contract_tests {
         let db = Arc::new(InMemoryModuleDb::new());
         db.kv_set(
             "settings",
-            br#"{"subscription_url":"happ://add/https://x.example/T+k","auto_connect":true,"home_server":{"enabled":true,"host":"h.example","port":443},"last_tag":"Estonia"}"#,
+            br#"{"subscription_url":"happ://add/https://x.example/T+k","auto_connect":true,"last_tag":"Estonia"}"#,
         )
         .unwrap();
         let store = SettingsStore::new(db.clone(), std::env::temp_dir().join("unidtk-vpn-migrate-none"));
@@ -3271,17 +3185,6 @@ mod settings_contract_tests {
         migrate_settings(&store, declared.as_ref());
         assert_eq!(declared.get("subscriptions").unwrap().value, json!(["https://x.example/T+k"]));
         assert_eq!(declared.get("auto_connect").unwrap().value, json!(true));
-        assert_eq!(declared.get("home_server").unwrap().value["host"], "h.example");
-
-        // Live, session 152: the old record of a never-used home server had port 0, and
-        // the check refused the whole record.
-        let zero = Arc::new(InMemoryModuleDb::new());
-        zero.kv_set("settings", br#"{"home_server":{"enabled":false,"host":"","port":0}}"#).unwrap();
-        let zero_store = SettingsStore::new(zero, std::env::temp_dir().join("unidtk-vpn-migrate-none"));
-        let zero_declared = Arc::new(InMemorySettings::new(DECLARED_SETTINGS));
-        zero_store.declare(zero_declared.clone());
-        migrate_settings(&zero_store, zero_declared.as_ref());
-        assert_eq!(zero_declared.get("home_server").unwrap().value["port"], 443);
         let (_, subscriptions) = store.subscriptions().unwrap();
         let key = store.read().unwrap().last_tag.unwrap();
         assert_eq!(key, format!("{}/Estonia", subscriptions[0].id));
@@ -3295,7 +3198,7 @@ mod settings_contract_tests {
     }
 
     #[test]
-    fn the_module_checks_its_subscriptions_and_its_home_server() {
+    fn the_module_checks_its_subscriptions() {
         let module = super::create_module();
         let checked = module
             .check_setting("subscriptions", &json!([]), json!(["happ://add/https://a.example/s", "https://b.example/s"]))
@@ -3303,7 +3206,5 @@ mod settings_contract_tests {
         assert_eq!(checked, json!(["https://a.example/s", "https://b.example/s"]));
         assert!(module.check_setting("subscriptions", &json!([]), json!(["https://a.example/s", "https://a.example/s"])).unwrap_err().contains("уже есть"));
         assert!(module.check_setting("subscriptions", &json!([]), json!(["happ://crypt4/x"])).unwrap_err().starts_with("Подписка 1:"));
-        assert!(module.check_setting("home_server", &json!({}), json!({ "host": "h", "port": 0 })).is_err());
-        assert_eq!(module.check_setting("home_server", &json!({}), json!({ "host": "h", "port": 8443 })).unwrap()["port"], 8443);
     }
 }

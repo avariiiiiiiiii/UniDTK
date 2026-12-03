@@ -190,7 +190,15 @@ fn copy_native_binaries(target_dir: &Path) {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("exe") {
                         if let Some(file_name) = path.file_name() {
-                            let dest = target_dir.join(file_name);
+                            // Ship our bundled sing-box core under a UniDTK-specific filename so
+                            // third-party VPN daemons killing stock `sing-box.exe` ignore ours.
+                            let dest_name = if file_name.to_string_lossy().eq_ignore_ascii_case("sing-box.exe") {
+                                let _ = std::fs::remove_file(target_dir.join("sing-box.exe"));
+                                std::ffi::OsStr::new("unidtk-vpn-core.exe")
+                            } else {
+                                file_name
+                            };
+                            let dest = target_dir.join(dest_name);
                             let need_copy = match (std::fs::metadata(&path), std::fs::metadata(&dest)) {
                                 (Ok(src_meta), Ok(dst_meta)) => {
                                     src_meta.len() != dst_meta.len()
@@ -401,6 +409,33 @@ fn lint_module_contracts() {
             }
             if !tint["default"].as_str().is_some_and(|slot| SLOTS.contains(&slot)) {
                 fail(format!("tint default is not a palette slot: {tint}"));
+            }
+        }
+        // r[theme.widget-variants]: invalid metadata must not silently remove a selector.
+        if let Some(variants) = value.get("variants") {
+            let valid_id = |id: &str| {
+                !id.is_empty() && id.len() <= 64 && !["__proto__", "constructor", "prototype"].contains(&id)
+                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            };
+            let options = variants["options"].as_array().unwrap_or_else(|| fail("variants.options must be an array".into()));
+            if options.len() < 2 { fail("variants must declare at least two options".into()); }
+            let mut ids = HashSet::new();
+            for option in options {
+                let id = option["id"].as_str().filter(|id| valid_id(id)).unwrap_or_else(|| fail("variant id is invalid".into()));
+                if !ids.insert(id) { fail(format!("duplicate variant {id}")); }
+                if !option["label"].as_str().is_some_and(|label| !label.trim().is_empty()) { fail(format!("variant {id} needs a label")); }
+            }
+            if !variants["default"].as_str().is_some_and(|id| ids.contains(id)) { fail("variants.default must name an option".into()); }
+            if let Some(field) = variants.get("legacyPositionField") {
+                if !field.as_str().is_some_and(valid_id) { fail("invalid variants.legacyPositionField".into()); }
+            }
+            for field in ["themeDefaults", "legacyMaterialDefaults"] {
+                if let Some(values) = variants.get(field) {
+                    let map = values.as_object().unwrap_or_else(|| fail(format!("variants.{field} must be an object")));
+                    for (key, variant) in map {
+                        if !valid_id(key) || !variant.as_str().is_some_and(|id| ids.contains(id)) { fail(format!("invalid {field} mapping {key}")); }
+                    }
+                }
             }
         }
         // The default desk layout is assembled from these by the page

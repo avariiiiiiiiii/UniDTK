@@ -1,6 +1,6 @@
-# The Clock Module: One Widget, Twelve Faces
+# The Clock Module: One Widget, Ten Faces
 
-This chapter explains the `clock` module step by step. The module has no Rust backend. It is one JavaScript widget that draws a clock in one of twelve styles, a gooey face built from SVG glyphs, and a dashboard with a calendar that opens when the card expands. You will see how the widget starts, how one shared one-second interval drives every clock on the desk, how the chosen style is stored, and where the module fails.
+This chapter explains the `clock` module step by step. The module has no Rust backend. It draws a clock in one of ten styles, including a gooey face built from SVG glyphs, and a dashboard with a calendar that opens when the card expands. You will see how the widget starts, how one shared one-second interval drives every page clock, and how the chosen style is stored per theme.
 
 Every mechanism here is taken from the code. Line numbers refer to the files as they are in this repository.
 
@@ -22,7 +22,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [modules/clock/ui/gooey.css](../../modules/clock/ui/gooey.css) | Styles for the gooey face, scoped to its container (52 lines). |
 | [modules/clock/ui/metadata.json](../../modules/clock/ui/metadata.json) | Name, `specialType`, tint slot, `container` flag, and `"chrome": "bare"` for the native desk. |
 | [modules/clock/native/lib.rs](../../modules/clock/native/lib.rs) | The native half: the widget on the Rune desk, its dashboard layout, the flight of its face, the face switcher of arrange mode ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
-| [modules/clock/native/faces.rs](../../modules/clock/native/faces.rs) and [dashboard.rs](../../modules/clock/native/dashboard.rs) | The thirteen faces as `clock.css` and `gooey.css` style them, and the month and the connection badge. |
+| [modules/clock/native/faces.rs](../../modules/clock/native/faces.rs) and [dashboard.rs](../../modules/clock/native/dashboard.rs) | The ten faces as `clock.css` and `gooey.css` style them, and the month and the connection badge. |
 | [modules/clock/tests/runtime.js](../../modules/clock/tests/runtime.js) and [runtime.ps1](../../modules/clock/tests/runtime.ps1) | Live checks of the expand and collapse animation in the installed app. |
 | [modules/clock/tests/ui.js](../../modules/clock/tests/ui.js) and [ui.ps1](../../modules/clock/tests/ui.ps1) | The same checks, run against a fixture built from the core's `unidtk-core.js`. |
 
@@ -96,18 +96,17 @@ function startClockInterval() {
 function renderClock(card, widgetId) {
   card.classList.add("clock-widget");
   card.classList.add("no-header");
-  const pos = config.positions[widgetId] || (config.positions[widgetId] = {});
-  const version = pos.version || "digital";
+  const version = getWidgetVariant("clock", widgetId) || "digital";
   // ... container and switcher created here, then ...
   updateClockFace(container, version);
 }
 ```
 
-- `config.positions[widgetId]` is the desk record for this card ([desk.positions](../reference/desk.md#r-desk.positions)). If it is missing, the code creates it.
-- A card with no stored `version` shows `digital`.
-- `updateClockFace` clears the container, toggles a class for four of the styles (`gothic`, `grid-second`, `nothing-watch-pro`, `gooey`), writes the markup for the chosen style, and calls `updateClockTime()` so the new face shows the current time at once.
+- The variants API resolves the theme binding and falls back to the old per-instance `config.positions[widgetId].version` ([theme.widget-variants](../reference/desk.md#r-theme.widget-variants)).
+- A card without a valid binding or legacy version shows `digital`.
+- `updateClockFace` clears the container, toggles the style classes, writes the markup for the chosen style, and calls `updateClockTime()` so the new face shows the current time at once.
 
-`updateClockFace` is a chain of `if (version === ...)` branches, each writing a fixed template. Thirteen names are recognised, and the switcher cycles through all thirteen. The gooey branch does not write markup itself: it calls `renderGooeyClock` in `gooey.js` (Step 6).
+`updateClockFace` is a chain of `if (version === ...)` branches, each writing a fixed template. The switcher cycles through the ten metadata choices. The gooey branch calls `renderGooeyClock` in `gooey.js` (Step 6).
 
 ---
 
@@ -115,24 +114,20 @@ function renderClock(card, widgetId) {
 
 The switcher is a small button in the top-right corner. It is hidden until the desk is in edit mode: `clock.css` sets its opacity to 0 and `pointer-events` to `none`, and `body.edit-mode .version-switcher` shows it.
 
-Clicking it advances through a fixed list of twelve names, written in `widget.js` (line 28):
+Clicking it advances through the names declared in the module metadata:
 
 ```js
 // Filename: modules/clock/ui/widget.js (lines 29-36, abridged)
 const curIdx = versions.indexOf(container.dataset.version);
 const nextIdx = (curIdx + 1) % versions.length;
 const nextVer = versions[nextIdx];
-container.dataset.version = nextVer;
-config.positions[widgetId].version = nextVer;
-saveConfig();
-updateClockFace(container, nextVer);
-notifyGeometryChanged("dock-content");
+setWidgetVariant(getActiveTheme().id, "clock", nextVer);
 ```
 
 - An unknown current name gives index -1, so the next name is `digital`.
-- The new name is written to `config.positions[widgetId].version`, and `saveConfig()` persists it. That is the module's only stored state. It keeps no file or database entry of its own.
+- The new name is stored for the active theme and applied to all clock instances. The native arrange-mode switcher writes the same binding through `desk_apply`; both menus expose the same choices.
 
-Warning: nothing validates `version` on load. A name that no branch recognises leaves the container empty, because `updateClockFace` clears it first. The switcher still recovers the card, since its index lookup falls back to `digital`.
+An invalid stored id is ignored; a valid legacy face or the declared default is used instead.
 
 ---
 
@@ -156,7 +151,7 @@ Digital faces get `timeStr`. Stacked and vertical faces split the parts into the
 
 Because the function writes to every match, the dashboard copy of a clock (Step 7) is updated by the same tick.
 
-Note: `nothing-watch-pro` is the one digital face that shows seconds. Its branch writes `HH:MM:SS`. The class toggle in `updateClockFace` exists so that this style does not leave a stale class behind when the card switches to another face.
+The faces that show seconds ask the native desk for a one-second wake; the others wake once a minute.
 
 ---
 
@@ -217,7 +212,7 @@ The calendar is not refreshed by a timer. The network line reads `navigator.onLi
 | Failure | What the code does | What the user sees |
 | :--- | :--- | :--- |
 | `widget.js` fails to load | The core logs the error and calls `showDebugMessage` with the clock id (`unidtk-core.js`, lines 593-596). | A debug message; the card stays empty. |
-| The stored `version` is unknown | `updateClockFace` clears the container and writes nothing. | An empty card. The switcher recovers it. |
+| The stored variant is unknown | The variants API falls back to a valid legacy face or the default. | A working clock. |
 | The interval fails to start | `_startWidgetLoops()` is called with `.catch(() => {})`, so the error is swallowed. | The faces keep their first value. Nothing is logged. |
 | The tab is hidden | The tick returns at once. | Nothing; the faces catch up within a second of the tab coming back. |
 | The network changes while the dashboard is open | `navigator.onLine` was read once when the dashboard rendered. | The network line is stale until the dashboard is rebuilt. |
@@ -236,9 +231,8 @@ The test folders check the expand and collapse animation, not the time display. 
 
 ## Known gaps
 
-- **Six of the thirteen cycled faces have no morph test.** The runtime and UI checks cover `rings`, `digital`, `analogue`, `grid-second`, `gooey`, `nothing-watch-pro` and `gothic`. `digital-stacked`, `digital-vertical`, `analogue-dot`, `analogue-bezel`, `analogue-cmf` and `minimal-lines` are not in either list.
+- **Some clock faces have no morph test.** The runtime and UI checks cover a subset of the available faces.
 - **Hardcoded colours and a keyword easing.** `clock.css` writes `#333` (lines 133 and 154), `rgba(170, 170, 170, 0.8)` (line 121) and `#ff6e00` (lines 189 and 193). `.version-switcher` uses the keyword `ease` at line 98. These break [theme.tokens-only](../reference/desk.md#r-theme.tokens-only).
-- **Placeholder content.** The `analogue-dot` face shows the literal text "СБ 23 / 156 ккал / 6 240 шагов" (widget.js, lines 98-102), and `nothing-watch-pro` shows "CMF BY NOTHING" (line 126). No data source feeds either.
 - **The interval failure is silent.** `_startWidgetLoops().catch(() => {})` hides a failed import of `widget.js`, so the faces freeze with no message (Step 8).
 - **The network line does not update.** It is read once and has no listener (Step 7).
 - **Locale is fixed to Russian.** Dates use `ru-RU` in `widget.js` and `gooey.js`. The calendar header uses `'default'` for the month name, so the two parts of the dashboard use different locales.

@@ -19,9 +19,9 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [modules/glyph-bar/rust/glyph_bar.rs](../../modules/glyph-bar/rust/glyph_bar.rs) | The WASAPI poll thread, the reads and writes of the master volume, the `Module` implementation, and the socket routes (333 lines). |
 | [modules/glyph-bar/rust/Cargo.toml](../../modules/glyph-bar/rust/Cargo.toml) | The crate. It depends on `unidtk-api` and the `windows` crate, and on no other module. |
 | [modules/glyph-bar/ui/widget.js](../../modules/glyph-bar/ui/widget.js) | The LED strip: layout, drawing, click, drag, wheel, and the event listener (266 lines). |
-| [modules/glyph-bar/ui/glyph-bar.css](../../modules/glyph-bar/ui/glyph-bar.css) | LED styles, and the Jelly material, which draws the level as one fill (176 lines). |
+| [modules/glyph-bar/ui/glyph-bar.css](../../modules/glyph-bar/ui/glyph-bar.css) | LED and slider variant styles. |
 | [modules/glyph-bar/ui/metadata.json](../../modules/glyph-bar/ui/metadata.json) | Declares `specialType: "glyph-bar"`, the tint slot, `backend: true`, and for the native desk `"chrome": "bare"` and `"flatChrome": "none"` (the strip has no card under the flat material). |
-| [modules/glyph-bar/native/lib.rs](../../modules/glyph-bar/native/lib.rs), [logic.rs](../../modules/glyph-bar/native/logic.rs) | The native desk's half: the LEDs in both materials, the click and drag gestures, the `system-volume` event; `logic.rs` holds the rules of `widget.js` as pure functions with their tests. The wheel arrives through the kernel's hook as a `wheel` control message and reaches `Widget::wheel`; `logic::nudge` applies a notch as 10 %; a touchpad is read the other way round (`logic::step`), so fingers up is louder under the system's natural scrolling. |
+| [modules/glyph-bar/native/lib.rs](../../modules/glyph-bar/native/lib.rs), [logic.rs](../../modules/glyph-bar/native/logic.rs) | The native desk's half: the LEDs and slider variants, the click and drag gestures, the `system-volume` event, and aspect-locked geometry through `Widget::normalize_size` and `Widget::resize`; `logic.rs` holds the rules of `widget.js` as pure functions with their tests. The wheel arrives through the kernel's hook as a `wheel` control message and reaches `Widget::wheel`; `logic::nudge` applies a notch as 10 %; a touchpad is read the other way round (`logic::step`), so fingers up is louder under the system's natural scrolling. |
 | [core/api/src/lib.rs](../../core/api/src/lib.rs) | The contract: `emit`, `subscribe`, `state`. |
 | [core/kernel/main.rs](../../core/kernel/main.rs) | Starts the module through the registry, serves its commands from the Tauri door, and sets the emitter that sends events to the page. |
 | [core/kernel/events.rs](../../core/kernel/events.rs) | The event broker that serves the socket door and keeps the newest `system-volume` value. |
@@ -155,7 +155,7 @@ segs.forEach((seg) => {
 
 Segment 0 is the bottom one, because the container is a `column-reverse` flex column. It is the red mute segment. It lights as an ordinary LED when the level is above zero, and shows alone, as `muted-only`, when the output is muted.
 
-`layoutGlyphBarSquares` sets the geometry. The LEDs are square: the side is the card width, clamped to 6..64, and the height is always `10 × side + 3 × 9`. The default side of 10 px gives a height of 127 px. The theme and the menu call the layout again through `card._glyphBarGeometry.layout()` (`core/ui/theme.js`, `core/ui/menu.js`). On the Jelly material, `glyph-bar.css` draws the level as one fill whose height comes from `--gb-lit`.
+`layoutGlyphBarSquares` sets the geometry. The LEDs are square: the side is the card width, clamped to 6..64, and the height is always `10 × side + 3 × 9`. The default side of 10 px gives a height of 127 px. The theme and the menu call the layout again through `card._glyphBarGeometry.layout()` (`core/ui/theme.js`, `core/ui/menu.js`). The slider variant draws the level as one fill whose height comes from `--gb-lit`; the LED variant draws separate segments, independently of the theme material.
 
 ---
 
@@ -222,7 +222,7 @@ The same table serves every door. The socket and the WebSocket reach it through 
 
 The module stores nothing. Its code never uses `ModuleContext::store` and never opens a database ([storage.no-raw-db](../reference/storage.md#r-storage.no-raw-db)). The volume belongs to Windows, and the module keeps only the last reading, in memory, inside the values it emits.
 
-The page stores one thing: the strip's size in the desk configuration. `renderGlyphBar` reads `config.positions["glyph-bar"]`. A stored side outside 6..64 is replaced by the default of 10, and `saveConfig()` runs only when the stored `w` and `h` differ from the computed ones ([desk.positions](../reference/desk.md#r-desk.positions)).
+The page stores the strip's size in the desk configuration. `renderGlyphBar` reads `config.positions["glyph-bar"]`. A stored side outside 6..64 is replaced by the default of 10, and `saveConfig()` runs only when the stored `w` and `h` differ from the computed ones ([desk.positions](../reference/desk.md#r-desk.positions)). The shared variants API stores an appearance per theme. Migration records each existing theme's prior appearance before later material changes ([theme.widget-variants](../reference/desk.md#r-theme.widget-variants)).
 
 ---
 

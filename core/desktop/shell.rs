@@ -23,9 +23,9 @@ use crate::desk_cards::{self, Card, Desk};
 use crate::inspector::Inspector;
 use crate::menu::{self, Menu, MenuHost};
 use crate::surface::{Morph, Pose};
-use crate::theme::{Material, Theme};
+use crate::theme::Theme;
 use crate::toast::Toasts;
-use crate::widget::{Act, Init, Op, Reply, SurfaceSize, View, Widget, WidgetType};
+use crate::widget::{Act, Dock, Init, Op, Reply, SurfaceSize, View, Widget, WidgetType};
 
 /// `.app-shell { padding: 28px }`: the widgets' canvas (`#widgets`) lies 28 points inside the
 /// window on every side. Records are in the canvas's coordinates and anchor to its corners.
@@ -126,7 +126,7 @@ pub struct Host {
     /// The blurred wallpaper a flat card wears under its glass (`wallpaper.rs`), what it was
     /// made from, and whether a worker is making it.
     pub(crate) backdrop: Pixels,
-    backdrop_for: Option<(crate::wallpaper::Source, u32)>,
+    pub(crate) backdrop_for: Option<(crate::wallpaper::Source, u32)>,
     backdrop_making: bool,
 }
 
@@ -216,7 +216,9 @@ impl Host {
             if self.draft.as_ref().is_some_and(|draft| crate::theme_record::normalize(draft) == crate::theme_record::normalize(&layout.config["theme"])) {
                 self.draft = None;
             }
-            let first_colours = layout.config.is_object() && layout.config["colorOverrides"].get(crate::theme_record::USER_COLOR_PRESET).is_none();
+            let first_colours = layout.config.is_object()
+                && layout.config["themeOverrides"].get(crate::theme_record::USER_COLOR_PRESET).is_none()
+                && layout.config["colorOverrides"].get(crate::theme_record::USER_COLOR_PRESET).is_none();
             let new_run = self.layout.as_ref().map_or(true, |known| known.instance != layout.instance);
             if new_run || self.left_drafts.as_ref().is_some_and(|(_, rev)| rev.is_some_and(|rev| layout.rev >= rev)) {
                 self.left_drafts = None;
@@ -256,8 +258,12 @@ impl Host {
         sea["palette"] = rolled["palette"].clone();
         sea["tintMap"] = rolled["tintMap"].clone();
         let sea = crate::theme_record::normalize(&sea);
+        let overrides = crate::theme_record::overrides_of(&sea);
         let colours = crate::theme_record::colors_of(&sea);
-        let mut ops = vec![json!({ "op": "color_overrides", "id": crate::theme_record::USER_COLOR_PRESET, "value": colours })];
+        let mut ops = vec![
+            json!({ "op": "theme_overrides", "id": crate::theme_record::USER_COLOR_PRESET, "value": overrides }),
+            json!({ "op": "color_overrides", "id": crate::theme_record::USER_COLOR_PRESET, "value": colours }),
+        ];
         let active = crate::theme_record::normalize(&layout.config["theme"]);
         if active["id"] == crate::theme_record::USER_COLOR_PRESET {
             let mut theme = active;
@@ -335,22 +341,66 @@ impl Host {
         Placement { x: DESK_INSET, y: DESK_INSET, w: (self.canvas.0 - 2.0 * DESK_INSET).max(0.0), h: (self.canvas.1 - 2.0 * DESK_INSET).max(0.0) }
     }
 
+    /// Adjusts a resting tile when its widget enforces canonical geometry (`Widget::normalize_size`),
+    /// keeping the box centered on its previous spot and clamped inside the desk area.
+    fn normalize_tile(&self, id: &str, at: Placement, area: Placement) -> Placement {
+        let Some((w, h)) = self.widgets.get(id).and_then(|slot| slot.widget.normalize_size((at.w, at.h), (area.w, area.h))) else {
+            return at;
+        };
+        if (w - at.w).abs() < 0.5 && (h - at.h).abs() < 0.5 {
+            return at;
+        }
+        let max_x = area.x + (area.w - w).max(0.0);
+        let max_y = area.y + (area.h - h).max(0.0);
+        Placement {
+            x: (at.x + (at.w - w) / 2.0).round().clamp(area.x, max_x),
+            y: (at.y + (at.h - h) / 2.0).round().clamp(area.y, max_y),
+            w,
+            h,
+        }
+    }
+
     /// Each card's place in the window: its draft while arranging, its record otherwise.
     pub(crate) fn card_tiles(&self, desk: &Desk) -> Vec<Placement> {
         let Some(layout) = &self.layout else { return Vec::new() };
-        let placed = desk_cards::place(layout, &self.theme(), &desk.cards, self.desk_area());
+        let area = self.desk_area();
+        let placed = desk_cards::place(layout, &self.theme(), &desk.cards, area);
         let drafts = self.arrange.as_ref().map(|a| &a.drafts).or(self.left_drafts.as_ref().map(|(drafts, _)| drafts));
-        desk.cards.iter().zip(placed).map(|(card, at)| drafts.and_then(|d| d.get(&card.id)).copied().unwrap_or(at)).collect()
+        desk.cards.iter().zip(placed).map(|(card, at)| {
+            drafts.and_then(|d| d.get(&card.id)).copied().unwrap_or_else(|| self.normalize_tile(&card.id, at, area))
+        }).collect()
+    }
+
+    /// Whether `id` is an ambient/flow widget rendered below regular cards without `card::view`.
+    fn is_ambient(&self, id: &str) -> bool {
+        self.widgets.get(id).is_some_and(|slot| slot.widget.is_ambient())
+    }
+
+    /// Resting geometry and capabilities of all non-ambient desk cards in `desk_area` coordinates.
+    fn docks(&self, desk: &Desk, tiles: &[Placement]) -> Vec<Dock> {
+        let area = self.desk_area();
+        desk.cards
+            .iter()
+            .zip(tiles.iter())
+            .filter(|(card, tile)| !self.is_ambient(&card.id) && tile.w > 0.0 && tile.h > 0.0)
+            .map(|(card, tile)| Dock {
+                id: card.id.clone(),
+                rect: Placement { x: tile.x - area.x, y: tile.y - area.y, w: tile.w, h: tile.h },
+                capabilities: self.widgets.get(&card.id).map_or_else(Vec::new, |slot| slot.widget.capabilities().to_vec()),
+            })
+            .collect()
     }
 
     /// The view a widget draws with.
-    fn view_of<'a>(&'a self, id: &'a str, theme: &'a Theme, tint: Color, ink: Color, frame: Placement, tile: Placement, pose: Option<Pose>) -> View<'a> {
+    fn view_of<'a>(&'a self, id: &'a str, theme: &'a Theme, tint: Color, ink: Color, frame: Placement, tile: Placement, pose: Option<Pose>, docks: &'a [Dock]) -> View<'a> {
         View {
             id,
             theme,
             motion: &self.motion,
             now: self.time,
             canvas: self.canvas,
+            desk_area: self.desk_area(),
+            docks,
             tint,
             ink,
             frame,
@@ -358,6 +408,7 @@ impl Host {
             progress: pose.map_or(0.0, |p| p.progress),
             open: self.open.as_deref() == Some(id),
             arranging: self.arrange.is_some(),
+            highlighted: self.menu.highlight.as_deref() == Some(id),
             host: self,
         }
     }
@@ -373,7 +424,7 @@ impl Host {
         } else {
             let slot = self.widgets.get(&card.id)?;
             let probe = Placement { x: 0.0, y: 0.0, w: OPEN_WIDTH, h: OPEN_MAX };
-            let view = self.view_of(&card.id, theme, tint, ink, probe, Placement { x: 0.0, y: 0.0, w: tile.w, h: tile.h }, None);
+            let view = self.view_of(&card.id, theme, tint, ink, probe, Placement { x: 0.0, y: 0.0, w: tile.w, h: tile.h }, None, &[]);
             match slot.widget.surface(&view)?.size {
                 SurfaceSize::Box(w, h) => (w, h),
                 // The module reports its own content; the nesting zone is added here, so a
@@ -629,13 +680,31 @@ impl Host {
 
     /// Whether the host wants the desk's keys: a menu, the arrange island or a surface is open.
     pub(crate) fn wants_keyboard(&self) -> bool {
-        self.menu.open || self.arrange.is_some() || self.open.is_some() || self.rename.is_some() || self.folder_menu.is_some()
+        self.menu.open
+            || self.arrange.is_some()
+            || self.open.is_some()
+            || self.rename.is_some()
+            || self.folder_menu.is_some()
+            || self.menu.theme_menu.as_ref().is_some_and(|m| m.morph.is_open())
+            || self.menu.variant_menu.as_ref().is_some_and(|m| m.morph.is_open())
+            || self.menu.theme_rename.is_some()
     }
 
-    /// A press on the bare desk, outside the host: what is on top closes first — the folder's
-    /// menu, a rename, a widget's own popup, the sheet over the menu, then the open card
-    /// (`setupDesktopOutsideClickHandler`). The menu panel itself is not a surface and stays.
+    /// A press on the bare desk, outside the host: what is on top closes first — the theme
+    /// context menu/rename, the folder's menu, a rename, a widget's own popup, the sheet over
+    /// the menu, then the open card (`setupDesktopOutsideClickHandler`). The menu panel itself
+    /// is not a surface and stays.
     pub(crate) fn pointer_outside(&mut self, tx: &mut Tx) {
+        if menu::close_variant_menu(self, tx) {
+            return;
+        }
+        if menu::close_theme_menu(self, tx) {
+            return;
+        }
+        if self.menu.theme_rename.is_some() {
+            crate::menu_look::finish_rename(self, true, tx);
+            return;
+        }
         if self.folder_menu.is_some() {
             self.folder_menu = None;
             return;
@@ -675,7 +744,15 @@ impl Host {
             return changed || redraw;
         }
         let Some(desk) = self.desk() else { return false };
-        let under = desk.cards.iter().zip(self.card_tiles(&desk)).find(|(_, t)| x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h).map(|(card, _)| card.id.clone());
+        let under = desk.cards.iter().zip(self.card_tiles(&desk))
+            .filter(|(card, _)| !self.is_ambient(&card.id))
+            .find(|(_, t)| x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h)
+            .map(|(card, _)| card.id.clone())
+            .or_else(|| {
+                desk.cards.iter()
+                    .find(|card| self.widgets.get(&card.id).is_some_and(|s| s.widget.is_ambient() && s.widget.ambient_wheel_contains(x, y)))
+                    .map(|card| card.id.clone())
+            });
         let Some(id) = under else { return false };
         let (notches, carry) = take_notches(self.wheel_carry.get(&id).copied().unwrap_or(0.0), delta);
         self.wheel_carry.insert(id.clone(), carry);
@@ -695,7 +772,12 @@ impl Host {
         let desk = self.desk();
         let tiles = desk.as_ref().map(|d| self.card_tiles(d)).unwrap_or_default();
         let Some(layout) = &self.layout else { return };
-        let drafts: BTreeMap<String, Placement> = desk.iter().flat_map(|d| d.cards.iter()).zip(tiles).map(|(card, tile)| (card.id.clone(), tile)).collect();
+        let drafts: BTreeMap<String, Placement> = desk.iter()
+            .flat_map(|d| d.cards.iter())
+            .zip(tiles)
+            .filter(|(card, _)| !self.is_ambient(&card.id))
+            .map(|(card, tile)| (card.id.clone(), tile))
+            .collect();
         let side_right = layout.config["arrangeSide"].as_str() != Some("left");
         self.arrange = Some(Arrange::new(layout.rev, layout.config.clone(), drafts, side_right));
     }
@@ -718,9 +800,19 @@ impl Host {
                 op["id"] = json!(id);
                 op
             }).collect();
+            for (id, slot) in &self.widgets {
+                if on_desk.contains(id) {
+                    if let Some(extra) = slot.widget.arrange_commit_ops(area) {
+                        ops.extend(extra);
+                    }
+                }
+            }
             ops.push(side);
             self.apply_from(ops, Some(session.base_rev), tx);
         } else {
+            for slot in self.widgets.values_mut() {
+                slot.widget.arrange_cancel();
+            }
             let snapshot = &session.snapshot;
             let ops = vec![
                 json!({ "op": "positions", "positions": snapshot.get("positions").cloned().unwrap_or(json!({})) }),
@@ -758,6 +850,9 @@ impl Host {
                     // The cards go back to their stored places, as the page re-renders them.
                     tx.instant();
                     state.left_drafts = None;
+                    for slot in state.widgets.values_mut() {
+                        slot.widget.arrange_cancel();
+                    }
                     menu::error_toast(state, &format!("Не получилось: {error}"));
                 }
             }
@@ -864,6 +959,11 @@ impl Host {
                         self.close_card(tx);
                     }
                 }
+                Op::Hide => {
+                    let instance = self.desk().and_then(|d| d.card(id).map(|c| c.instance)).unwrap_or(false);
+                    let op = if instance { "remove_instance" } else { "hide" };
+                    self.apply(vec![json!({ "op": op, "id": id })], tx);
+                }
                 Op::Redraw => {}
             }
         }
@@ -969,7 +1069,7 @@ impl Host {
         let theme = self.theme();
         let frame = Placement { x: 0.0, y: 0.0, w: width, h: 0.0 };
         let pose = self.morphs.iter().find(|m| m.id == host).map(|m| m.pose(Instant::now()));
-        let view = self.view_of(child, &theme, ink, ink, frame, frame, pose);
+        let view = self.view_of(child, &theme, ink, ink, frame, frame, pose, &[]);
         slot.widget.compact(&view)
     }
 }
@@ -1196,19 +1296,26 @@ fn drag_card(state: &mut Host, id: &str, drag: &mut rune::el::Drag, tx: &mut Tx)
 }
 
 fn drag_handle(state: &mut Host, id: &str, edge: Edge, drag: &mut rune::el::Drag) {
-    let Some(session) = state.arrange.as_mut() else { return };
+    let area = state.desk_area();
     match drag.phase {
         rune::el::Phase::Down => {
+            let Some(session) = state.arrange.as_mut() else { return };
             session.grab = session.drafts.get(id).copied();
             session.dragging = true;
         }
         rune::el::Phase::Move => {
-            let Some(start) = session.grab else { return };
-            let next = arrange::resize(start, edge, (drag.dx, drag.dy), arrange::alt_down());
-            session.drafts.insert(id.to_string(), next);
+            let Some(start) = state.arrange.as_ref().and_then(|s| s.grab) else { return };
+            let symmetric = arrange::alt_down();
+            let next = state.widgets.get(id)
+                .and_then(|slot| slot.widget.resize(start, edge, (drag.dx, drag.dy), symmetric, (area.w, area.h)))
+                .unwrap_or_else(|| arrange::resize(start, edge, (drag.dx, drag.dy), symmetric));
+            if let Some(session) = state.arrange.as_mut() {
+                session.drafts.insert(id.to_string(), next);
+            }
             state.refresh_grain();
         }
         rune::el::Phase::Up => {
+            let Some(session) = state.arrange.as_mut() else { return };
             session.grab = None;
             session.dragging = false;
         }
@@ -1243,7 +1350,7 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
             content = Some(body_region(body, frame, opening.then(|| card.id.clone())));
         }
     } else if let Some(slot) = state.widgets.get(&card.id) {
-        let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, pose);
+        let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, pose, &[]);
         if card.bare {
             content = slot.widget.content(&view);
             tile_decor = slot.widget.tile_decor(&view);
@@ -1301,7 +1408,8 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
         theme,
         tint,
         strip: card.strip,
-        clear: card.clear_flat && theme.material == Material::Flat,
+        radius_override: state.widgets.get(&card.id).and_then(|slot| slot.widget.card_radius(theme, tile)),
+        clear: state.widgets.get(&card.id).and_then(|slot| slot.widget.clear_chrome()).unwrap_or(false),
         tile,
         frame,
         pose,
@@ -1365,7 +1473,7 @@ fn overlay_element(state: &Host, card: &Card, tile: Placement, theme: &Theme, no
     let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
     let tint = card.tint(theme);
     let ink = theme.ink_on(tint);
-    let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, Some(pose));
+    let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, Some(pose), &[]);
     let content = slot.widget.overlay(&view)?;
     let floating = if pose.open { slot.widget.overlay_popup(&view) } else { None };
     let window = pose.clip.window(frame);
@@ -1385,11 +1493,49 @@ fn overlay_element(state: &Host, card: &Card, tile: Placement, theme: &Theme, no
     Some((surface, floating))
 }
 
+/// Unclipped floating popups (`Widget::overlay_popup`) owned by an open container card or any
+/// widget nested inside it (for example, the VPN server picker inside the Clock dashboard).
+fn card_floating_popups(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: &Theme, now: Instant, morph: &Morph) -> Vec<El> {
+    let pose = morph.pose(now);
+    if !pose.open {
+        return Vec::new();
+    }
+    let frame = morph.frame;
+    let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
+    let tint = card.tint(theme);
+    let ink = theme.ink_on(tint);
+    let mut out = Vec::new();
+    if let Some(slot) = state.widgets.get(&card.id) {
+        let view = state.view_of(&card.id, theme, tint, ink, frame, tile_in_box, Some(pose), &[]);
+        if let Some(popup) = slot.widget.overlay_popup(&view) {
+            out.push(popup);
+        }
+    }
+    if let Some(children) = desk.nested.get(&card.id) {
+        for child_id in children {
+            if let Some(slot) = state.widgets.get(child_id) {
+                let view = state.view_of(child_id, theme, tint, ink, frame, tile_in_box, Some(pose), &[]);
+                if let Some(popup) = slot.widget.overlay_popup(&view) {
+                    out.push(popup);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The opened header card's body: under the header, `BODY_W` wide, scrolling. While the
 /// card is still opening (`opening` names it), a press on the body does not reach what grows
 /// in it: it folds the card back from where it is, so an open can always be taken back.
 fn body_region(body: El, frame: Placement, opening: Option<String>) -> El {
-    let region = el().absolute(BODY_X, BODY_Y).w(BODY_W).h((frame.h - BODY_Y - 17.0).max(0.0)).scroll(rune::ScrollSpec { stick_bottom: false }).child(body);
+    let region = col()
+        .key("card-body-scroll")
+        .absolute(BODY_X, BODY_Y)
+        .w(BODY_W)
+        .h((frame.h - BODY_Y - 17.0).max(0.0))
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(body);
     let mut out = el().absolute(0.0, 0.0).size(frame.w, frame.h).child(region);
     if let Some(id) = opening {
         out = out.child(el().key("opening-body").absolute(BODY_X, BODY_Y).w(BODY_W).h((frame.h - BODY_Y).max(0.0)).on_press_tx(card::toggle(&id)));
@@ -1431,12 +1577,26 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     // stay. The surfaces draw above the cards, the one opened last on top.
     let Some(desk_now) = state.desk() else { return root };
     let tiles = state.card_tiles(&desk_now);
+    let docks = state.docks(&desk_now, &tiles);
+    let area = state.desk_area();
     let now = Instant::now();
     let grain_size = state.grain_size();
+    let mut ambient = Vec::new();
     let mut resting = Vec::new();
     let mut surfaces: Vec<(usize, El)> = Vec::new();
     let mut floating_popups: Vec<(usize, El)> = Vec::new();
     for (card, tile) in desk_now.cards.iter().zip(tiles) {
+        if state.is_ambient(&card.id) {
+            if let Some(slot) = state.widgets.get(&card.id) {
+                let tint = card.tint(&theme);
+                let ink = theme.ink_on(tint);
+                let view = state.view_of(&card.id, &theme, tint, ink, area, tile, None, &docks);
+                if let Some(element) = slot.widget.content(&view) {
+                    ambient.push(element);
+                }
+            }
+            continue;
+        }
         let element = card_element(state, &desk_now, card, tile, &theme, &look, now, grain_size);
         match state.morphs.iter().position(|m| m.id == card.id) {
             Some(order) if state.morphs[order].is_overlay() => {
@@ -1448,13 +1608,19 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
                     }
                 }
             }
-            Some(order) => surfaces.push((order, element)),
+            Some(order) => {
+                surfaces.push((order, element));
+                for floating in card_floating_popups(state, &desk_now, card, tile, &theme, now, &state.morphs[order]) {
+                    floating_popups.push((order, floating));
+                }
+            }
             None => resting.push(element),
         }
     }
     surfaces.sort_by_key(|(order, _)| *order);
     floating_popups.sort_by_key(|(order, _)| *order);
-    root = root.children(resting)
+    root = root.children(ambient)
+        .children(resting)
         .children(surfaces.into_iter().map(|(_, element)| element))
         .children(floating_popups.into_iter().map(|(_, element)| element));
     if state.settling_until.is_some_and(|until| now < until) {
@@ -1491,6 +1657,12 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     let canvas = state.canvas;
     if let Some(panel) = menu::panel(state, &theme, canvas) {
         root = root.child(panel);
+    }
+    if let Some(popup) = menu::theme_context_menu(state, &theme, canvas) {
+        root = root.child(popup);
+    }
+    if let Some(popup) = menu::variant_dropdown_menu(state, &theme, canvas) {
+        root = root.child(popup);
     }
     if let Some(popup) = desk_cards::folder_menu(state, &theme, canvas) {
         root = root.child(popup);
@@ -1811,9 +1983,9 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     }
 
     // The morphs: one frame after another while any runs, the closed ones dropped at their end.
-    // The menu's sheet is one of them.
-    let sheet_running = menu::sheet_frame_due(state, instant);
-    let running = sheet_running || state.morphs.iter().any(|m| !m.pose(instant).done);
+    // The menu panel, its sheet, and its floating dropdowns/context menus all share this loop.
+    let (menu_running, menu_dropped) = menu::frame_due(state, instant);
+    let running = menu_running || state.morphs.iter().any(|m| !m.pose(instant).done);
     let finished_overlays: Vec<String> = state.morphs.iter()
         .filter(|m| m.is_overlay() && !m.is_open() && m.pose(instant).done)
         .map(|m| m.id.clone()).collect();
@@ -1826,9 +1998,8 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         tx.instant();
         next = tx.clock();
         changed = true;
-    } else if state.morphing || state.morphs.len() != before {
-        // The last frame: a closed card goes from its surface's box back to its tile, which a
-        // spring would stretch; the clip already stands at the tile.
+    } else if state.morphing || menu_dropped || state.morphs.len() != before {
+        // The last frame: a closed surface leaves the tree or settles back on its tile.
         tx.instant();
         changed = true;
     }
@@ -1839,11 +2010,6 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         next = next.min(at(instant, until, tx));
     }
     changed |= had_toast && state.toasts.current.is_none();
-    let was_shown = state.menu.shown;
-    if let Some(until) = menu::settle(state, instant) {
-        next = next.min(at(instant, until, tx));
-    }
-    changed |= was_shown && !state.menu.shown;
     if let Some(until) = state.settling_until {
         if instant >= until {
             state.settling_until = None;
@@ -2080,5 +2246,88 @@ mod redraw_tests {
         assert!(on_key(&mut host, &esc, &mut tx));
         assert_eq!(host.open, None);
         assert!(host.inspector.surface_epoch.load(Ordering::Acquire) > open_epoch);
+    }
+
+    #[test]
+    fn ambient_widgets_stay_out_of_docks_receive_capabilities_and_wheel_hits() {
+        use std::sync::{Arc, Mutex};
+        struct DockWidget;
+        impl Widget for DockWidget {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn capabilities(&self) -> &'static [&'static str] { &["time", "date"] }
+        }
+        struct AmbientProbe {
+            cancelled: Arc<Mutex<usize>>,
+            wheels: Arc<Mutex<Vec<i32>>>,
+        }
+        impl Widget for AmbientProbe {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn is_ambient(&self) -> bool { true }
+            fn ambient_wheel_contains(&self, x: f32, y: f32) -> bool {
+                x >= 100.0 && x <= 300.0 && y >= 40.0 && y <= 140.0
+            }
+            fn wheel(&mut self, notches: i32, _: bool, _: &mut Act<'_>) -> bool {
+                self.wheels.lock().unwrap().push(notches);
+                true
+            }
+            fn arrange_commit_ops(&self, _: Placement) -> Option<Vec<Value>> {
+                Some(vec![json!({ "op": "position", "id": "micrographics", "x": 42, "y": 16 })])
+            }
+            fn arrange_cancel(&mut self) {
+                *self.cancelled.lock().unwrap() += 1;
+            }
+        }
+        static DOCK_TY: WidgetType = WidgetType {
+            id: "clock",
+            events: &[],
+            make: |_: &Init<'_>| Box::new(DockWidget),
+            settings: None,
+        };
+        static AMBIENT_TY: WidgetType = WidgetType {
+            id: "micrographics",
+            events: &[],
+            make: |_: &Init<'_>| Box::new(AmbientProbe { cancelled: Default::default(), wheels: Default::default() }),
+            settings: None,
+        };
+        static BOTH: &[&WidgetType] = &[&DOCK_TY, &AMBIENT_TY];
+        let cancelled = Arc::new(Mutex::new(0usize));
+        let wheels = Arc::new(Mutex::new(Vec::new()));
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::from_event(&json!({
+                "rev": 1, "instance": "t",
+                "config": { "positions": { "clock": { "x": 500, "y": 10, "w": 200, "h": 180 }, "micrographics": { "x": 10, "y": 10 } } }
+            })).unwrap()),
+            (1280.0, 720.0),
+            1.0,
+            Default::default(),
+            BOTH,
+        );
+        host.widgets.insert("clock".into(), Slot { gen: 1, ty: &DOCK_TY, widget: Box::new(DockWidget), visible: false, due: None });
+        host.widgets.insert("micrographics".into(), Slot {
+            gen: 2,
+            ty: &AMBIENT_TY,
+            widget: Box::new(AmbientProbe { cancelled: cancelled.clone(), wheels: wheels.clone() }),
+            visible: false,
+            due: None,
+        });
+        let desk = host.desk().unwrap();
+        let tiles = host.card_tiles(&desk);
+        let docks = host.docks(&desk, &tiles);
+        assert_eq!(docks.len(), 1, "ambient widget must not appear as a dock obstacle");
+        assert_eq!(docks[0].id, "clock");
+        assert_eq!(docks[0].capabilities, vec!["time", "date"]);
+
+        let mut tx = Tx::default();
+        let epoch = host.inspector.surface_epoch.load(Ordering::Acquire);
+        assert!(host.wheel(epoch, 150.0, 80.0, -120.0, false, &mut tx));
+        assert_eq!(wheels.lock().unwrap().as_slice(), &[-1]);
+        assert!(!host.wheel(epoch, 20.0, 20.0, -120.0, false, &mut tx));
+
+        host.start_arrange(&mut tx);
+        assert!(host.arrange.as_ref().unwrap().drafts.contains_key("clock"));
+        assert!(!host.arrange.as_ref().unwrap().drafts.contains_key("micrographics"));
+        host.finish_arrange(false, &mut tx);
+        assert_eq!(*cancelled.lock().unwrap(), 1);
     }
 }

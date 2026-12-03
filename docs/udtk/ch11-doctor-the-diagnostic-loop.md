@@ -32,7 +32,7 @@ Selection rules, as coded in `doctor_cmd`:
 `-env` iterates the modules of the registry and, for each declared dependency, checks its presence:
 
 - `DynamicLibrary` (for example `libmpv-2.dll`, `tdjson.dll`), resolved with `paths::resolve_binary`, together with its companion files.
-- `Executable` (for example `sing-box.exe`, `vpn-helper.exe`, and `ciadpi.exe` for the Telegram proxy, which is Optional and gives a WARN, not a FAIL).
+- `Executable` (for example `unidtk-vpn-core.exe`, `vpn-helper.exe`, and `ciadpi.exe` for the Telegram proxy, which is Optional and gives a WARN, not a FAIL).
 - `ModelAsset` (the model graph and its external weights, under `opt/models`).
 - `WindowsTask` (the task must be registered in Task Scheduler).
 

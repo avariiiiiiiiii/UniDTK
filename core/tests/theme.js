@@ -1,7 +1,8 @@
 /** Run through `udtk gui js` in the real WebView; no external JS runtime. */
 import {
   normalizeTheme, computeThemeVars, computeThemeAttrs, BUILTIN_PRESETS, SCHEMA_VERSION,
-  rollColors, withColorOverrides, loadColorOverrides, inkFor, PALETTE_SLOTS,
+  rollColors, withColorOverrides, loadColorOverrides, withThemeOverrides, loadThemeOverrides,
+  blankTheme, nextCustomThemeName, inkFor, PALETTE_SLOTS,
   registerThemeContracts, tintSlot, getTintTargets, getLookOptions, readableOn, contrastRatio,
 } from "../ui/theme.js";
 
@@ -36,14 +37,16 @@ export function runThemeDiagnostics() {
   registerThemeContracts(MODULE_CONTRACTS);
   const classic = BUILTIN_PRESETS.find((p) => p.id === "nothing-dark");
   const sea = BUILTIN_PRESETS.find((p) => p.id === "sea-glass");
-  assert(SCHEMA_VERSION === 4, "schema is v4");
+  assert(SCHEMA_VERSION === 5, "schema is v5");
 
-  // Classic: every v3 primitive unchanged, material stays flat.
+  // Classic: every v3 primitive unchanged, cardColorMode stays single, borderOpacity 0.12.
   const classicVars = computeThemeVars(normalizeTheme(classic));
   for (const [name, value] of Object.entries(CLASSIC_V3_VARS)) {
     assert(classicVars[name] === value, `classic ${name} drifted: ${classicVars[name]} != ${value}`);
   }
-  assert(computeThemeAttrs(normalizeTheme(classic)).material === "flat", "classic material flat");
+  assert(classicVars["--theme-border-opacity"] === "0.12", "classic borderOpacity var");
+  const classicAttrs = computeThemeAttrs(normalizeTheme(classic));
+  assert(classicAttrs.cardColoring === "single" && classicAttrs.surfaceTone === "dark" && classicAttrs.grain === "false", "classic attrs");
 
   // v3 Sea Glass snapshot (cache/redb before v4): style comes from the new
   // built-in, only the user's widget sizes survive.
@@ -52,20 +55,39 @@ export function runThemeDiagnostics() {
   const migrated = normalizeTheme(v3Sea);
   assert(migrated.glassOpacity === sea.glassOpacity, "v3 sea-glass takes new opacity");
   assert(migrated.blur === sea.blur, "v3 sea-glass takes new blur");
-  assert(migrated.material === "jelly", "v3 sea-glass becomes jelly");
+  assert(migrated.cardColorMode === "palette" && migrated.borderOpacity === 0, "v3 sea-glass becomes palette with 0 border");
   assert(migrated.sizes.clock.w === 300 && migrated.sizes.clock.h === 280, "user-resized size survives migration");
-  assert(migrated.schemaVersion === 4 && migrated.migrated === true, "migration is flagged for healing");
+  assert(migrated.schemaVersion === 5 && migrated.migrated === true, "v3 migration is flagged for healing");
 
-  // v4 record keeps the user's own tweaks.
-  const tweaked = normalizeTheme({ ...sea, glassOpacity: 0.5, palette: { ...sea.palette, blue: "#123456" } });
-  assert(tweaked.glassOpacity === 0.5, "v4 tweak kept");
-  assert(tweaked.palette.blue === "#123456", "v4 palette tweak kept");
-  assert(!tweaked.migrated, "v4 record is not re-migrated");
+  // v4 record migrates losslessly to v5: keeps user tweaks and maps `material`.
+  const v4Sea = { id: "sea-glass", name: "Sea Glass", schemaVersion: 4, material: "jelly",
+    glassOpacity: 0.72, blur: 8, palette: { ...sea.palette, blue: "#123456" } };
+  const migratedV4 = normalizeTheme(v4Sea);
+  assert(migratedV4.glassOpacity === 0.72 && migratedV4.blur === 8, "v4 built-in tweaks survive v5 migration");
+  assert(migratedV4.palette.blue === "#123456", "v4 palette tweak survives v5 migration");
+  assert(migratedV4.cardColorMode === "palette" && migratedV4.borderOpacity === 0, "v4 jelly -> palette + border 0");
+  assert(!("material" in migratedV4), "legacy material key removed in v5");
 
-  // v3 custom preset: keeps its fields, new fields default to Classic (flat).
+  const v4FlatCustom = normalizeTheme({ id: "custom-v4", name: "Flat4", schemaVersion: 4, material: "flat",
+    surfaceTint: 0.35, mgLayout: "panel", blur: 12 });
+  assert(v4FlatCustom.cardColorMode === "single" && v4FlatCustom.borderOpacity === 0.12, "v4 flat custom -> single + border 0.12");
+  assert(v4FlatCustom.surfaceTint === 0 && v4FlatCustom.mgLayout === "bare", "v4 inert flat defaults heal to 0/bare");
+
+  // v5 record keeps the user's own tweaks.
+  const tweaked = normalizeTheme({ ...sea, glassOpacity: 0.5, borderOpacity: 0.2, palette: { ...sea.palette, blue: "#123456" } });
+  assert(tweaked.glassOpacity === 0.5 && tweaked.borderOpacity === 0.2, "v5 tweaks kept");
+  assert(tweaked.palette.blue === "#123456", "v5 palette tweak kept");
+  assert(!tweaked.migrated, "v5 record is not re-migrated");
+
+  // v3 custom preset: keeps its fields, new fields default to Classic (single).
   const custom = normalizeTheme({ id: "custom-1", name: "Мой", schemaVersion: 3, accent: "#00ff00", glassOpacity: 0.7 });
   assert(custom.accent === "#00ff00" && custom.glassOpacity === 0.7, "v3 custom keeps its values");
-  assert(custom.material === "flat", "v3 custom stays flat");
+  assert(custom.cardColorMode === "single", "v3 custom stays single");
+
+  // Blank neutral theme and auto-naming.
+  const blank = blankTheme("custom-blank", nextCustomThemeName([{ name: "Тема 1" }, { name: "Тема 3" }]));
+  assert(blank.name === "Тема 2", "nextCustomThemeName picks smallest free number");
+  assert(blank.cardColorMode === "single" && blank.id === "custom-blank" && !blank.isBuiltin, "blankTheme is neutral custom");
 
   // Malformed nested maps fall back per key; unknown keys are dropped.
   const broken = normalizeTheme({ ...sea, palette: { blue: "nope", bogus: "#ffffff" },
@@ -76,8 +98,8 @@ export function runThemeDiagnostics() {
   assert(!("mg.date" in broken.tintMap), "non-string tint dropped");
   assert(normalizeTheme({ ...sea, tintMap: { "bad key!": "blue" } }).tintMap["bad key!"] === undefined, "malformed tint key dropped");
   assert(broken.tintMap.telegram === "coral", "valid tint override kept");
-  const enums = normalizeTheme({ ...sea, material: "lava", mgLayout: "grid", avatarColor: "yes" });
-  assert(enums.material === "jelly" && enums.mgLayout === sea.mgLayout && enums.avatarColor === sea.avatarColor, "bad enums fall back");
+  const enums = normalizeTheme({ ...sea, cardColorMode: "lava", mgLayout: "grid", avatarColor: "yes" });
+  assert(enums.cardColorMode === "palette" && enums.mgLayout === sea.mgLayout && enums.avatarColor === sea.avatarColor, "bad enums fall back");
 
   // Nested objects are never shared with the frozen built-ins.
   const copy = normalizeTheme(sea);
@@ -182,6 +204,16 @@ export function runThemeDiagnostics() {
   assert(withColorOverrides(classic, { [sea.id]: mine }).palette.blue === classic.palette.blue, "other theme unaffected");
   assert(withColorOverrides(sea, null).palette.blue === sea.palette.blue, "no overrides -> preset colors");
 
+  // Smart ink: dark cards in palette mode get luminous light ink (>= 7:1 contrast).
+  const darkCardInk = inkFor("#141a2e", 0.3);
+  const darkContrast = (lum(parse(darkCardInk)) + 0.05) / (lum(hexTriple("#141a2e")) + 0.05);
+  assert(darkContrast >= 7, `dark card ink contrast ${darkContrast.toFixed(2)} >= 7`);
+
+  // Full themeOverrides preserve non-color edits (blur, radius, borderOpacity, font).
+  const fullOv = loadThemeOverrides({ themeOverrides: { [classic.id]: { blur: 28, borderOpacity: 0.24, fontBody: "'Ndot', monospace" } } });
+  const classicWithOv = withThemeOverrides(classic, fullOv, null);
+  assert(classicWithOv.blur === 28 && classicWithOv.borderOpacity === 0.24 && classicWithOv.fontBody === "'Ndot', monospace", "themeOverrides apply non-color edits");
+
   // Old records: `userColors` becomes the Sea Glass entry; junk is dropped.
   const legacy = loadColorOverrides({ userColors: { palette: { blue: "#123456" }, tintMap: { clock: "coral" } } });
   assert(legacy[sea.id].palette.blue === "#123456" && legacy[sea.id].tintMap.clock === "coral", "userColors migrates");
@@ -190,7 +222,7 @@ export function runThemeDiagnostics() {
   assert(!("bad id!" in dirty) && dirty[classic.id].accent === classic.accent && dirty[classic.id].statusOk === "#010203", "overrides validated");
   assert(Object.keys(loadColorOverrides(null)).length === 0, "nothing stored -> no overrides");
   const attrs = computeThemeAttrs(normalizeTheme(sea));
-  assert(attrs.material === "jelly" && attrs.mgLayout === "pills" && attrs.avatarColor === "true", "sea attrs");
+  assert(attrs.cardColoring === "palette" && attrs.surfaceTone === "light" && attrs.grain === "true" && attrs.mgLayout === "pills" && attrs.avatarColor === "true", "sea attrs");
   return { checks };
 }
 
@@ -214,17 +246,29 @@ export function runThemePersistenceDiagnostics(theme, saved) {
   assert(config.theme.palette.coral !== "#123456", "drag value stays out of the config");
   theme.commitLiveChange();
   assert(last().theme.palette.coral === "#123456", "commit saves the theme");
-  assert(last().colorOverrides["sea-glass"].palette.coral === "#123456", "same write saves the override");
+  assert(last().themeOverrides["sea-glass"].palette.coral === "#123456", "same write saves full themeOverride");
+  assert(last().colorOverrides["sea-glass"].palette.coral === "#123456", "same write saves legacy colorOverride");
 
   theme.setLiveToken("accent", "#00ff01");
+  theme.setLiveToken("blur", 24);
   theme.commitLiveChange();
   theme.selectPreset("nothing-dark");
   assert(theme.getActiveTheme().accent !== "#00ff01", "other theme keeps its accent");
   theme.setLiveToken("fgRgb", "9, 8, 7");
+  theme.setLiveToken("borderOpacity", 0.3);
   theme.commitLiveChange();
   theme.selectPreset("sea-glass");
-  assert(theme.getActiveTheme().accent === "#00ff01" && theme.getActiveTheme().palette.coral === "#123456", "colors survive a theme switch");
+  assert(theme.getActiveTheme().accent === "#00ff01" && theme.getActiveTheme().blur === 24 && theme.getActiveTheme().palette.coral === "#123456", "colors & sliders survive a theme switch");
   theme.selectPreset("nothing-dark");
-  assert(theme.getActiveTheme().fgRgb === "9, 8, 7", "classic keeps its colors too");
+  assert(theme.getActiveTheme().fgRgb === "9, 8, 7" && theme.getActiveTheme().borderOpacity === 0.3, "classic keeps its colors & sliders too");
+
+  // Blank custom theme auto-saves sliders and survives switching away and back.
+  const { preset } = theme.createBlankCustomPreset();
+  theme.setLiveToken("blur", 32);
+  theme.setLiveToken("radiusCard", 28);
+  theme.commitLiveChange();
+  theme.selectPreset("nothing-dark");
+  theme.selectPreset(preset.id);
+  assert(theme.getActiveTheme().blur === 32 && theme.getActiveTheme().radiusCard === 28, "custom theme auto-saves non-color edits");
   return { checks };
 }

@@ -11,6 +11,22 @@
   "motion": {
     "open": ""
   },
+  "variants": {
+    "default": "digital",
+    "legacyPositionField": "version",
+    "options": [
+      { "id": "digital", "label": "Цифровые" },
+      { "id": "gooey", "label": "Жидкие" },
+      { "id": "digital-stacked", "label": "Две строки" },
+      { "id": "digital-vertical", "label": "Вертикальные" },
+      { "id": "analogue", "label": "Аналоговые" },
+      { "id": "analogue-bezel", "label": "Безель" },
+      { "id": "analogue-cmf", "label": "CMF" },
+      { "id": "rings", "label": "Кольца" },
+      { "id": "minimal-lines", "label": "Линии" },
+      { "id": "grid-second", "label": "Сетка" }
+    ]
+  },
   "tints": [
     {
       "id": "clock",

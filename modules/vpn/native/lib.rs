@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use rune::el::{col, el, row, text, El};
 use rune::{Color, TextStyle};
 use serde_json::{json, Value};
-use unidtk_shell::widget::{Act, Init, LocalTime, Placement, Surface, SurfaceSize, Theme, View, Widget, WidgetType};
+use unidtk_shell::widget::{Act, Init, LocalTime, Surface, SurfaceSize, Theme, View, Widget, WidgetType};
 
 mod settings;
 
@@ -500,17 +500,12 @@ impl Vpn {
             }));
 
         let (picker_label, picker_enabled) = self.picker_label();
-        let inner = width - if nested { 2.0 } else { 30.0 };
-        let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(28.0).pl(8.0).pr(28.0).py(5.0).radius(8.0).items_center()
+        let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(28.0).pl(8.0).pr(10.0).py(5.0).gap(6.0).radius(8.0).items_center().justify_between()
             .fill(theme.bg_elevated.alpha(0.05)).border(1.0, theme.bg_elevated.alpha(0.08)).border_layout()
             .opacity(if picker_enabled { 1.0 } else { 0.55 })
-            .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate())
-            .child(el().absolute(inner - 19.0, 4.0).child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8))));
+            .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
+            .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8)).single_line());
         let revision = self.subscription_revision;
-        let menu_width = v.frame.w.max(1.0);
-        let menu_radius = if theme.material == unidtk_shell::widget::Material::Jelly { theme.radius_card } else { 12.0 };
-        // The box holds the 32.5 px head and a 200 px list; anything longer scrolls.
-        let menu_height = 6.0 + 32.5 + 200.0 + 6.0 + 2.0;
         if picker_enabled {
             button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
                 if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
@@ -527,10 +522,8 @@ impl Vpn {
                     }
                     return;
                 }
-                // The list is an overlay, not a child of the panel: the card body is a scroll
-                // viewport and cut the popup's top edge off.
-                vpn.menu = true;
-                act.open_overlay(Placement { x: 0.0, y: 0.0, w: menu_width, h: menu_height }, menu_radius, (menu_width, menu_height));
+                vpn.menu = !vpn.menu;
+                act.redraw();
             }));
         }
         let picker = el().w_full().child(button);
@@ -667,7 +660,6 @@ impl Vpn {
                         .on_press_tx(v.on(move |vpn: &mut Vpn, act| {
                             if vpn.menu_is_current(revision) {
                                 vpn.menu = false;
-                                act.close();
                                 vpn.connect_to(choose.clone(), revision, act);
                             }
                         })),
@@ -680,18 +672,23 @@ impl Vpn {
         (head, list, list_h)
     }
 
-    /// `.vpn-server-menu`, inside its own overlay box. The card body is a scroll viewport, so
-    /// a popup growing upward out of the panel was cut at the body's top edge; an overlay has
-    /// its own window region and is not clipped by the card.
-    fn server_menu(&self, v: &View<'_>, width: f32, revision: u64) -> El {
+    /// `.vpn-server-menu`, drawn as an unclipped floating popup above the open host/card.
+    /// Anchored in canvas coordinates above the picker button so neither the card body's
+    /// scroll viewport nor a nesting host clips it, and opening it leaves the card open.
+    fn server_menu(&self, v: &View<'_>, revision: u64) -> El {
         let theme = v.theme;
-        let (head, list, list_h) = self.server_menu_parts(v, width, revision);
-        // 12 px, the card radius under jelly (popups take the card radius).
-        let radius = if theme.material == unidtk_shell::widget::Material::Jelly { theme.radius_card } else { 12.0 };
-        col().key("hit:vpn-menu").w_full().h_full().padding(6.0).radius(radius)
-            .fill(theme.surface.alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.1)).border_layout().shadow(20.0, 48.0, Color::BLACK.alpha(0.5))
-            .child(head)
-            .child(el().w_full().h(list_h).scroll(rune::ScrollSpec { stick_bottom: false }).child(list))
+        let menu_w = (v.frame.w - 32.0).clamp(240.0, 360.0);
+        let (head, list, list_h) = self.server_menu_parts(v, menu_w, revision);
+        let menu_h = 6.0 + 32.5 + list_h + 6.0 + 2.0;
+        let x = (v.frame.x + (v.frame.w - menu_w) / 2.0).clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
+        let y = (v.frame.y + v.frame.h - menu_h - 46.0).clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
+        let radius = theme.radius_card.min(20.0);
+        v.swallow(
+            col().key("hit:vpn-menu").absolute(x, y).size(menu_w, menu_h).padding(6.0).radius(radius)
+                .fill(theme.panel_surface_color().alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.1)).border_layout().shadow(20.0, 48.0, theme.scrim.alpha(0.5))
+                .child(head)
+                .child(col().key("vpn-menu-scroll").w_full().h(list_h).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list)),
+        )
     }
 }
 
@@ -733,15 +730,11 @@ impl Widget for Vpn {
         Some(self.panel(v, v.frame.w, true))
     }
 
-    /// The open server picker, drawn by the shell above the stationary tile while the overlay
-    /// morph runs (`r[shell.widget-contract]`).
-    fn overlay(&self, v: &View<'_>) -> Option<El> {
+    /// The open server picker, drawn by the shell as an unclipped floating popup above the open
+    /// card or nesting host (`r[shell.widget-contract]`).
+    fn overlay_popup(&self, v: &View<'_>) -> Option<El> {
         let revision = self.subscription_revision?;
-        self.menu.then(|| self.server_menu(v, v.frame.w.max(1.0), revision))
-    }
-
-    fn overlay_closed(&mut self, _act: &mut Act<'_>) {
-        self.menu = false;
+        self.menu.then(|| self.server_menu(v, revision))
     }
 
     fn wake(&self, _now: &LocalTime) -> Option<f64> {

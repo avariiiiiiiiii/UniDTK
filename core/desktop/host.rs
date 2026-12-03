@@ -57,6 +57,16 @@ fn layout_link(
                 if state.accept_layout(layout) {
                     tx.instant();
                 }
+                if let Some(id) = state.menu.pending_scroll_to_add.clone() {
+                    if state.layout.as_ref().is_some_and(|l| {
+                        l.config["customPresets"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|p| p["id"] == id.as_str()))
+                    }) {
+                        state.menu.pending_scroll_to_add = None;
+                        tx.scroll_into_view_in("menu-theme-strip", "hit:preset-add");
+                    }
+                }
             }),
             // Drawn again only when a widget asked (`r[shell.redraw-on-change]`).
             Delivery::Event { event, payload, snapshot } => ui.update_if(move |state, tx| state.deliver_event(&event, &payload, snapshot, tx)),

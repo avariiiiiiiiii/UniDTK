@@ -16,7 +16,7 @@
 //! inspector door (`inspector.rs`), which `udtk host ...` talks to.
 
 mod arrange;
-mod card;
+pub mod card;
 mod catalog;
 pub mod controls;
 pub mod desk;

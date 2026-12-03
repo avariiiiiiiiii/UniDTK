@@ -1725,7 +1725,13 @@ fn run_installer_and_verify(
             }
         }
     }
-    for name in ["udtk.exe", "vpn-helper.exe", "unidtk-desktop.exe", "libmpv-2.dll"] {
+    for name in [
+        "udtk.exe",
+        "vpn-helper.exe",
+        "unidtk-desktop.exe",
+        "libmpv-2.dll",
+        unidtk_api::paths::VPN_CORE_EXE_NAME,
+    ] {
         let (a, b) = (
             sha256_of(&install.join(name)).unwrap_or_default(),
             sha256_of(&release_dir.join(name)).unwrap_or_default(),

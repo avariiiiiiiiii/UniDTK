@@ -1,4 +1,6 @@
-import { saveConfig, config, notifyGeometryChanged } from '../../unidtk-core.js';
+import { notifyGeometryChanged } from '../../unidtk-core.js';
+import { getActiveTheme } from '../../theme.js';
+import { getVariantWidgets, getWidgetVariant, setWidgetVariant } from '../../widget-variants.js';
 import { renderGooeyClock, updateGooeyClock } from './gooey.js';
 
 // gooey.css is loaded via a <link> in core/ui/index.html (stage 3 split);
@@ -7,8 +9,7 @@ import { renderGooeyClock, updateGooeyClock } from './gooey.js';
 function renderClock(card, widgetId) {
   card.classList.add("clock-widget");
   card.classList.add("no-header");
-  const pos = config.positions[widgetId] || (config.positions[widgetId] = {});
-  const version = pos.version || "digital";
+  const version = getWidgetVariant("clock", widgetId) || "digital";
 
   const container = document.createElement("div");
   container.className = "clock-container";
@@ -25,16 +26,12 @@ function renderClock(card, widgetId) {
   `;
   switcher.addEventListener("click", (e) => {
     e.stopPropagation();
-    const versions = ["digital", "gooey", "digital-stacked", "digital-vertical", "analogue", "analogue-dot", "analogue-bezel", "analogue-cmf", "rings", "minimal-lines", "grid-second", "nothing-watch-pro", "gothic"];
+    const versions = getVariantWidgets().find((widget) => widget.id === "clock")?.options.map((option) => option.id) || ["digital"];
     const curIdx = versions.indexOf(container.dataset.version);
     const nextIdx = (curIdx + 1) % versions.length;
     const nextVer = versions[nextIdx];
     
-    container.dataset.version = nextVer;
-    config.positions[widgetId].version = nextVer;
-    saveConfig();
-    updateClockFace(container, nextVer);
-    notifyGeometryChanged("dock-content");
+    setWidgetVariant(getActiveTheme().id, "clock", nextVer);
   });
 
   card.appendChild(switcher);
@@ -45,29 +42,9 @@ function renderClock(card, widgetId) {
 
 function updateClockFace(container, version) {
   container.innerHTML = "";
-  // Version-specific classes must be toggled off when switching styles; otherwise
-  // CSS + updateClockTime selectors (e.g. .nothing-watch-pro → HH:MM:SS) stick.
-  container.classList.toggle("gothic-clock-container", version === "gothic");
   container.classList.toggle("grid-second", version === "grid-second");
-  container.classList.toggle("nothing-watch-pro", version === "nothing-watch-pro");
   container.classList.toggle("gooey-clock-container", version === "gooey");
-  if (version === "gothic") {
-    container.innerHTML = `
-      <div class="gothic-clock">
-        <svg viewBox="0 0 190 170" aria-hidden="true">
-          <path class="gothic-clock-arch" d="M24 151V69C24 38 51 19 95 7C139 19 166 38 166 69V151" />
-          <path class="gothic-clock-arch inner" d="M34 147V72C34 47 56 31 95 19C134 31 156 47 156 72V147" />
-          <path class="gothic-clock-base" d="M18 151H172M35 158H155" />
-          <path class="gothic-clock-tracery" d="M24 69C43 67 57 57 64 39M166 69C147 67 133 57 126 39" />
-          <path class="gothic-clock-finial" d="M95 5L90 16L95 12L100 16Z" />
-          <path class="gothic-clock-divider" d="M55 105H78M112 105H135" />
-          <circle class="gothic-clock-gem" cx="95" cy="105" r="2.5" />
-        </svg>
-        <div class="clock-digital gothic-time">00:00</div>
-        <div class="gothic-date"></div>
-      </div>
-    `;
-  } else if (version === "digital") {
+  if (version === "digital") {
     container.innerHTML = `<div class="clock-digital">00:00</div>`;
   } else if (version === "gooey") {
     renderGooeyClock(container);
@@ -87,21 +64,6 @@ function updateClockFace(container, version) {
         <div class="hand second"></div>
       </div>
     `;
-  } else if (version === "analogue-dot") {
-     container.innerHTML = `
-      <div class="clock-analogue dot-style">
-        <div class="dot-digital-overlay clock-digital" style="font-size: 0.7rem; top: 38%;">00:00</div>
-        <div class="dot-red-accent"></div>
-        <div class="clock-center" style="width: 8px; height: 8px; background: rgba(var(--fg-rgb), 0.2); z-index: 10;"></div>
-        <div class="hand hour" style="width: 4px; height: 28%; background: rgba(var(--fg-rgb), 0.2); border-radius: 2px; z-index: 8;"></div>
-        <div class="hand minute" style="width: 2px; height: 38%; background: rgba(var(--fg-rgb), 0.33); border-radius: 1px; z-index: 7;"></div>
-        <div class="dot-stats-overlay" style="bottom: 22%;">
-          СБ 23<br>
-          156 ккал<br>
-          6 240 шагов
-        </div>
-      </div>
-    `;
   } else if (version === "minimal-lines") {
     container.innerHTML = `
       <div class="clock-analogue" style="border: none;">
@@ -114,16 +76,6 @@ function updateClockFace(container, version) {
       <div class="clock-digital" style="font-size: 2.5rem;">00:00</div>
       <div class="clock-analogue" style="position: absolute; border: 2px dashed rgba(var(--bg-elev-rgb), 0.1); width: 140px; height: 140px;">
         <div class="hand second" style="width: 4px; height: 8px; background: rgb(var(--fg-rgb)); bottom: 95%;"></div>
-      </div>
-    `;
-  } else if (version === "nothing-watch-pro") {
-     container.innerHTML = `
-      <div class="clock-analogue" style="background: rgb(var(--scrim-rgb)); border: 2px solid rgba(var(--bg-elev-rgb), 0.13);">
-        <div class="clock-digital" style="font-size: 1.2rem; position: absolute; top: 20%;">00:00:00</div>
-        <div class="hand hour" style="width: 3px; height: 20%; background: rgb(var(--fg-rgb));"></div>
-        <div class="hand minute" style="width: 3px; height: 30%; background: rgb(var(--fg-rgb));"></div>
-        <div class="dot-red-accent" style="top: 50%; right: 20%;"></div>
-        <div style="position: absolute; bottom: 15%; font-family: var(--font-accent); font-size: 0.6rem; color: var(--theme-accent);">CMF BY NOTHING</div>
       </div>
     `;
   } else if (version === "digital-vertical") {
@@ -194,10 +146,6 @@ function updateClockTime() {
     el.textContent = timeStr;
   });
 
-  document.querySelectorAll(".gothic-date").forEach(el => {
-    el.textContent = dateStr;
-  });
-
   document.querySelectorAll(".clock-digital-stacked").forEach(el => {
     el.querySelector(".hour").textContent = h.toString().padStart(2, '0');
     el.querySelector(".min").textContent = m.toString().padStart(2, '0');
@@ -223,13 +171,6 @@ function updateClockTime() {
     if (secondHand) secondHand.style.transform = `translateX(-50%) rotate(${s * 6}deg)`;
   });
 
-  document.querySelectorAll(".nothing-watch-pro").forEach(el => {
-    const digital = el.querySelector(".clock-digital");
-    if (digital) {
-      digital.textContent = `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    }
-  });
-
   // Analogue
   const hDeg = (h % 12) * 30 + m * 0.5;
   const mDeg = m * 6;
@@ -248,7 +189,7 @@ function updateClockTime() {
 // --- Expand / Collapse with Dashboard/Folder ---
 
 async function renderClockDashboard(body, widgetId) {
-  const version = config.positions[widgetId]?.version || "digital";
+  const version = getWidgetVariant("clock", widgetId) || "digital";
   const now = new Date();
   const days = ["В", "П", "В", "С", "Ч", "П", "С"];
   const currentDay = now.getDate();
@@ -295,6 +236,25 @@ async function renderClockDashboard(body, widgetId) {
   const container = body.querySelector(".dash-clock");
   updateClockFace(container, version);
 }
+
+function refreshClockVariants(event) {
+  if (event?.detail?.themeId && event.detail.themeId !== getActiveTheme().id) return;
+  if (event?.type === "unidtk-widget-variants-changed" && event.detail?.widgetId && event.detail.widgetId !== "clock") return;
+  let changed = false;
+  document.querySelectorAll(".clock-widget").forEach((card) => {
+    const version = getWidgetVariant("clock", card.dataset.id) || "digital";
+    card.querySelectorAll(".clock-container").forEach((container) => {
+      if (container.dataset.version === version) return;
+      container.dataset.version = version;
+      updateClockFace(container, version);
+      changed = true;
+    });
+  });
+  if (changed) notifyGeometryChanged("dock-content");
+}
+
+window.addEventListener("unidtk-theme-changed", refreshClockVariants);
+window.addEventListener("unidtk-widget-variants-changed", refreshClockVariants);
 
 // The parts of a face that are drawn, one by one. Gooey's date and SVG have
 // different dashboard sizes, and grid-second has two independently laid-out

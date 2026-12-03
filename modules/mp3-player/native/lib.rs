@@ -8,6 +8,7 @@ pub mod covers;
 pub mod graph;
 pub mod library;
 pub mod logic;
+mod menu_settings;
 pub mod settings;
 pub mod state;
 
@@ -34,7 +35,7 @@ pub static WIDGET: WidgetType = WidgetType {
     id: "mp3-player",
     events: &["audio-bands", "player-state", "sync-tasks", "ai-dj-progress", "ai-dj-model"],
     make,
-    settings: None,
+    settings: Some(menu_settings::make),
 };
 
 const ZONE_FLASH_MS: u64 = 120;
@@ -58,6 +59,13 @@ pub enum ZoneFlash {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerChrome {
+    Bare,
+    Card,
+    Disc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivePopup {
     Library,
     Settings,
@@ -71,6 +79,7 @@ pub struct Player {
     pub graph: GraphState,
     pub auto_shuffle: bool,
     pub ai_dj_pref: bool,
+    pub chrome: PlayerChrome,
     ai_dj_restored: bool,
     ai_dj_status_fetched: bool,
     pub popup: Option<ActivePopup>,
@@ -108,6 +117,7 @@ impl Player {
             graph: GraphState::new(),
             auto_shuffle: false,
             ai_dj_pref: false,
+            chrome: PlayerChrome::Bare,
             ai_dj_restored: false,
             ai_dj_status_fetched: false,
             popup: None,
@@ -486,6 +496,19 @@ impl Widget for Player {
         if let Some(ai_dj) = record.get("aiDj").and_then(Value::as_bool) {
             self.ai_dj_pref = ai_dj;
         }
+        self.chrome = match record["widgetVariant"].as_str() {
+            Some("disc") => PlayerChrome::Disc,
+            Some("card") => PlayerChrome::Card,
+            _ => PlayerChrome::Bare,
+        };
+    }
+
+    fn clear_chrome(&self) -> Option<bool> {
+        Some(self.chrome == PlayerChrome::Bare)
+    }
+
+    fn card_radius(&self, _theme: &unidtk_shell::widget::Theme, tile: Placement) -> Option<f32> {
+        (self.chrome == PlayerChrome::Disc).then(|| tile.w.min(tile.h) / 2.0)
     }
 
     fn on_connected(&mut self, act: &mut Act<'_>) {

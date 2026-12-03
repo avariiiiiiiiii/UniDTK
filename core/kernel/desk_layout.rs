@@ -167,9 +167,19 @@ pub fn snapshot(db: &crate::unidtk_db::UniDtkDatabase) -> Result<Value, String> 
 /// change is published.
 pub fn save(db: &crate::unidtk_db::UniDtkDatabase, config: &Value) -> Result<(), String> {
     let mut rev = lock_rev();
-    db.set_widget_config(config)?;
+    // The older page saves a whole layout. Variant bindings are independently
+    // merged by `widget_variant`; an old page snapshot must not erase them.
+    let config = db.update_widget_config(|stored| {
+        let mut next = config.clone();
+        if let Some(bindings) = stored.as_ref().and_then(|value| value.get("widgetVariants")).filter(|value| value.is_object()) {
+            let root = next.as_object_mut().ok_or("the layout is not an object")?;
+            root.insert("widgetVariants".into(), bindings.clone());
+        }
+        migrate(&mut next);
+        Ok(next)
+    })?;
     let rev = bump(&mut rev);
-    publish(config, rev);
+    publish(&config, rev);
     Ok(())
 }
 
@@ -177,7 +187,11 @@ pub fn save(db: &crate::unidtk_db::UniDtkDatabase, config: &Value) -> Result<(),
 /// answer with the widget's record as stored.
 pub fn set_position(db: &crate::unidtk_db::UniDtkDatabase, patch: &PositionPatch) -> Result<Value, String> {
     let mut rev = lock_rev();
-    let merged = db.update_widget_config(|stored| merge_position(stored, patch))?;
+    let merged = db.update_widget_config(|stored| {
+        let mut merged = merge_position(stored, patch)?;
+        migrate(&mut merged);
+        Ok(merged)
+    })?;
     let rev = bump(&mut rev);
     publish(&merged, rev);
     Ok(json!({ "ok": true, "rev": rev, "position": merged["positions"][patch.id.as_str()] }))
@@ -189,8 +203,9 @@ pub fn set_position(db: &crate::unidtk_db::UniDtkDatabase, patch: &PositionPatch
 /// `yt-music`, the satellites it used to have, and the one-time move of the VPN panel into
 /// the clock. True when something changed.
 pub fn migrate(config: &mut Value) -> bool {
+    let variants_changed = unidtk_api::widget_variants::migrate(config, crate::module_table::modules());
     let Some(root) = config.as_object_mut() else { return false };
-    let mut changed = false;
+    let mut changed = variants_changed;
     if let Some(positions) = root.get_mut("positions").and_then(Value::as_object_mut) {
         if let Some(old) = positions.remove("yt-music") {
             positions.entry("mp3-player").or_insert(old);
@@ -407,12 +422,47 @@ fn apply_op(root: &mut Map<String, Value>, op: &Map<String, Value>) -> Result<()
             }
             _ => return Err("arrange_side requires side: left or right".into()),
         },
+        "widget_variant" => {
+            let theme = widget_id(op.get("theme"), kind)?;
+            let module = widget_id(op.get("id"), kind)?;
+            let choice = widget_id(op.get("variant"), kind)?;
+            let meta = crate::module_table::modules().iter().find(|m| m.id == module)
+                .ok_or_else(|| format!("unknown widget '{module}'"))?;
+            if !unidtk_api::widget_variants::options(&meta.meta).iter().any(|(id, _)| *id == choice) {
+                return Err(format!("unknown variant '{choice}' for '{module}'"));
+            }
+            let bindings = object_entry(root, "widgetVariants", json!({}))?.as_object_mut().expect("checked");
+            let row = bindings.entry(theme).or_insert_with(|| json!({}));
+            let row = row.as_object_mut().ok_or("theme variant bindings have the wrong shape")?;
+            row.insert(module, json!(choice));
+            bounded(&Value::Object(bindings.clone()), "widget variants")?;
+        }
+        "widget_variants_remove_theme" => {
+            let theme = widget_id(op.get("theme"), kind)?;
+            if let Some(bindings) = root.get_mut("widgetVariants").and_then(Value::as_object_mut) {
+                bindings.remove(&theme);
+            }
+        }
         "theme" => {
             // The host sends the theme it normalized (`normalizeTheme`); the kernel keeps it
             // as a record and only bounds it.
             let theme = op.get("theme").filter(|t| t.is_object()).ok_or("theme requires an object")?;
             bounded(theme, "the theme")?;
             root.insert("theme".into(), theme.clone());
+        }
+        "theme_overrides" => {
+            let id = widget_id(op.get("id"), kind)?;
+            let overrides = object_entry(root, "themeOverrides", json!({}))?.as_object_mut().expect("checked");
+            match op.get("value") {
+                Some(value) if value.is_object() => {
+                    bounded(value, "the theme overrides")?;
+                    overrides.insert(id, value.clone());
+                }
+                Some(Value::Null) | None => {
+                    overrides.remove(&id);
+                }
+                Some(_) => return Err("theme_overrides value must be an object or null".into()),
+            }
         }
         "color_overrides" => {
             let id = widget_id(op.get("id"), kind)?;
@@ -594,6 +644,14 @@ mod tests {
         assert_eq!(merged["positions"]["vpn-2"], json!({ "x": 5, "y": 6 }));
         assert_eq!((merged["arrangeSide"].as_str(), &merged["theme"]), (Some("left"), &json!({ "id": "sea-glass" })));
         assert_eq!(merged["colorOverrides"]["sea-glass"]["accent"], "#e6cf94");
+        let with_ov = apply_ops(Some(merged), &ops(json!([
+            { "op": "theme_overrides", "id": "nothing-dark", "value": { "blur": 24, "glassGrain": 0.2 } },
+        ]))).unwrap();
+        assert_eq!(with_ov["themeOverrides"]["nothing-dark"]["blur"], 24);
+        let cleared = apply_ops(Some(with_ov), &ops(json!([
+            { "op": "theme_overrides", "id": "nothing-dark", "value": null },
+        ]))).unwrap();
+        assert!(cleared["themeOverrides"].get("nothing-dark").is_none());
     }
 
     #[test]
@@ -685,6 +743,36 @@ mod tests {
         ] {
             assert!(apply_ops(Some(json!({ "positions": {} })), &ops(refused.clone())).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn variant_bindings_are_validated_and_merged_without_touching_the_layout() {
+        let original = json!({ "positions": { "clock": { "x": 12, "version": "rings" } }, "theme": { "id": "nothing-dark", "material": "flat" } });
+        let merged = apply_ops(Some(original.clone()), &ops(json!([
+            { "op": "widget_variant", "theme": "nothing-dark", "id": "clock", "variant": "gooey" },
+            { "op": "widget_variant", "theme": "sea-glass", "id": "glyph-bar", "variant": "classic" }
+        ]))).unwrap();
+        assert_eq!(merged["positions"], original["positions"]);
+        assert_eq!(merged["widgetVariants"]["nothing-dark"]["clock"], "gooey");
+        assert_eq!(merged["widgetVariants"]["sea-glass"]["glyph-bar"], "classic");
+        assert!(apply_ops(Some(merged.clone()), &ops(json!([{ "op": "widget_variant", "theme": "sea-glass", "id": "clock", "variant": "unknown" }]))).is_err());
+        let removed = apply_ops(Some(merged), &ops(json!([{ "op": "widget_variants_remove_theme", "theme": "sea-glass" }]))).unwrap();
+        assert!(removed["widgetVariants"].get("sea-glass").is_none());
+        assert_eq!(removed["widgetVariants"]["nothing-dark"]["clock"], "gooey");
+    }
+
+    #[test]
+    fn an_old_whole_layout_save_cannot_erase_a_new_variant_binding() {
+        let dir = std::env::temp_dir().join(format!("test_variant_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::unidtk_db::UniDtkDatabase::open(dir.join("layout.redb")).unwrap();
+        let old = json!({ "positions": { "clock": { "x": 1 } } });
+        save(&db, &old).unwrap();
+        apply(&db, &args(json!({ "ops": [{ "op": "widget_variant", "theme": "nothing-dark", "id": "clock", "variant": "gooey" }] }))).unwrap();
+        save(&db, &old).unwrap();
+        assert_eq!(snapshot(&db).unwrap()["config"]["widgetVariants"]["nothing-dark"]["clock"], "gooey");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

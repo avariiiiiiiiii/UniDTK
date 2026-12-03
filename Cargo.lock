@@ -7317,6 +7317,7 @@ dependencies = [
  "unidtk-mod-vpn",
  "unidtk-native-clock",
  "unidtk-native-glyph-bar",
+ "unidtk-native-micrographics",
  "unidtk-native-mp3-player",
  "unidtk-native-vpn",
  "unidtk-shell",
@@ -7435,6 +7436,18 @@ version = "0.1.0"
 dependencies = [
  "rune",
  "serde_json",
+ "unidtk-shell",
+]
+
+[[package]]
+name = "unidtk-native-micrographics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rune",
+ "serde",
+ "serde_json",
+ "unidtk-mod-micrographics",
  "unidtk-shell",
 ]
 

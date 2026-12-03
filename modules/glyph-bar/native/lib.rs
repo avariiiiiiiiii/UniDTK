@@ -12,19 +12,20 @@ use rune::el::{el, Drag, El, Phase};
 use rune::{Color, Shadow};
 use serde_json::{json, Value};
 use unidtk_shell::theme::{derived, oklch_in_gamut, oklch_of};
-use unidtk_shell::widget::{Act, Init, Material, Theme, View, Widget, WidgetType};
+use unidtk_shell::widget::{Act, Edge, Init, Placement, Theme, View, Widget, WidgetType};
 
 pub static WIDGET: WidgetType = WidgetType { id: "glyph-bar", events: &["system-volume"], make, settings: None };
 
-fn make(_: &Init<'_>) -> Box<dyn Widget> {
+fn make(init: &Init<'_>) -> Box<dyn Widget> {
     // Before the first read the page shows `{ level: 0, muted: false }`: an empty bar.
-    Box::new(GlyphBar { volume: Volume { level: 0, muted: false }, grab: None })
+    Box::new(GlyphBar { volume: Volume { level: 0, muted: false }, grab: None, slider: init.record["widgetVariant"] == "jelly" })
 }
 
 struct GlyphBar {
     volume: Volume,
     /// The LED the running gesture is on, and whether it has moved off the one it began on.
     grab: Option<(usize, bool)>,
+    slider: bool,
 }
 
 fn volume_of(value: &Value) -> Option<Volume> {
@@ -96,31 +97,27 @@ fn coral(theme: &Theme) -> Color {
     theme.tint("glyph-bar:palette", "none", "coral")
 }
 
-/// `rgba(255, 72, 58, 1)`, the lit red LED.
-const RED: Color = Color { r: 1.0, g: 72.0 / 255.0, b: 58.0 / 255.0, a: 1.0 };
-
-fn flat_led(theme: &Theme, index: usize, lit: usize, muted: bool, side: f32) -> El {
+fn flat_led(theme: &Theme, ink: Color, index: usize, lit: usize, muted: bool, side: f32) -> El {
     let on = index < lit;
-    let white = Color::WHITE;
     let led = el().w(side).h(side).radius(2.0).label(format!("Громкость {}%", level_label(index)));
     if index == 0 {
-        // `.gb-seg.red`, `.red.on` and `.red.muted-only`.
+        // `.gb-seg.red`, `.red.on` and `.red.muted-only`: driven by `status_error`.
         if on || muted {
             return led
-                .fill(RED)
+                .fill(theme.status_error)
                 .box_shadow(shadow(0.0, 0.0, 5.0, 0.0, theme.status_error.alpha(0.85), false))
                 .box_shadow(shadow(0.0, 0.0, 12.0, 0.0, theme.status_error.alpha(0.45), false));
         }
-        return led.fill(theme.status_error.alpha(0.42)).box_shadow(shadow(0.0, 0.0, 0.0, 1.0, Color { r: 1.0, g: 90.0 / 255.0, b: 80.0 / 255.0, a: 0.25 }, true));
+        return led.fill(theme.status_error.alpha(0.42)).box_shadow(shadow(0.0, 0.0, 0.0, 1.0, theme.status_error.alpha(0.25), true));
     }
     if on {
         return led
-            .fill(theme.bg_elevated.alpha(0.98))
-            .box_shadow(shadow(0.0, 0.0, 5.0, 0.0, white.alpha(0.7), false))
-            .box_shadow(shadow(0.0, 0.0, 12.0, 0.0, white.alpha(0.35), false))
-            .box_shadow(shadow(0.0, 0.0, 0.0, 1.0, white.alpha(0.35), true));
+            .fill(ink.alpha(0.98))
+            .box_shadow(shadow(0.0, 0.0, 5.0, 0.0, ink.alpha(0.55), false))
+            .box_shadow(shadow(0.0, 0.0, 12.0, 0.0, ink.alpha(0.28), false))
+            .box_shadow(shadow(0.0, 0.0, 0.0, 1.0, ink.alpha(0.35), true));
     }
-    led.fill(theme.bg_elevated.alpha(0.28)).box_shadow(shadow(0.0, 0.0, 0.0, 1.0, white.alpha(0.12), true))
+    led.fill(ink.alpha(0.24)).box_shadow(shadow(0.0, 0.0, 0.0, 1.0, ink.alpha(0.12), true))
 }
 
 /// The label's percent: 0 for the red LED, else `(i + 1) * 10`.
@@ -156,6 +153,17 @@ fn jelly_bead(theme: &Theme, index: usize, lit: usize, muted: bool, side: f32) -
 }
 
 impl Widget for GlyphBar {
+    fn sync(&mut self, record: &Value) { self.slider = record["widgetVariant"] == "jelly"; }
+
+    fn clear_chrome(&self) -> Option<bool> { Some(!self.slider) }
+
+    fn normalize_size(&self, size: (f32, f32), canvas: (f32, f32)) -> Option<(f32, f32)> {
+        Some(logic::normalize_size(size.0, size.1, canvas.1))
+    }
+
+    fn resize(&self, start: Placement, edge: Edge, delta: (f32, f32), symmetric: bool, canvas: (f32, f32)) -> Option<Placement> {
+        Some(logic::resize_bar(start, edge, delta, symmetric, canvas))
+    }
     fn on_event(&mut self, name: &str, payload: &Value, _snapshot: bool, act: &mut Act<'_>) {
         if name == "system-volume" {
             if let Some(volume) = volume_of(payload).filter(|volume| *volume != self.volume) {
@@ -174,6 +182,10 @@ impl Widget for GlyphBar {
         true
     }
 
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["system-volume"]
+    }
+
     fn content(&self, v: &View<'_>) -> Option<El> {
         let theme = v.theme;
         let side = logic::side_for_width(v.tile.w);
@@ -187,36 +199,49 @@ impl Widget for GlyphBar {
             strip = strip.on_drag(v.on_drag::<GlyphBar>(|bar, drag, act| bar.gesture(drag, act)));
         }
 
-        let jelly = theme.material == Material::Jelly;
-        if jelly {
-            // The groove (`.gb-container::before`) and the level fill (`::after`).
+        let slider = self.slider;
+        let surface = theme.card_fill_color(v.tint);
+        let light_card = oklch_of(surface).0 >= 0.55;
+        if slider {
+            // The groove (`.gb-container::before`) and the level fill (`::after`):
+            // darker tint on light pastel cards, luminous/accent fill on dark cards.
             let (left, width) = (w * 0.22, w * 0.56);
+            let groove = if light_card {
+                derived(surface, -0.08, 1.0, 0.0, 0.45)
+            } else {
+                v.ink.alpha(0.16)
+            };
             strip = strip.child(
                 el().absolute(left, 0.0).size(width, h).radius(width / 2.0)
-                    .fill(derived(v.tint, -0.08, 1.0, 0.0, 0.45))
-                    .box_shadow(shadow(0.0, 1.0, 2.0, 0.0, theme.fg.alpha(0.14), true)),
+                    .fill(groove)
+                    .box_shadow(shadow(0.0, 1.0, 2.0, 0.0, v.ink.alpha(0.14), true)),
             );
             let fill_h = (lit as f32 * (h + GAP) / SEGMENTS as f32 - GAP).max(0.0);
+            let (fill_top, fill_bot) = if light_card {
+                (derived(surface, -0.26, 1.9, 0.0, 1.0), derived(surface, -0.14, 1.6, 0.0, 1.0))
+            } else {
+                (theme.accent, theme.accent.alpha(0.72))
+            };
             strip = strip.child(
                 el().absolute(left, h - fill_h).size(width, fill_h).radius(width / 2.0)
-                    .linear_gradient(0.0, [(0.0, derived(v.tint, -0.26, 1.9, 0.0, 1.0)), (1.0, derived(v.tint, -0.14, 1.6, 0.0, 1.0))]),
+                    .linear_gradient(0.0, [(0.0, fill_top), (1.0, fill_bot)]),
             );
         }
         for index in 0..SEGMENTS {
             let y = h - bottom_gap - (index as f32 + 1.0) * side - index as f32 * GAP;
-            let led = if jelly { jelly_bead(theme, index, lit, muted, side) } else { flat_led(theme, index, lit, muted, side) };
+            let led = if slider { jelly_bead(theme, index, lit, muted, side) } else { flat_led(theme, v.ink, index, lit, muted, side) };
             strip = strip.child(led.absolute((w - side) / 2.0, y));
         }
-        if jelly {
+        if slider {
             // `.gb-knob`: one light bead on the top lit LED; hidden (small and clear) at no level.
             let size = side * 0.72;
             let has_level = !muted && lit > 0;
-            let (_, c, hue) = oklch_of(v.tint);
+            let (_, c, hue) = oklch_of(surface);
             let rim = oklch_in_gamut(0.92, c * 0.5, hue, 1.0);
             let bottom = lit as f32 * (side + GAP) - GAP - side * 0.86;
             let mut knob = el().absolute((w - size) / 2.0, h - bottom - size).size(size, size).radius(size / 2.0)
                 .radial_gradient([0.35, 0.25], [0.8 * size, 0.7 * size], [(0.0, Color::WHITE), (0.6, Color::WHITE.alpha(0.86)), (1.0, rim)])
-                .box_shadow(shadow(0.0, 1.0, 3.0, 0.0, derived(v.tint, -0.4, 1.0, 0.0, 0.45), false))
+                .box_shadow(shadow(0.0, 1.0, 3.0, 0.0, derived(surface, -0.4, 1.0, 0.0, 0.45), false))
                 .opacity(if has_level { 1.0 } else { 0.0 })
                 .scale(if has_level { 1.0 } else { 0.4 });
             // `:not(:has(+ .gb-seg.on)) ~ .gb-knob`: a coral rim while the top lit LED is the red one.
@@ -243,5 +268,15 @@ mod tests {
     #[test]
     fn aria_labels_name_the_level_each_led_sets() {
         assert_eq!((level_label(0), level_label(1), level_label(9)), (0, 20, 100));
+    }
+
+    #[test]
+    fn widget_contract_normalizes_and_resizes_glyph_bar() {
+        let widget = make(&Init { id: "glyph-bar", record: &json!({ "widgetVariant": "classic" }) });
+        assert_eq!(widget.normalize_size((283.0, 745.0), (1224.0, 664.0)), Some((56.0, 587.0)));
+        let resized = widget
+            .resize(Placement { x: 900.0, y: 100.0, w: 56.0, h: 587.0 }, Edge::Bottom, (0.0, -300.0), false, (1224.0, 664.0))
+            .expect("glyph-bar handles its own resize");
+        assert_eq!((resized.w, resized.h), (26.0, 287.0));
     }
 }

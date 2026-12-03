@@ -202,7 +202,7 @@ The layout runs in `widget.js` on the browser side. It gets three inputs: the pa
 
 `settingsFor()` in `widget.js` clamps the scale to 0.55 through 3, falls back to the `mechanical` style, and drops the obsolete width and height keys. The three styles (`mechanical`, `outline`, `symbols`) change only the wording and the preferred width of the block, which is 430, 340, or 290 px times the scale. A cell's font is not shrunk to fit, so a crowded screen shows more rows and not smaller type.
 
-The `pills` layout draws one tinted pill behind each run of a group. It is used only when the document has `data-material="jelly"` and `data-mg-layout="pills"`, which the theme engine writes from the theme's `mgLayout` field; the choice in the Look menu is stored in the theme, not in the card.
+The `pills` layout draws one tinted pill behind each run of a group whenever the document has `data-mg-layout="pills"` (the three backdrop modes are `bare`, `panel`, and `pills`, written by the theme engine from the theme's `mgLayout` field; the choice in the Look menu is stored in the theme, not in the card).
 
 Cells are reused, not rebuilt. `paintCell` changes only the text, the kind, and the glyph of an existing node, and the layout reads the measured sizes in one batch before it writes positions. A relayout keeps the DOM nodes and the scroll position.
 

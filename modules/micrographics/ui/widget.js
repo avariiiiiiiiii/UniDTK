@@ -100,12 +100,9 @@ function settingsFor(id, preview) {
   return pos;
 }
 
-// Jelly material with mgLayout "pills": every group run gets its own tinted
-// pill. Read from <html> attributes written by the theme engine.
-const pillsEnabled = () => {
-  const ds = document.documentElement.dataset;
-  return ds.material === "jelly" && ds.mgLayout === "pills";
-};
+// mgLayout "pills": every group run gets its own tinted pill, independent of
+// cardColorMode (read from <html> attributes written by the theme engine).
+const pillsEnabled = () => document.documentElement.dataset.mgLayout === "pills";
 
 /** One pill per contiguous run of a group within a row (a group that wraps
  *  to the next row gets a second pill instead of covering its neighbours). */

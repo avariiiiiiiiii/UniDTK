@@ -35,7 +35,7 @@ Nothing else is needed at run time. There are no script wrappers, no Node.js, an
 
 ## 1.2 Where the binaries live
 
-`udtk` finds the application by looking **next to itself**. The function `install_dir()` in [core/api/src/paths.rs](../../core/api/src/paths.rs) returns the directory of the running executable. In a shipped install that is `C:\Program Files\UniDTK`, where `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, and `sing-box.exe` sit together. In a development run it is `target\release` of the checkout.
+`udtk` finds the application by looking **next to itself**. The function `install_dir()` in [core/api/src/paths.rs](../../core/api/src/paths.rs) returns the directory of the running executable. In a shipped install that is `C:\Program Files\UniDTK`, where `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, and `unidtk-vpn-core.exe` sit together. In a development run it is `target\release` of the checkout.
 
 Two commands use a different, fixed location on purpose. `udtk path` and `udtk tasks register` always point at `C:\Program Files\UniDTK`, even when the CLI runs from a checkout, so that a development build never registers itself in the PATH or in Task Scheduler. Section 12 explains this.
 

@@ -289,5 +289,5 @@ body.edit-mode .version-switcher {
 }
 
 
-/* Jelly material: ink digits need no glow on a light pebble. */
-:root[data-material="jelly"] .clock-digital { text-shadow: none; }
+/* Light surface: dark ink digits need no glow on a light card. */
+:root[data-surface-tone="light"] .clock-digital { text-shadow: none; }

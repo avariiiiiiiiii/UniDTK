@@ -15,7 +15,7 @@ use crate::card::BODY_W;
 use crate::desk::{Layout, Placement};
 use crate::menu::{self, MenuHost};
 use crate::shell::Host;
-use crate::theme::{Material, Theme};
+use crate::theme::Theme;
 
 /// `DRAG_START_PX`: a press that moves this far is a drag, not a click.
 const DRAG_START: f32 = 6.0;
@@ -38,11 +38,8 @@ pub struct Card {
     pub folder: bool,
     /// `"chrome": "bare"`: no header, the widget draws the whole card (`.no-header`).
     pub bare: bool,
-    /// `"radius": "strip"`: a full pill under jelly.
+    /// `"radius": "strip"`: wears `radiusStrip`.
     pub strip: bool,
-    /// `"flatChrome": "none"`: under the flat material the card paints nothing of its own (the page's
-    /// `.glyph-bar-widget` is transparent with no border, shadow or blur), only its content shows.
-    pub clear_flat: bool,
     /// The module's first tint: its id, role and default palette key.
     pub tint: (String, String, String),
 }
@@ -150,7 +147,6 @@ pub fn desk(layout: &Layout, folders: &[Value], disabled: &HashSet<String>, draw
                 folder: false,
                 bare: meta["chrome"] == "bare",
                 strip: meta["radius"] == "strip",
-                clear_flat: meta["flatChrome"] == "none",
                 tint: (field("id", &module.id), field("role", "calm"), field("default", "lilac")),
             });
         }
@@ -171,7 +167,6 @@ pub fn desk(layout: &Layout, folders: &[Value], disabled: &HashSet<String>, draw
             folder: true,
             bare: false,
             strip: false,
-            clear_flat: false,
             tint: ("folder".into(), "folder".into(), "mint".into()),
         });
     }
@@ -419,7 +414,7 @@ fn move_item(state: &mut Host, folder: &str, from: usize, to: usize) {
 /// The opened folder's grid (`renderFolderBody`): its shortcuts, then "+". `origin` is where
 /// the grid sits in the window, for the menus it opens and the drop it finds under a drag.
 pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin: (f32, f32)) -> El {
-    let jelly_open = theme.material == Material::Jelly;
+    let light_open = theme.is_light_surface();
     let rows = grid_rows(theme, &card.items);
     let cw = column_width();
     let folder_id = card.widget_type.clone();
@@ -456,7 +451,7 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
                     .on_submit(|state: &mut Host, _tx: &mut Tx| finish_rename(state, true))),
             None => el().w(68.0).child(
                 text(name.clone()).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2)
-                    .color(if missing { theme.status_warn } else if jelly_open { ink.alpha(0.85) } else { ink.alpha(0.45) }),
+                    .color(if missing { theme.status_warn } else if light_open { ink.alpha(0.85) } else { ink.alpha(0.45) }),
             ),
         };
         let dragging = state.shortcut_drag.filter(|d| d.index == index && d.moved && state.open.as_deref() == Some(card.id.as_str()));
@@ -541,7 +536,7 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
                     .fill(theme.bg_elevated.alpha(0.05)).border(1.0, theme.bg_elevated.alpha(0.06)).border_dash(3.0, 3.0)
                     .child(el().size(20.0, 20.0).shape(crate::controls::glyph(&plus, ink.alpha(0.6), 2.0))),
             )
-            .child(el().w(68.0).child(text(if card.items.is_empty() { "Добавить ярлык" } else { "Добавить" }).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2).color(ink.alpha(if jelly_open { 0.85 } else { 0.45 }))))
+            .child(el().w(68.0).child(text(if card.items.is_empty() { "Добавить ярлык" } else { "Добавить" }).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2).color(ink.alpha(if light_open { 0.85 } else { 0.45 }))))
             .on_press_tx(move |state: &mut Host, _tx: &mut Tx| {
                 finish_rename(state, true);
                 state.folder_menu = Some(FolderMenu {
@@ -576,7 +571,7 @@ pub fn folder_menu(state: &Host, theme: &Theme, canvas: (f32, f32)) -> Option<El
     let x = open.at.0.min(canvas.0 - width - 4.0).max(4.0);
     let y = open.at.1.min(canvas.1 - height - 4.0).max(4.0);
     let mut list = col().key("hit:folder-menu").label("Меню ярлыка").on_press(|_: &mut Host| {}).absolute(x, y).w(width).padding(4.0).radius(theme.radius_card)
-        .fill(theme.surface.alpha(0.98)).border(1.0, theme.bg_elevated.alpha(0.14)).border_layout().shadow(12.0, 36.0, Color::BLACK.alpha(0.35));
+        .fill(theme.panel_surface_color().alpha(0.98)).border(1.0, theme.bg_elevated.alpha(0.14)).border_layout().shadow(12.0, 36.0, theme.scrim.alpha(0.35));
     for (index, action) in open.actions.iter().enumerate() {
         let danger = matches!(action, FolderAction::Remove(_));
         let (folder, action_run) = (open.folder.clone(), action.clone());

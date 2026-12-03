@@ -61,11 +61,11 @@ export const BUILTIN_PRESETS = Object.freeze([
 ]);
 ```
 
-The first preset, Nothing Classic, is the default. The second, Sea Glass, uses a pastel palette and the `jelly` material. The header of `theme.js` lists the schema fields: colors as hex values or as `"r, g, b"` channels, the glass opacity and blur, the radii, the fonts, the palette slots, the `tintMap`, and the widget `sizes`.
+The first preset, Nothing Classic, is the default. The second, Sea Glass, uses a pastel palette (`cardColorMode: "palette"`) with grain, bevel depth, and sheen. Every theme is composed from elementary orthogonal fields rather than a monolithic material preset; the header of `theme.js` lists the schema v5 fields: colors as hex values or as `"r, g, b"` channels, `cardColorMode`, `borderOpacity`, surface optics (`glassOpacity`, `blur`, `glassGrain`, `glassSheen`, `glassRim`, `glassDepth`, `glassShadow`, `shadowOffset`, `surfaceTint`), radii, fonts, palette slots, `tintMap`, and widget `sizes`.
 
 A preset changes appearance only. The header states the rule: positions are user data and never belong to a theme, and sizes are only defaults. When the preset changes, `migrateSizesToPreset()` moves a widget to the new default size only where the widget still has the old preset's size. A size the user changed is kept, and positions are never modified.
 
-Note: the schema version is stored with every record. A preset saved under an older schema is upgraded when it is read. Its `migrated` flag tells `applyTheme()` to write the healed record back once.
+Note: the schema version is stored with every record. A built-in preset saved under schema v3 or earlier is upgraded to the new built-in style when read (`migrated: true` tells `applyTheme()` to heal it once), while v4 records migrate losslessly to v5 by translating `material` into `cardColorMode` and `borderOpacity`.
 
 ## From a record to the page: applyTheme()
 
@@ -73,7 +73,7 @@ Every change of theme goes through one function, `applyTheme(theme, opts)`. Its 
 
 1. It normalizes the record onto the full schema. The built-in defaults are the base, so a partial record never inherits fields of the previously active theme. The invariant is stated in the header of `theme.js`.
 2. It computes the token map with `computeThemeVars()`, and writes only the properties whose value changed since the last call, using the `lastApplied` cache.
-3. It writes the structural attributes, `data-theme`, `data-material`, `data-mg-layout`, and `data-avatar-color`, with `computeThemeAttrs()`. CSS branches on these attributes, so the Classic rules are not touched when the Sea Glass rules are added.
+3. It writes the structural attributes, `data-theme`, `data-card-coloring`, `data-surface-tone`, `data-grain`, `data-mg-layout`, and `data-avatar-color`, with `computeThemeAttrs()`. CSS branches on these orthogonal axes so every optical slider works in every theme.
 4. It calls `setMotionScale()` and `setMotionProfile()` from `motion.js`. Timing is owned by motion, so the theme only passes the user's values on.
 5. It writes the cache to `localStorage` unless `skipStorage` is set.
 6. If any token changed, it dispatches `unidtk-theme-changed`.
@@ -83,7 +83,7 @@ Warning: step 2 is why a theme change is cheap, and it is also a trap. Only chan
 
 ## Live changes while a slider moves
 
-A slider in the settings sheet changes one token many times a second. Writing the database on each move would be slow, so `theme.js` splits the work in two. `setLiveToken(field, value)` updates the in-memory theme and queues the field in `pendingFields`. It schedules one `requestAnimationFrame` callback, and that callback writes the tokens for every queued field in one batch. When the drag ends, `commitLiveChange()` stores the colors, calls `applyTheme(currentTheme, { persist: true })`, and so writes once.
+A slider in the settings sheet changes one token many times a second. Writing the database on each move would be slow, so `theme.js` splits the work in two. `setLiveToken(field, value)` updates the in-memory theme and queues the field in `pendingFields`. It schedules one `requestAnimationFrame` callback, and that callback writes the tokens for every queued field in one batch. When the drag ends, `commitLiveChange()` auto-saves the normalized record into `customPresets` (for custom themes) or `themeOverrides` (for built-ins), calls `applyTheme(normalized, { persist: true })`, and writes once.
 
 The consequence is that drag frames never reach storage. The comment on `committedTheme` states it: the last applied theme is kept apart from the uncommitted drag values, "and those must never reach storage through an unrelated config save".
 

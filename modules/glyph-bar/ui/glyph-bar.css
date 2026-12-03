@@ -97,13 +97,20 @@
 }
 
 
-/* Jelly material (schema v4): the bar reads as one jelly slider. The card is
-   the pill (styles.css); the container draws the groove and the level fill
+/* Slider variant: the card is a pill and the container draws the groove and fill
    (--gb-lit / --gb-gap come from widget.js), so there are no seams between
    LEDs. Buttons keep their full square hit area — beads are ::before. */
-:root[data-material="jelly"] .glyph-bar-widget .gb-container { position: relative; isolation: isolate; }
-:root[data-material="jelly"] .glyph-bar-widget .gb-container::before,
-:root[data-material="jelly"] .glyph-bar-widget .gb-container::after {
+.widget-card.glyph-bar-widget[data-variant="jelly"] {
+  --card-tint: var(--own-tint, var(--tint-folder));
+  --fg-rgb: var(--own-ink, var(--ink-tint-folder));
+  background-color: rgb(from var(--card-tint) r g b / var(--theme-glass-opacity)) !important;
+  background-image: var(--jelly-sheen, none), var(--jelly-depth, none) !important;
+  box-shadow: var(--jelly-shadow, 0 1px 3px oklch(from var(--card-tint) calc(l * 0.5) c h / 0.3)) !important;
+  border-radius: var(--theme-radius-strip);
+}
+.glyph-bar-widget[data-variant="jelly"] .gb-container { position: relative; isolation: isolate; }
+.glyph-bar-widget[data-variant="jelly"] .gb-container::before,
+.glyph-bar-widget[data-variant="jelly"] .gb-container::after {
   content: "";
   position: absolute;
   left: 22%;
@@ -112,27 +119,27 @@
   border-radius: var(--r-full);
   z-index: -1;
 }
-:root[data-material="jelly"] .glyph-bar-widget .gb-container::before {
+.glyph-bar-widget[data-variant="jelly"] .gb-container::before {
   top: 0;
   background: oklch(from var(--card-tint) calc(l - 0.08) c h / 0.45);
   box-shadow: inset 0 1px 2px rgba(var(--fg-rgb), 0.14);
 }
-:root[data-material="jelly"] .glyph-bar-widget .gb-container::after {
+.glyph-bar-widget[data-variant="jelly"] .gb-container::after {
   height: max(0px, calc(var(--gb-lit, 0) * (100% + var(--gb-gap, 0px)) / 10 - var(--gb-gap, 0px)));
   transition: height var(--dur-transient) var(--ease-spring);
   background: linear-gradient(0deg, oklch(from var(--card-tint) calc(l - 0.26) calc(c * 1.9) h), oklch(from var(--card-tint) calc(l - 0.14) calc(c * 1.6) h));
 }
-:root[data-material="jelly"] .gb-seg,
-:root[data-material="jelly"] .gb-seg.on,
-:root[data-material="jelly"] .gb-seg.red,
-:root[data-material="jelly"] .gb-seg.red.on,
-:root[data-material="jelly"] .gb-seg.red.muted-only {
+.glyph-bar-widget[data-variant="jelly"] .gb-seg,
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.on,
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red,
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red.on,
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red.muted-only {
   position: relative;
   background: none;
   box-shadow: none;
   transform: none;
 }
-:root[data-material="jelly"] .gb-seg::before {
+.glyph-bar-widget[data-variant="jelly"] .gb-seg::before {
   content: "";
   position: absolute;
   inset: 38%;
@@ -140,11 +147,11 @@
   background: rgba(var(--fg-rgb), 0.18);
   transition: transform var(--dur-hover) var(--ease-standard);
 }
-:root[data-material="jelly"] .gb-seg.on::before { background: rgba(var(--jelly-hi-rgb), 0.5); }
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.on::before { background: rgba(var(--jelly-hi-rgb), 0.5); }
 /* Knob: one light convex bead that slides with the fill (widget.js sets
    --gb-side/--gb-lit/--gb-gap); centred on the topmost lit LED. */
 .gb-knob { display: none; }
-:root[data-material="jelly"] .glyph-bar-widget .gb-knob {
+.glyph-bar-widget[data-variant="jelly"] .gb-knob {
   display: block;
   position: absolute;
   left: 50%;
@@ -161,16 +168,16 @@
               transform var(--dur-transient) var(--ease-spring),
               opacity var(--dur-hover) var(--ease-standard);
 }
-:root[data-material="jelly"] .glyph-bar-widget.gb-has-level .gb-knob { opacity: 1; transform: translateX(-50%) scale(1); }
-:root[data-material="jelly"] .glyph-bar-widget .gb-container:active .gb-knob { transform: translateX(-50%) scale(1.12); }
-:root[data-material="jelly"] .gb-seg:hover::before { transform: scale(1.18); }
+.glyph-bar-widget[data-variant="jelly"].gb-has-level .gb-knob { opacity: 1; transform: translateX(-50%) scale(1); }
+.glyph-bar-widget[data-variant="jelly"] .gb-container:active .gb-knob { transform: translateX(-50%) scale(1.12); }
+.glyph-bar-widget[data-variant="jelly"] .gb-seg:hover::before { transform: scale(1.18); }
 /* Mute LED: a coral pebble; at 10% volume the knob sits on it with a coral rim. */
-:root[data-material="jelly"] .gb-seg.red::before { background: rgb(from var(--palette-coral) r g b / 0.6); }
-:root[data-material="jelly"] .gb-seg.red.muted-only::before {
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red::before { background: rgb(from var(--palette-coral) r g b / 0.6); }
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red.muted-only::before {
   inset: 16%;
   background:
     radial-gradient(90% 70% at 30% 20%, rgba(var(--jelly-hi-rgb), 0.7), rgba(var(--jelly-hi-rgb), 0) 60%),
     linear-gradient(160deg, var(--palette-coral), oklch(from var(--palette-coral) calc(l - 0.12) calc(c * 1.3) h));
   box-shadow: 0 2px 5px oklch(from var(--palette-coral) calc(l - 0.3) c h / 0.45);
 }
-:root[data-material="jelly"] .glyph-bar-widget .gb-seg.red.on:not(:has(+ .gb-seg.on)) ~ .gb-knob { box-shadow: 0 0 0 2px var(--palette-coral); }
+.glyph-bar-widget[data-variant="jelly"] .gb-seg.red.on:not(:has(+ .gb-seg.on)) ~ .gb-knob { box-shadow: 0 0 0 2px var(--palette-coral); }

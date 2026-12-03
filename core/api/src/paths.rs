@@ -3,9 +3,9 @@
 //! The split follows the Windows convention exactly:
 //!
 //! * **program**: `C:\Program Files\UniDTK`, holding the executables and native
-//!   dependencies (`unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `sing-box.exe`,
-//!   DLLs, AI DJ models). The directory is read-only: the application has no right
-//!   to write **anything** next to itself;
+//!   dependencies (`unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`,
+//!   `unidtk-vpn-core.exe`, DLLs, AI DJ models). The directory is read-only: the application has no
+//!   right to write **anything** next to itself;
 //! * **data**: `%LOCALAPPDATA%\UniDTK`: databases, logs, cache, the Telegram session,
 //!   the music library. Everything mutable lives only here.
 //!
@@ -64,14 +64,21 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
-/// The sing-box binary: **only** next to the program.
+/// Executable filename of UniDTK's bundled sing-box core.
+///
+/// Distinct from the upstream `sing-box.exe` filename so third-party VPN daemons
+/// (such as Happ's `happd.exe`, which terminates stock `sing-box.exe` processes by
+/// filename at logon) cannot kill UniDTK's tunnel.
+pub const VPN_CORE_EXE_NAME: &str = "unidtk-vpn-core.exe";
+
+/// The bundled sing-box binary: **only** next to the program.
 ///
 /// There are no fallbacks any more: previously a third candidate was `sing-box.exe` from
 /// a third-party program's bundle (`C:\Program Files\FlyFrogLLC\Happ\...`), so our VPN
 /// subsystem could silently start on someone else's binary.
-/// `sing-box.exe` must arrive with the installer, together with the application.
+/// `unidtk-vpn-core.exe` must arrive with the installer, together with the application.
 pub fn singbox_exe() -> PathBuf {
-    install_dir().join("sing-box.exe")
+    install_dir().join(VPN_CORE_EXE_NAME)
 }
 
 /// ByeDPI (`ciadpi.exe`): local DPI bypass for the telegram module. Only
@@ -119,6 +126,12 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
             "opt/tdlib-native/win32-x64",
         ] {
             let p = curr.join(opt).join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if name.eq_ignore_ascii_case(VPN_CORE_EXE_NAME) {
+            let p = curr.join("opt/singbox/sing-box.exe");
             if p.is_file() {
                 return Some(p);
             }

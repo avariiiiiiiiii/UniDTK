@@ -8,14 +8,16 @@
 
 mod dashboard;
 mod faces;
+mod settings;
 
 use rune::el::{col, el, El};
 use rune::Shape;
 use serde_json::{json, Value};
-use unidtk_shell::widget::{online, Act, Init, LocalTime, Material, Placement, Surface, SurfaceSize, View, Widget, WidgetType};
+use unidtk_shell::widget::{online, Act, Init, LocalTime, Placement, Surface, SurfaceSize, View, Widget, WidgetType};
 
 pub use faces::Face;
 
+// The shared variant section in the widget sheet replaces the old face-only pane.
 pub static WIDGET: WidgetType = WidgetType { id: "clock", events: &[], make, settings: None };
 
 fn make(init: &Init<'_>) -> Box<dyn Widget> {
@@ -25,11 +27,11 @@ fn make(init: &Init<'_>) -> Box<dyn Widget> {
 /// The face a record asks for: its `version`, else `digital`, as `renderClock` reads
 /// `pos.version || "digital"` (only the module's default placement names `rings`).
 pub fn face_of(record: &Value) -> Face {
-    record.get("version").and_then(Value::as_str).map_or(Face::Digital, Face::parse)
+    record.get("widgetVariant").or_else(|| record.get("version")).and_then(Value::as_str).map_or(Face::Digital, Face::parse)
 }
 
 /// The switcher's order (`widget.js`).
-const FACES: [&str; 13] = ["digital", "gooey", "digital-stacked", "digital-vertical", "analogue", "analogue-dot", "analogue-bezel", "analogue-cmf", "rings", "minimal-lines", "grid-second", "nothing-watch-pro", "gothic"];
+const FACES: [&str; 10] = ["digital", "gooey", "digital-stacked", "digital-vertical", "analogue", "analogue-bezel", "analogue-cmf", "rings", "minimal-lines", "grid-second"];
 
 /// The face after `current` in the switcher's order; a name it does not know starts it over.
 pub fn next_face(current: &Value) -> &'static str {
@@ -75,7 +77,7 @@ impl Dash {
 /// The tile's `.clock-container`: the card under its 10 px top padding with 10 px of its own,
 /// inside a flat card's 1 px border (a jelly card has none), at least 140 px high.
 fn tile_frame(v: &View<'_>) -> faces::Frame {
-    let border = if v.theme.material == Material::Flat { 1.0 } else { 0.0 };
+    let border = if v.theme.border_opacity > 0.0 { 1.0 } else { 0.0 };
     let t = v.tile;
     faces::Frame { x: t.x + 10.0 + border, y: t.y + 20.0 + border, w: (t.w - 20.0 - 2.0 * border).max(0.0), h: (t.h - 30.0 - 2.0 * border).max(140.0) }
 }
@@ -122,6 +124,7 @@ impl Widget for Clock {
     /// press steps to the next face and stores it.
     fn arrange_tools(&self, v: &View<'_>) -> Vec<El> {
         let theme = v.theme;
+        let theme_id = theme.id.clone();
         // `opacity var(--dur-transient) ease` in and out with arrange mode; the hover background
         // has no transition, so it lands at once.
         let fade = v.motion.presence(rune::Transition::opacity(), unidtk_shell::widget::Token::Transient, unidtk_shell::motion::EASE, Some(unidtk_shell::motion::EASE));
@@ -137,10 +140,16 @@ impl Widget for Clock {
             .transition(fade)
             .items_center().justify_center()
             .child(el().size(14.0, 14.0).shape(icon))
-            .on_press_tx(v.on(|clock: &mut Clock, act: &mut Act<'_>| {
+            .on_press_tx(v.on(move |clock: &mut Clock, act: &mut Act<'_>| {
+                let previous = clock.face;
                 let next = next_face(&json!(face_name(clock.face)));
                 clock.face = Face::parse(next);
-                act.save(json!({ "version": next }));
+                act.call::<Clock>("desk_apply", json!({ "ops": [{ "op": "widget_variant", "theme": theme_id, "id": "clock", "variant": next }] }), move |clock, result, act| {
+                    if let Err(error) = result {
+                        if clock.face == Face::parse(next) { clock.face = previous; }
+                        act.error(format!("Циферблат не сохранён: {error}"));
+                    }
+                });
             }))]
     }
 
@@ -156,6 +165,10 @@ impl Widget for Clock {
         if visible {
             self.online = online();
         }
+    }
+
+    fn capabilities(&self) -> &'static [&'static str] {
+        if self.face == Face::Gooey { &["time", "date"] } else { &["time"] }
     }
 }
 
@@ -178,12 +191,12 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_steps_through_all_thirteen_and_wraps() {
+    fn the_switcher_steps_through_all_ten_and_wraps() {
         assert_eq!(next_face(&json!("digital")), "gooey");
-        assert_eq!(next_face(&json!("gothic")), "digital");
+        assert_eq!(next_face(&json!("grid-second")), "digital");
         assert_eq!(next_face(&json!("neon")), "digital");
         let mut seen = vec!["digital"];
-        while seen.len() < 14 {
+        while seen.len() < 11 {
             seen.push(next_face(&json!(seen.last().unwrap())));
         }
         assert_eq!(seen.last(), Some(&"digital"));

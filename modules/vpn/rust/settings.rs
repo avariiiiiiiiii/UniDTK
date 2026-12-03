@@ -14,7 +14,7 @@ use serde_json::Value;
 use unidtk_api::settings::ModuleSettings;
 use unidtk_api::ModuleDb;
 
-use super::{HomeServerConfig, VpnServer};
+use super::VpnServer;
 
 pub(super) const SETTINGS: &str = "settings";
 /// `servers_cache/<subscription id>`: one cache per subscription.
@@ -99,15 +99,6 @@ impl SettingsStore {
             .map(|url| Subscription { id: super::hwid::subscription_id(url), url: url.to_string() })
             .collect();
         Ok((stored.version, list))
-    }
-
-    /// The home server, as stored through the contract; the defaults when none is.
-    pub(super) fn home_server(&self) -> HomeServerConfig {
-        self.declared
-            .get()
-            .and_then(|declared| declared.get("home_server").ok())
-            .and_then(|stored| serde_json::from_value(stored.value).ok())
-            .unwrap_or_default()
     }
 
     pub(super) fn read(&self) -> Result<VpnSettings, String> {

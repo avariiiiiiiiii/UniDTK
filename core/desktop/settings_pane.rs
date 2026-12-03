@@ -185,7 +185,8 @@ impl GenericPane {
                 let edit = self.edits.get(&key)?;
                 let placeholder = spec.kind["placeholder"].as_str().unwrap_or_default().to_string();
                 let (k1, k2) = (key.clone(), key.clone());
-                let field = well(look, input(look, edit, &spec.label, &placeholder, spec.secret, format!("hit:setting-{key}"))
+                let field_key = format!("hit:setting-{key}");
+                let field = well(look, &field_key, input(look, edit, &spec.label, &placeholder, spec.secret, field_key.clone())
                     .on_edit(view.edit(move |pane: &mut Self| pane.edits.entry(k1.clone()).or_default()))
                     .on_submit(view.on(move |pane: &mut Self, act| pane.submit_text(&k2, act))));
                 col().gap(6.0).child(controls::field_label(look, &spec.label, "")).child(field)
@@ -220,7 +221,8 @@ impl GenericPane {
                 let edit = self.edits.get(&key)?;
                 let placeholder = spec.kind["placeholder"].as_str().unwrap_or_default().to_string();
                 let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
-                let add_field = well(look, input(look, edit, &spec.label, &placeholder, spec.secret, format!("hit:setting-{key}-new"))
+                let add_key = format!("hit:setting-{key}-new");
+                let add_field = well(look, &add_key, input(look, edit, &spec.label, &placeholder, spec.secret, add_key.clone())
                     .on_edit(view.edit(move |pane: &mut Self| pane.edits.entry(k1.clone()).or_default()))
                     .on_submit(view.on(move |pane: &mut Self, act| pane.add_row(&k2, act))));
                 col().gap(6.0)
@@ -308,10 +310,15 @@ fn input(look: &Look, edit: &TextEdit, label: &str, placeholder: &str, secret: b
     if secret { field.secure().revealed(true) } else { field }
 }
 
-fn well(look: &Look, field: El) -> El {
+fn well(look: &Look, focus_key: &str, field: El) -> El {
+    let focus_key = focus_key.to_string();
     el().w_full().min_h(32.0).px(10.0).py(6.0).radius(9.0)
         .border(1.0, look.elev.alpha(0.16)).border_layout()
         .fill(look.well.alpha(0.25))
+        .items_center()
+        .on_press_tx(move |_: &mut crate::Host, tx: &mut rune::Tx| {
+            tx.focus(focus_key.clone(), false);
+        })
         .child(field)
 }
 

@@ -168,10 +168,9 @@ impl Layout {
         self.records.get(id).cloned()
     }
 
-    /// A widget's whole stored record (its settings too), `Null` when it has none: the
-    /// module's default placement for a module that was never placed.
+    /// A widget's stored record (or its module default), with the resolved appearance added.
     pub fn record_value(&self, id: &str, widget_type: &str) -> Value {
-        match self.config["positions"].get(id) {
+        let mut record = match self.config["positions"].get(id) {
             Some(record) => record.clone(),
             None if id == widget_type => crate::catalog::modules()
                 .iter()
@@ -179,7 +178,14 @@ impl Layout {
                 .and_then(|m| m.meta.get("defaultPlacement").cloned())
                 .unwrap_or(Value::Null),
             None => Value::Null,
+        };
+        if let Some(module) = crate::catalog::modules().iter().find(|m| m.id == widget_type) {
+            if let Some(variant) = unidtk_api::widget_variants::resolve(&module.meta, &self.config, widget_type, id, &self.theme.id) {
+                if !record.is_object() { record = serde_json::json!({}); }
+                record["widgetVariant"] = serde_json::json!(variant);
+            }
         }
+        record
     }
 
     pub fn is_hidden(&self, id: &str) -> bool {
@@ -194,18 +200,45 @@ pub struct LocalTime {
     /// 1..=12.
     pub month: u32,
     pub day: u32,
+    /// 0 = Sunday .. 6 = Saturday (matches JS `Date.getDay()`).
+    pub weekday: u8,
     pub h: u32,
     pub m: u32,
     pub s: u32,
     /// Nanoseconds into the second.
     pub nanos: u32,
+    /// Seconds since the Unix epoch.
+    pub unix_secs: i64,
+    /// Local timezone offset east of UTC, in seconds.
+    pub offset_secs: i32,
+    /// True when the local timezone observes DST and is currently in summer time.
+    pub is_dst: bool,
 }
 
 impl LocalTime {
     pub fn now() -> LocalTime {
-        use chrono::{Datelike, Timelike};
+        use chrono::{Datelike, Offset, TimeZone, Timelike};
         let now = chrono::Local::now();
-        LocalTime { year: now.year(), month: now.month(), day: now.day(), h: now.hour(), m: now.minute(), s: now.second(), nanos: now.nanosecond() % 1_000_000_000 }
+        let offset_secs = now.offset().fix().local_minus_utc();
+        let jan = chrono::Local.with_ymd_and_hms(now.year(), 1, 1, 12, 0, 0).earliest().map(|d| d.offset().fix().local_minus_utc());
+        let jul = chrono::Local.with_ymd_and_hms(now.year(), 7, 1, 12, 0, 0).earliest().map(|d| d.offset().fix().local_minus_utc());
+        let is_dst = match (jan, jul) {
+            (Some(a), Some(b)) if a != b => offset_secs > a.min(b),
+            _ => false,
+        };
+        LocalTime {
+            year: now.year(),
+            month: now.month(),
+            day: now.day(),
+            weekday: now.weekday().num_days_from_sunday() as u8,
+            h: now.hour(),
+            m: now.minute(),
+            s: now.second(),
+            nanos: now.nanosecond() % 1_000_000_000,
+            unix_secs: now.timestamp(),
+            offset_secs,
+            is_dst,
+        }
     }
 
     /// Seconds until the next whole second, and a few milliseconds more so a wake lands after
@@ -271,7 +304,7 @@ pub fn grain_rgba(width: u32, height: u32, scale: f32, strength: f32) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::Material;
+    use crate::theme::CardColorMode;
     use serde_json::json;
 
     fn layout(positions: Value) -> Layout {
@@ -283,7 +316,20 @@ mod tests {
         let record = default_record("clock").unwrap();
         assert_eq!((record.x, record.y, record.w, record.h), (510.0, -10.0, Some(210.0), Some(190.0)));
         assert_eq!(layout(json!({})).record_value("clock", "clock")["version"], "rings");
-        assert_eq!(layout(json!({})).record_value("clock-2", "clock"), Value::Null, "an instance has no default");
+        assert_eq!(layout(json!({})).record_value("clock-2", "clock"), json!({ "widgetVariant": "digital" }), "an instance has no placement but gets its default appearance");
+    }
+
+    #[test]
+    fn a_theme_variant_reaches_the_widget_without_replacing_its_position() {
+        let config = json!({
+            "positions": { "clock": { "x": 10, "version": "rings" }, "clock-2": { "version": "analogue" } },
+            "theme": { "id": "sea-glass", "schemaVersion": 4 },
+            "widgetVariants": { "sea-glass": { "clock": "gooey" }, "nothing-dark": { "clock": "digital" } }
+        });
+        let desk = Layout::from_event(&json!({ "rev": 2, "config": config })).unwrap();
+        assert_eq!(desk.record_value("clock", "clock")["widgetVariant"], "gooey");
+        assert_eq!(desk.record_value("clock-2", "clock")["widgetVariant"], "gooey");
+        assert_eq!(desk.config["positions"]["clock"]["version"], "rings");
     }
 
     #[test]
@@ -314,7 +360,7 @@ mod tests {
             "theme": { "id": "sea-glass", "schemaVersion": 4 },
         } });
         let layout = Layout::from_event(&reply).unwrap();
-        assert_eq!((layout.rev, layout.theme.material), (9, Material::Jelly));
+        assert_eq!((layout.rev, layout.theme.card_color_mode), (9, CardColorMode::Palette));
         assert_eq!(layout.record_value("clock", "clock")["version"], "digital");
         assert!(layout.is_hidden("telegram") && !layout.is_hidden("clock"));
         assert_eq!(layout.nested["clock"], vec!["vpn".to_string()]);

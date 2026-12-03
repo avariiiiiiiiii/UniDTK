@@ -25,9 +25,10 @@ use rune::el::{Drag, El, PointerEvent};
 use rune::{BlurCause, Color, Image, KeyEvent, Pixels, TextEdit, Tx};
 use serde_json::Value;
 
+pub use crate::arrange::Edge;
 pub use crate::desk::{LocalTime, Placement};
 pub use crate::motion::{Motion, Token};
-pub use crate::theme::{Material, Theme};
+pub use crate::theme::{CardColorMode, Theme};
 pub use crate::Host;
 
 /// A module's widget type, registered by the `unidtk-desktop` binary.
@@ -48,6 +49,15 @@ pub struct Init<'a> {
     pub id: &'a str,
     /// Its record in the layout (`positions[id]`), `Null` when it has none.
     pub record: &'a Value,
+}
+
+/// Resting geometry and declared ambient capabilities of another desk widget, in
+/// desk-area coordinates (inside `DESK_INSET`). Popups and expanded morphs are excluded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dock {
+    pub id: String,
+    pub rect: Placement,
+    pub capabilities: Vec<&'static str>,
 }
 
 /// How big a widget's surface is, in points.
@@ -72,6 +82,23 @@ pub struct Surface {
 pub trait Widget: Any {
     /// Its record changed (a face, a setting); the layout's geometry is the shell's.
     fn sync(&mut self, _record: &Value) {}
+
+    /// Override the card chrome for the selected appearance, when it owns one.
+    fn clear_chrome(&self) -> Option<bool> { None }
+
+    /// Override the resting card corner radius (e.g. a circular player disc returns half its side;
+    /// `None` uses the theme's `radiusCard` or `radiusStrip`).
+    fn card_radius(&self, _theme: &Theme, _tile: Placement) -> Option<f32> { None }
+
+    /// Normalizes a card's resting size `(w, h)` for the desk area `(canvas_w, canvas_h)`.
+    /// Widgets with locked geometry (such as the Glyph Bar) return their canonical size so stale
+    /// or oversized saves stay tightly wrapped and fit inside the desk; `None` keeps `(w, h)`.
+    fn normalize_size(&self, _size: (f32, f32), _canvas: (f32, f32)) -> Option<(f32, f32)> { None }
+
+    /// Custom arrange-mode resize from `start` along `edge` by `delta` (in desk points).
+    /// Return `Some(next)` to enforce aspect-locked or custom min/max geometry; `None` falls back
+    /// to `arrange::resize`.
+    fn resize(&self, _start: Placement, _edge: Edge, _delta: (f32, f32), _symmetric: bool, _canvas: (f32, f32)) -> Option<Placement> { None }
 
     /// What it draws inside the chrome, in the box's coordinates (`View::frame`). A bare card
     /// draws its tile and its surface alike (the morph clips them); a header card draws the
@@ -177,6 +204,34 @@ pub trait Widget: Any {
     fn outside(&mut self, _act: &mut Act<'_>) -> bool {
         false
     }
+
+    /// Ambient data already shown by this widget on the desk (for example `"time"`, `"date"`,
+    /// `"system-volume"`), so ambient/flow widgets avoid duplicating it (`r[modules.no-module-to-module]`).
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// True for ambient/flow widgets drawn below regular cards without a rectangular `card::view`
+    /// wrapper, so they can route around docks and emit `card:`/`hit:` regions strictly on their
+    /// visible content while empty space stays click-through (`r[shell.window-region]`).
+    fn is_ambient(&self) -> bool {
+        false
+    }
+
+    /// Whether an ambient widget handles vertical wheel travel at window point `(x, y)`
+    /// (for example an overflow scroll viewport on a crowded desktop).
+    fn ambient_wheel_contains(&self, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    /// Optional layout operations committed atomically alongside arrange mode's `"Готово"`
+    /// (`desk_apply` with `baseRev`), for widgets that manage their own anchor/scale drafts.
+    fn arrange_commit_ops(&self, _area: Placement) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// Discards any in-progress arrange-mode draft when arrange mode is cancelled or fails to commit.
+    fn arrange_cancel(&mut self) {}
 }
 
 /// What a widget reads while it draws.
@@ -188,6 +243,10 @@ pub struct View<'a> {
     pub motion: &'a Motion,
     pub now: LocalTime,
     pub canvas: (f32, f32),
+    /// The widgets' canvas inside the window (`DESK_INSET` on each side).
+    pub desk_area: Placement,
+    /// Resting geometry and capabilities of all other non-ambient desk cards, in `desk_area` coordinates.
+    pub docks: &'a [Dock],
     /// Its tint (`--own-tint`) and the ink readable on it.
     pub tint: Color,
     pub ink: Color,
@@ -201,6 +260,8 @@ pub struct View<'a> {
     /// Its surface is open (or opening).
     pub open: bool,
     pub arranging: bool,
+    /// Highlighted by hovering its row in the central menu.
+    pub highlighted: bool,
     pub(crate) host: &'a Host,
 }
 
@@ -226,6 +287,11 @@ impl<'a> View<'a> {
     /// The shell's 64 px noise grain texture and its point dimensions, for Sea Glass popups.
     pub fn grain(&self) -> (&Pixels, (f32, f32)) {
         (&self.host.grain, self.host.grain_size())
+    }
+
+    /// The blurred wallpaper backdrop (`r[shell.backdrop]`) and canvas size, when active.
+    pub fn backdrop(&self) -> Option<(&'a Pixels, (f32, f32))> {
+        (self.theme.blur > 0.0 && self.host.backdrop_for.is_some()).then_some((&self.host.backdrop, self.host.canvas))
     }
 
     /// Loads an image file through Rune's off-thread `ImageCache`, or `None` in headless tests.
@@ -336,6 +402,7 @@ pub(crate) enum Op {
     OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
     ResizeOverlay { size: (f32, f32) },
     Close,
+    Hide,
     Redraw,
 }
 
@@ -411,6 +478,11 @@ impl<'t> Act<'t> {
     /// Folds its surface.
     pub fn close(&mut self) {
         self.ops.push(Op::Close);
+    }
+
+    /// Takes this widget off the desk (`hide` for a base module, `remove_instance` for an instance).
+    pub fn hide(&mut self) {
+        self.ops.push(Op::Hide);
     }
 
     /// Draw again: what it shows changed. A kernel event draws nothing without it.

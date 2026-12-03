@@ -1,4 +1,4 @@
-//! The clock's thirteen faces, drawn as `modules/clock/ui/widget.js` builds them and
+//! The clock's ten faces, drawn as `modules/clock/ui/widget.js` builds them and
 //! `clock.css` / `gooey.css` style them. A face is laid out in the content box of its
 //! `.clock-container` (the tile's, or the dashboard's 160 x 160 `.dash-clock`, or a frame
 //! between the two while it flies).
@@ -10,7 +10,8 @@
 use rune::el::{col, el, text, El};
 use rune::{Color, LineCap, Shape, TextStyle};
 
-use unidtk_shell::widget::{LocalTime as ClockTime, Material, Theme};
+use unidtk_shell::theme::oklch_of;
+use unidtk_shell::widget::{LocalTime as ClockTime, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
@@ -19,14 +20,11 @@ pub enum Face {
     DigitalStacked,
     DigitalVertical,
     Analogue,
-    AnalogueDot,
     AnalogueBezel,
     AnalogueCmf,
     Rings,
     MinimalLines,
     GridSecond,
-    NothingWatchPro,
-    Gothic,
     /// A name the page does not know: `updateClockFace` leaves the container empty.
     Unknown,
 }
@@ -39,14 +37,11 @@ impl Face {
             "digital-stacked" => Face::DigitalStacked,
             "digital-vertical" => Face::DigitalVertical,
             "analogue" => Face::Analogue,
-            "analogue-dot" => Face::AnalogueDot,
             "analogue-bezel" => Face::AnalogueBezel,
             "analogue-cmf" => Face::AnalogueCmf,
             "rings" => Face::Rings,
             "minimal-lines" => Face::MinimalLines,
             "grid-second" => Face::GridSecond,
-            "nothing-watch-pro" => Face::NothingWatchPro,
-            "gothic" => Face::Gothic,
             _ => Face::Unknown,
         }
     }
@@ -55,7 +50,7 @@ impl Face {
     pub fn ticks_each_second(self) -> bool {
         matches!(
             self,
-            Face::Rings | Face::DigitalVertical | Face::Analogue | Face::AnalogueBezel | Face::AnalogueCmf | Face::GridSecond | Face::NothingWatchPro
+            Face::Rings | Face::DigitalVertical | Face::Analogue | Face::AnalogueBezel | Face::AnalogueCmf | Face::GridSecond
         )
     }
 }
@@ -72,7 +67,6 @@ pub struct Frame {
 /// What every face paints with: `--fg-rgb`, `--bg-elev-rgb`, `--theme-accent`, the fonts.
 struct Ink<'a> {
     theme: &'a Theme,
-    fg: Color,
     elev: Color,
     accent: Color,
     /// `.dash-clock` sizes some text differently (`gooey`'s date).
@@ -83,16 +77,12 @@ fn display(theme: &Theme, size: f32) -> TextStyle {
     TextStyle::new(size, 400.0).family(Theme::family(theme.font_display)).lh_normal()
 }
 
-fn body(theme: &Theme, size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).family(Theme::family(theme.font_body)).lh_normal()
-}
-
-/// `.clock-digital`: the display font with 2 px of letter spacing; under flat material a
-/// `0 0 20px rgba(255, 255, 255, 0.15)` glow, which jelly turns off.
+/// `.clock-digital`: the display font with 2 px of letter spacing; light digits wear a soft
+/// `0 0 20px rgba(255, 255, 255, 0.15)` glow, dark ink digits skip it.
 fn clock_digital(ink: &Ink<'_>, content: String, size: f32, colour: Color) -> El {
     let style = display(ink.theme, size).tracking(2.0);
     let glyphs = text(content.clone()).font(style).color(colour).single_line();
-    if ink.theme.material != Material::Flat {
+    if oklch_of(colour).0 < 0.55 {
         return glyphs;
     }
     el().child(
@@ -133,19 +123,7 @@ impl Dial {
         Dial { cx: frame.x + frame.w / 2.0, cy: frame.y + frame.h / 2.0, w: (frame.w * 0.85).min(200.0), h: (frame.h * 0.85).min(200.0), border }
     }
 
-    /// The padding box's left edge, top edge, width and height.
-    fn left(&self) -> f32 {
-        self.cx - self.w / 2.0 + self.border
-    }
-
-    fn top(&self) -> f32 {
-        self.cy - self.h / 2.0 + self.border
-    }
-
-    fn inner_w(&self) -> f32 {
-        self.w - 2.0 * self.border
-    }
-
+    /// The padding box's height.
     fn inner_h(&self) -> f32 {
         self.h - 2.0 * self.border
     }
@@ -209,7 +187,7 @@ fn ring(shape: Shape, centre: [f32; 2], diameter: f32, turn: f32, track: Color, 
 /// folds, `frame` is the one the morph's progress gives between the tile's container and the
 /// dashboard's (`View::fly`), so the face flies (`r[motion.shared-flight]`).
 pub fn face(face: Face, time: ClockTime, frame: Frame, theme: &Theme, fg: Color, in_dashboard: bool) -> El {
-    let ink = Ink { theme, fg, elev: theme.bg_elevated, accent: theme.accent, in_dashboard };
+    let ink = Ink { theme, elev: theme.bg_elevated, accent: theme.accent, in_dashboard };
     let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
     let hm = format!("{}:{}", two(time.h), two(time.m));
     let mut out = el().key("clock-face").absolute(0.0, 0.0).w_full().h_full();
@@ -218,7 +196,7 @@ pub fn face(face: Face, time: ClockTime, frame: Frame, theme: &Theme, fg: Color,
         Face::Unknown => {}
         Face::Digital => out = out.child(centred(cx, cy, frame.w + 200.0, frame.h, clock_digital(&ink, hm, 56.0, fg))),
         Face::Rings => {
-            let track = ink.elev.alpha(0.05);
+            let track = fg.alpha(0.12);
             let c = [cx, cy];
             let shape = ring(Shape::new(), c, RING, (time.m * 6) as f32, track, fg);
             let shape = ring(shape, c, RING * 0.7, (time.s * 6) as f32, track, ink.accent);
@@ -247,21 +225,21 @@ pub fn face(face: Face, time: ClockTime, frame: Frame, theme: &Theme, fg: Color,
         Face::Analogue | Face::AnalogueCmf => {
             let dial = Dial::in_frame(frame, 1.5);
             let orange = rune::color::hex("#ff6e00").unwrap_or(ink.accent);
-            let (second_colour, centre_colour) = if face == Face::AnalogueCmf { (orange, orange) } else { (ink.accent, ink.elev) };
-            let shape = dial.body(Shape::new(), ink.elev.alpha(0.15), None);
-            let shape = dial.hand(shape, minute, 3.0, 0.38, ink.elev.alpha(0.7));
-            let shape = dial.hand(shape, hour, 4.0, 0.25, ink.elev);
+            let (second_colour, centre_colour) = if face == Face::AnalogueCmf { (orange, orange) } else { (ink.accent, fg) };
+            let shape = dial.body(Shape::new(), fg.alpha(0.22), None);
+            let shape = dial.hand(shape, minute, 3.0, 0.38, fg.alpha(0.75));
+            let shape = dial.hand(shape, hour, 4.0, 0.25, fg);
             let shape = dial.hand(shape, second, 1.5, 0.42, second_colour);
             let shape = dial.dot(shape, dial.cx, dial.cy, 6.0, centre_colour);
             out = out.child(el().absolute(0.0, 0.0).w_full().h_full().shape(shape));
         }
         Face::AnalogueBezel => {
             let dial = Dial::in_frame(frame, 4.0);
-            let shape = dial.body(Shape::new(), ink.elev.alpha(0.1), Some(ink.elev.alpha(0.02)));
-            let shape = dial.hand(shape, minute, 4.0, 0.38, ink.elev);
-            let shape = dial.hand(shape, hour, 6.0, 0.25, ink.elev);
+            let shape = dial.body(Shape::new(), fg.alpha(0.16), Some(fg.alpha(0.04)));
+            let shape = dial.hand(shape, minute, 4.0, 0.38, fg);
+            let shape = dial.hand(shape, hour, 6.0, 0.25, fg);
             let shape = dial.hand(shape, second, 1.5, 0.42, ink.accent);
-            let shape = dial.dot(shape, dial.cx, dial.cy, 6.0, ink.elev);
+            let shape = dial.dot(shape, dial.cx, dial.cy, 6.0, fg);
             out = out.child(el().absolute(0.0, 0.0).w_full().h_full().shape(shape));
         }
         Face::MinimalLines => {
@@ -269,32 +247,6 @@ pub fn face(face: Face, time: ClockTime, frame: Frame, theme: &Theme, fg: Color,
             let shape = dial.hand(Shape::new(), minute, 6.0, 0.40, fg);
             let shape = dial.hand(shape, hour, 6.0, 0.25, fg);
             out = out.child(el().absolute(0.0, 0.0).w_full().h_full().shape(shape));
-        }
-        Face::AnalogueDot => {
-            let dial = Dial::in_frame(frame, 1.0);
-            let grey = rune::color::hex("#333333").unwrap_or(Color::BLACK);
-            let shape = dial.body(Shape::new(), ink.elev.alpha(0.05), Some(ink.elev.alpha(0.03)));
-            // `::before`: `inset: 5%` of the padding box, a disc of rgba(170, 170, 170, 0.8).
-            let disc = shape.fill(ellipse_points(dial.cx, dial.cy, dial.inner_w() * 0.45, dial.inner_h() * 0.45, 96), Color { a: 0.8, ..rune::color::hex("#aaaaaa").unwrap_or(Color::BLACK) });
-            // Over the texts (z-index 5): the red dot (6), the minute (7) and hour (8) hands and
-            // the centre (10), in that order.
-            // The red dot's box: top at 38 %, right edge at 25 % from the right.
-            let shape = dial.dot(Shape::new(), dial.left() + dial.inner_w() * 0.75 - 3.0, dial.top() + dial.inner_h() * 0.38 + 3.0, 6.0, ink.accent);
-            let shape = dial.hand(shape, minute, 2.0, 0.38, fg.alpha(0.33));
-            let shape = dial.hand(shape, hour, 4.0, 0.28, fg.alpha(0.2));
-            let shape = dial.dot(shape, dial.cx, dial.cy, 8.0, fg.alpha(0.2));
-            let stats = col()
-                .child(text("СБ 23").font(body(theme, 8.0, 600.0).lh(11.2)).color(grey).single_line())
-                .child(text("156 ккал").font(body(theme, 8.0, 600.0).lh(11.2)).color(grey).single_line())
-                .child(text("6 240 шагов").font(body(theme, 8.0, 600.0).lh(11.2)).color(grey).single_line());
-            let stats_h = 3.0 * 11.2;
-            out = out
-                .child(el().absolute(0.0, 0.0).w_full().h_full().shape(disc))
-                // `.dot-digital-overlay` centred at 38 % of the dial's height.
-                .child(centred(dial.cx, dial.top() + dial.inner_h() * 0.38, dial.w, 20.0, clock_digital(&ink, hm, 11.2, grey)))
-                // `.dot-stats-overlay`: bottom at 22 %, centred as a block.
-                .child(centred(dial.cx, dial.top() + dial.inner_h() * 0.78 - stats_h / 2.0, dial.w, stats_h, stats))
-                .child(el().absolute(0.0, 0.0).w_full().h_full().shape(shape));
         }
         Face::GridSecond => {
             // The digits sit in the container; the 140 px dashed dial is centred over them, and
@@ -319,28 +271,7 @@ pub fn face(face: Face, time: ClockTime, frame: Frame, theme: &Theme, fg: Color,
                 .child(el().absolute(left, top).size(side, side).radius(side / 2.0).border(2.0, ink.elev.alpha(0.1)).border_dash(6.0, 6.0))
                 .child(el().absolute(0.0, 0.0).w_full().h_full().shape(hand));
         }
-        Face::NothingWatchPro => {
-            let dial = Dial::in_frame(frame, 2.0);
-            let face_shape = dial.body(Shape::new(), ink.elev.alpha(0.13), Some(theme.scrim));
-            let shape = dial.hand(Shape::new(), hour, 3.0, 0.20, fg);
-            let shape = dial.hand(shape, minute, 3.0, 0.30, fg);
-            let shape = dial.dot(shape, dial.left() + dial.inner_w() * 0.8 - 3.0, dial.top() + dial.inner_h() * 0.5 + 3.0, 6.0, ink.accent);
-            let hms = format!("{}:{}:{}", two(time.h), two(time.m), two(time.s));
-            // Both texts are absolute without a left offset: they keep their static place at
-            // the dial's left content edge. In document order they paint before the hands
-            // (z-index 3 and 2) and the red dot (6), which go over them.
-            let label_line = 9.6 * Theme::normal_line(theme.font_display);
-            out = out
-                .child(el().absolute(0.0, 0.0).w_full().h_full().shape(face_shape))
-                .child(el().absolute(dial.left(), dial.top() + dial.inner_h() * 0.2).child(clock_digital(&ink, hms, 19.2, fg)))
-                .child(
-                    el().absolute(dial.left(), dial.top() + dial.inner_h() * 0.85 - label_line)
-                        .child(text("CMF BY NOTHING").font(display(theme, 9.6)).color(ink.accent).single_line()),
-                )
-                .child(el().absolute(0.0, 0.0).w_full().h_full().shape(shape));
-        }
         Face::Gooey => out = out.child(gooey(&ink, time, frame)),
-        Face::Gothic => out = out.child(gothic(&ink, time, frame)),
     }
     out
 }
@@ -408,8 +339,7 @@ fn gooey(ink: &Ink<'_>, time: ClockTime, frame: Frame) -> El {
 }
 
 /// `toLocaleDateString('ru-RU', { weekday: 'short', day, month: 'short' })` with the dots
-/// removed: "вс, 5 нояб" for `gooey`'s `day: 'numeric'`, "вс, 05 нояб" for `gothic`'s
-/// `day: '2-digit'`.
+/// removed: "вс, 5 нояб" for `day: 'numeric'`, "вс, 05 нояб" for `day: '2-digit'`.
 pub fn short_date(time: ClockTime, two_digit_day: bool) -> String {
     const DAYS: [&str; 7] = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
     const MONTHS: [&str; 12] = ["янв", "февр", "мар", "апр", "мая", "июн", "июл", "авг", "сент", "окт", "нояб", "дек"];
@@ -419,31 +349,6 @@ pub fn short_date(time: ClockTime, two_digit_day: bool) -> String {
     });
     let day = if two_digit_day { two(time.day) } else { time.day.to_string() };
     format!("{}, {} {}", DAYS[weekday], day, MONTHS[(time.month.clamp(1, 12) - 1) as usize])
-}
-
-/// The `gothic` face as the page draws it: its SVG and texts have no styles in `clock.css`,
-/// so the paths take SVG's default black fill and no stroke, the SVG fills the container's
-/// width, and the time and the date follow it in the flow.
-fn gothic(ink: &Ink<'_>, time: ClockTime, frame: Frame) -> El {
-    let scale = frame.w / 190.0;
-    let place_all = |points: Vec<[f32; 2]>| points.into_iter().map(|p| [p[0] * scale, p[1] * scale]).collect::<Vec<_>>();
-    let mut shape = Shape::new();
-    for path in GOTHIC_PATHS {
-        for (points, _) in svg_path(path) {
-            if points.len() >= 3 {
-                shape = shape.fill(place_all(points), Color::BLACK);
-            }
-        }
-    }
-    shape = shape.fill(place_all(ellipse_points(95.0, 105.0, 2.5, 2.5, 16)), Color::BLACK);
-    let date = short_date(time, true);
-    let height = 170.0 * scale + 56.0 * Theme::normal_line(ink.theme.font_display) + 16.0 * Theme::normal_line(ink.theme.font_body);
-    col()
-        .absolute(frame.x, frame.y + (frame.h - height) / 2.0)
-        .w(frame.w)
-        .child(el().size(frame.w, 170.0 * scale).shape(shape))
-        .child(clock_digital(ink, format!("{}:{}", two(time.h), two(time.m)), 56.0, ink.fg))
-        .child(text(date).font(body(ink.theme, 16.0, 400.0)).color(ink.fg).single_line())
 }
 
 const GOOEY_ZERO: &str = "M20 2H44Q50 2 50 8Q50 14 57 14Q64 14 64 21V55Q64 62 57 62Q50 62 50 68Q50 74 44 74H20Q14 74 14 68Q14 62 7 62Q0 62 0 55V21Q0 14 7 14Q14 14 14 8Q14 2 20 2Z M20 17Q14 17 14 23V53Q14 59 20 59H44Q50 59 50 53V23Q50 17 44 17Z";
@@ -457,14 +362,6 @@ const GOOEY_STROKES: [&str; 8] = [
     "M9 9H55V20Q55 29 44 33Q33 38 32 49L30 67",
     "M23 9H41Q54 9 54 21V25Q54 38 41 38H23Q10 38 10 25V21Q10 9 23 9Z M23 38H41Q55 38 55 51V55Q55 67 41 67H23Q9 67 9 55V51Q9 38 23 38Z",
     "M11 67H41Q55 67 55 52V22Q55 9 42 9H21Q9 9 9 22V28Q9 41 21 41H55",
-];
-const GOTHIC_PATHS: [&str; 6] = [
-    "M24 151V69C24 38 51 19 95 7C139 19 166 38 166 69V151",
-    "M34 147V72C34 47 56 31 95 19C134 31 156 47 156 72V147",
-    "M18 151H172M35 158H155",
-    "M24 69C43 67 57 57 64 39M166 69C147 67 133 57 126 39",
-    "M95 5L90 16L95 12L100 16Z",
-    "M55 105H78M112 105H135",
 ];
 
 /// The absolute SVG path commands the faces use (`M L H V Q C Z`) as flattened subpaths,
@@ -635,7 +532,7 @@ mod tests {
     #[test]
     fn every_face_name_the_page_offers_is_known() {
         // The switcher's list in `widget.js`.
-        let names = ["digital", "gooey", "digital-stacked", "digital-vertical", "analogue", "analogue-dot", "analogue-bezel", "analogue-cmf", "rings", "minimal-lines", "grid-second", "nothing-watch-pro", "gothic"];
+        let names = ["digital", "gooey", "digital-stacked", "digital-vertical", "analogue", "analogue-bezel", "analogue-cmf", "rings", "minimal-lines", "grid-second"];
         for name in names {
             assert_ne!(Face::parse(name), Face::Unknown, "{name}");
         }
@@ -651,8 +548,6 @@ mod tests {
         let three = svg_path(GOOEY_STROKES[1]);
         assert_eq!(three.len(), 2, "M inside a path starts a subpath");
         assert_eq!(three[1].0[0], [41.0, 38.0]);
-        let arch = svg_path(GOTHIC_PATHS[0]);
-        assert_eq!(arch[0].0.last(), Some(&[166.0, 151.0]));
     }
 
     #[test]
@@ -681,7 +576,7 @@ mod tests {
 
     #[test]
     fn faces_with_seconds_tick_every_second() {
-        assert!(Face::Rings.ticks_each_second() && Face::NothingWatchPro.ticks_each_second());
-        assert!(!Face::Digital.ticks_each_second() && !Face::Gooey.ticks_each_second() && !Face::AnalogueDot.ticks_each_second());
+        assert!(Face::Rings.ticks_each_second() && Face::GridSecond.ticks_each_second());
+        assert!(!Face::Digital.ticks_each_second() && !Face::Gooey.ticks_each_second() && !Face::MinimalLines.ticks_each_second());
     }
 }

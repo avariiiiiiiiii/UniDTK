@@ -1,12 +1,16 @@
-//! The theme as the page stores it: a JSON record that `normalizeTheme` completes from a
-//! built-in preset, the per-theme colour overrides, the user's own presets and the first-run
-//! roll of personal Sea Glass colours (`core/ui/theme.js`). The menu edits these records and
-//! writes them back through `desk_apply`, so the page reads exactly what it would have written
-//! itself; `theme.rs` turns a normalized record into the colours the host paints with.
+//! The theme as the page and native host store it: a JSON record that `normalize` completes from
+//! a built-in preset, per-theme overrides, the user's own presets and the first-run roll of
+//! personal Sea Glass colours (`core/ui/theme.js`). The menu edits these records and writes them
+//! back through `desk_apply`; `theme.rs` turns a normalized record into the colours the host
+//! paints with.
+//!
+//! Schema v5 replaces the monolithic `material` ("flat" | "jelly") toggle with elementary,
+//! orthogonal properties (`cardColorMode`, `borderOpacity`, unified optics and widget variants).
+//! Stored v4 records migrate cleanly in place without losing the user's colours or custom themes.
 
 use serde_json::{json, Map, Value};
 
-pub const SCHEMA_VERSION: u64 = 4;
+pub const SCHEMA_VERSION: u64 = 5;
 pub const USER_COLOR_PRESET: &str = "sea-glass";
 pub const SLOTS: [&str; 8] = ["neutral", "blue", "aqua", "mint", "lilac", "peach", "magenta", "coral"];
 
@@ -28,19 +32,30 @@ const NUM_FIELDS: [(&str, f64, f64, bool); 15] = [
     ("surfaceTint", 0.0, 1.0, false),
     ("shadowOffset", 0.0, 24.0, true),
     ("radiusStrip", 0.0, 999.0, true),
-    // Not in the page's table, kept here so the order above matches it.
-    ("", 0.0, 0.0, false),
+    ("borderOpacity", 0.0, 0.4, false),
 ];
 const FONT_FIELDS: [(&str, &[&str]); 3] = [
     ("fontDisplay", &["'Ndot', monospace", "'Geist', sans-serif", "'Segoe UI', 'Geist', sans-serif", "system-ui, sans-serif"]),
     ("fontBody", &["'Geist', sans-serif", "'Segoe UI', 'Geist', sans-serif", "system-ui, sans-serif", "'Ndot', monospace"]),
     ("fontMono", &["'Consolas', 'Courier New', monospace", "'Cascadia Code', 'Consolas', monospace", "ui-monospace, monospace"]),
 ];
-const ENUM_FIELDS: [(&str, &[&str]); 2] = [("material", &["flat", "jelly"]), ("mgLayout", &["panel", "pills"])];
+const ENUM_FIELDS: [(&str, &[&str]); 2] = [
+    ("cardColorMode", &["single", "palette"]),
+    ("mgLayout", &["bare", "panel", "pills"]),
+];
 /// Every colour a user can edit besides the palette and tint map (`COLOR_FIELDS`).
 pub const COLOR_FIELDS: [&str; 13] = [
     "accent", "statusOk", "statusWarn", "statusError", "statusInfo",
     "bgBase", "fgRgb", "onAccentRgb", "bgElevRgb", "scrimRgb", "surfaceRgb", "surfaceDeepRgb", "inkDepth",
+];
+/// Every editable style field stored in `themeOverrides[id]` for built-in themes.
+const OVERRIDE_SCALAR_FIELDS: [&str; 33] = [
+    "accent", "statusOk", "statusWarn", "statusError", "statusInfo",
+    "bgBase", "fgRgb", "onAccentRgb", "bgElevRgb", "scrimRgb", "surfaceRgb", "surfaceDeepRgb",
+    "glassOpacity", "glassRim", "glassSheen", "glassShadow", "blur",
+    "radiusCard", "radiusSurface", "motionScale", "motionProfile",
+    "glassGrain", "glassDepth", "inkDepth", "surfaceTint", "shadowOffset", "radiusStrip", "borderOpacity",
+    "fontDisplay", "fontBody", "fontMono", "cardColorMode", "mgLayout",
 ];
 /// Presets retired for the Nothing Classic baseline; a record naming one falls back to it.
 const RETIRED: [&str; 4] = ["pure-oled", "cyber-amber", "frost-glass", "monochrome-slate"];
@@ -71,10 +86,12 @@ fn sizes_json() -> Value {
 }
 
 /// `BUILTIN_PRESETS`, in the page's order: Nothing Classic first, then Sea Glass.
+/// Both built-ins are pure combinations of the elementary v5 tokens.
 pub fn builtins() -> [Value; 2] {
     [
         json!({
             "id": "nothing-dark", "name": "Nothing Classic", "isBuiltin": true, "schemaVersion": SCHEMA_VERSION,
+            "cardColorMode": "single", "borderOpacity": 0.12,
             "accent": "#d71921", "bgBase": "15, 18, 30", "fgRgb": "255, 255, 255", "onAccentRgb": "255, 255, 255",
             "bgElevRgb": "255, 255, 255", "scrimRgb": "0, 0, 0", "surfaceRgb": "18, 18, 24", "surfaceDeepRgb": "12, 12, 16",
             "statusOk": "#34c759", "statusWarn": "#ffd60a", "statusError": "#ff3b30", "statusInfo": "#0a84ff",
@@ -82,13 +99,14 @@ pub fn builtins() -> [Value; 2] {
             "radiusCard": 16, "radiusSurface": 24, "motionScale": 1.0, "motionProfile": "balanced",
             "fontDisplay": "'Ndot', monospace", "fontBody": "'Geist', sans-serif",
             "fontMono": "'Consolas', 'Courier New', monospace",
-            "sizes": sizes_json(), "material": "flat", "palette": palette_json(),
+            "sizes": sizes_json(), "palette": palette_json(),
             "tintMap": { "panel": "lilac", "folder": "mint" },
             "glassGrain": 0, "glassDepth": 0, "inkDepth": 0.3, "shadowOffset": 0, "radiusStrip": 24,
-            "surfaceTint": 0.35, "mgLayout": "panel", "avatarColor": false,
+            "surfaceTint": 0.0, "mgLayout": "bare", "avatarColor": false,
         }),
         json!({
             "id": "sea-glass", "name": "Sea Glass", "isBuiltin": true, "schemaVersion": SCHEMA_VERSION,
+            "cardColorMode": "palette", "borderOpacity": 0.0,
             "accent": "#4a5fc1", "bgBase": "242, 244, 247", "fgRgb": "30, 34, 48", "onAccentRgb": "255, 255, 255",
             "bgElevRgb": "255, 255, 255", "scrimRgb": "40, 48, 70", "surfaceRgb": "242, 244, 247", "surfaceDeepRgb": "226, 230, 238",
             "statusOk": "#1a7f37", "statusWarn": "#9a6700", "statusError": "#c4402a", "statusInfo": "#0969da",
@@ -96,12 +114,71 @@ pub fn builtins() -> [Value; 2] {
             "radiusCard": 20, "radiusSurface": 30, "motionScale": 1.0, "motionProfile": "balanced",
             "fontDisplay": "'Ndot', monospace", "fontBody": "'Segoe UI', 'Geist', sans-serif",
             "fontMono": "'Consolas', 'Courier New', monospace",
-            "sizes": sizes_json(), "material": "jelly", "palette": palette_json(),
+            "sizes": sizes_json(), "palette": palette_json(),
             "tintMap": { "panel": "lilac", "folder": "mint" },
             "glassGrain": 0.22, "glassDepth": 0.6, "inkDepth": 0.3, "shadowOffset": 10, "radiusStrip": 999,
             "surfaceTint": 0.35, "mgLayout": "pills", "avatarColor": true,
         }),
     ]
+}
+
+/// Clean neutral base for a newly created theme ("+" card) — independent of the active theme.
+pub fn blank_theme(id: &str, name: &str) -> Value {
+    normalize(&json!({
+        "id": id,
+        "name": name,
+        "schemaVersion": SCHEMA_VERSION,
+        "cardColorMode": "single",
+        "borderOpacity": 0.12,
+        "accent": "#4a8cff",
+        "bgBase": "20, 22, 30",
+        "fgRgb": "245, 246, 250",
+        "onAccentRgb": "255, 255, 255",
+        "bgElevRgb": "255, 255, 255",
+        "scrimRgb": "0, 0, 0",
+        "surfaceRgb": "22, 24, 32",
+        "surfaceDeepRgb": "14, 16, 22",
+        "statusOk": "#34c759",
+        "statusWarn": "#ffd60a",
+        "statusError": "#ff3b30",
+        "statusInfo": "#0a84ff",
+        "glassOpacity": 0.82,
+        "glassRim": 0.0,
+        "glassSheen": 0.0,
+        "glassShadow": 0.0,
+        "blur": 16,
+        "radiusCard": 16,
+        "radiusSurface": 24,
+        "radiusStrip": 24,
+        "motionScale": 1.0,
+        "motionProfile": "balanced",
+        "fontDisplay": "'Geist', sans-serif",
+        "fontBody": "'Geist', sans-serif",
+        "fontMono": "'Consolas', 'Courier New', monospace",
+        "glassGrain": 0.0,
+        "glassDepth": 0.0,
+        "inkDepth": 0.3,
+        "shadowOffset": 0,
+        "surfaceTint": 0.0,
+        "mgLayout": "bare",
+        "avatarColor": true,
+    }))
+}
+
+/// Next unused "Тема N" label among `existing` presets.
+pub fn next_custom_name(existing: &[Value]) -> String {
+    for n in 1usize.. {
+        let candidate = format!("Тема {n}");
+        let taken = existing.iter().any(|p| {
+            p.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(&candidate))
+        });
+        if !taken {
+            return candidate;
+        }
+    }
+    "Новая тема".into()
 }
 
 pub fn builtin(id: &str) -> Option<Value> {
@@ -143,17 +220,23 @@ fn valid_tint_key(key: &str) -> bool {
     (1..=64).contains(&key.len()) && key.chars().all(|c| c.is_alphanumeric() || "_.:-".contains(c))
 }
 
-/// `normalizeTheme`: any stored record onto the full schema. The base is the built-in preset
-/// with the same id, Nothing Classic otherwise; a built-in stored under an older schema takes
-/// the current built-in style and keeps only its sizes.
+/// `normalizeTheme`: any stored record onto the full v5 schema.
+///
+/// The base is the built-in preset with the same id, Nothing Classic otherwise.
+/// - A built-in stored under schema v3 or earlier takes the current built-in style (only `sizes` survive).
+/// - A v4 record (built-in or custom) keeps all user values and translates `material` ("flat" | "jelly")
+///   into the elementary v5 properties (`cardColorMode`, `borderOpacity`, `surfaceTint`, `mgLayout`).
 pub fn normalize(raw: &Value) -> Value {
     let record = raw.as_object();
     let builtin_base = record.and_then(|r| r.get("id")).and_then(Value::as_str).and_then(builtin);
     let is_builtin_id = builtin_base.is_some();
     let base = builtin_base.unwrap_or_else(|| builtins()[0].clone());
     let mut theme = base.as_object().cloned().unwrap_or_default();
-    let legacy = is_builtin_id && record.and_then(|r| r.get("schemaVersion")).and_then(Value::as_f64).is_none_or(|v| v < SCHEMA_VERSION as f64);
-    if let (Some(record), false) = (record, legacy) {
+    let version = record.and_then(|r| r.get("schemaVersion")).and_then(Value::as_f64).unwrap_or(0.0);
+    let legacy_v3_builtin = is_builtin_id && version < 4.0;
+    let is_v4_or_older = version < SCHEMA_VERSION as f64;
+
+    if let (Some(record), false) = (record, legacy_v3_builtin) {
         for field in HEX_FIELDS {
             if let Some(hex) = record.get(field).and_then(normalize_hex) {
                 theme.insert(field.into(), json!(hex));
@@ -164,10 +247,10 @@ pub fn normalize(raw: &Value) -> Value {
                 theme.insert(field.into(), json!(rgb));
             }
         }
-        for (field, min, max, round) in NUM_FIELDS.iter().filter(|(field, ..)| !field.is_empty()) {
-            if let Some(n) = record.get(*field).and_then(Value::as_f64).filter(|n| n.is_finite()) {
-                let n = n.clamp(*min, *max);
-                theme.insert(field.to_string(), if *round { json!(n.round() as i64) } else { json!(n) });
+        for (field, min, max, round) in NUM_FIELDS {
+            if let Some(n) = record.get(field).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                let n = n.clamp(min, max);
+                theme.insert(field.to_string(), if round { json!(n.round() as i64) } else { json!(n) });
             }
         }
         for (field, options) in FONT_FIELDS.iter().chain(ENUM_FIELDS.iter()) {
@@ -178,6 +261,35 @@ pub fn normalize(raw: &Value) -> Value {
         if let Some(avatar) = record.get("avatarColor").and_then(Value::as_bool) {
             theme.insert("avatarColor".into(), json!(avatar));
         }
+
+        // v4 -> v5 migration: derive elementary fields from legacy `material` when absent.
+        if is_v4_or_older {
+            let legacy_material = record.get("material").and_then(Value::as_str);
+            if record.get("cardColorMode").is_none() {
+                match legacy_material {
+                    Some("jelly") => { theme.insert("cardColorMode".into(), json!("palette")); }
+                    Some("flat") => { theme.insert("cardColorMode".into(), json!("single")); }
+                    _ => {}
+                }
+            }
+            if record.get("borderOpacity").is_none() {
+                match legacy_material {
+                    Some("jelly") => { theme.insert("borderOpacity".into(), json!(0.0)); }
+                    Some("flat") => { theme.insert("borderOpacity".into(), json!(0.12)); }
+                    _ => {}
+                }
+            }
+            if legacy_material == Some("flat") {
+                // In v4 flat themes `surfaceTint: 0.35` and `mgLayout: "panel"` were inert Classic defaults.
+                if record.get("surfaceTint").and_then(Value::as_f64).is_some_and(|v| (v - 0.35).abs() < 1e-4) {
+                    theme.insert("surfaceTint".into(), json!(0.0));
+                }
+                if record.get("mgLayout").and_then(Value::as_str) == Some("panel") {
+                    theme.insert("mgLayout".into(), json!("bare"));
+                }
+            }
+        }
+
         let mut palette = base["palette"].as_object().cloned().unwrap_or_default();
         if let Some(stored) = record.get("palette").and_then(Value::as_object) {
             for slot in SLOTS {
@@ -218,6 +330,7 @@ pub fn normalize(raw: &Value) -> Value {
         }
         theme.insert("sizes".into(), Value::Object(sizes));
     }
+    theme.remove("material");
     let accent = theme.get("accent").and_then(Value::as_str).unwrap_or("#d71921").to_string();
     theme.insert("accentRgb".into(), json!(hex_to_rgb(&accent)));
     let id = theme.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -226,7 +339,7 @@ pub fn normalize(raw: &Value) -> Value {
     Value::Object(theme)
 }
 
-/// `colorsOf`: the colour part of a theme, what is remembered per theme id.
+/// `colorsOf`: the colour part of a theme (legacy `colorOverrides` shape).
 pub fn colors_of(theme: &Value) -> Value {
     let mut colors = Map::new();
     colors.insert("palette".into(), theme.get("palette").cloned().unwrap_or(json!({})));
@@ -239,7 +352,52 @@ pub fn colors_of(theme: &Value) -> Value {
     Value::Object(colors)
 }
 
-/// `withColorOverrides`: the preset with the user's colours for its id.
+/// Every editable style field of a theme, stored in `themeOverrides[id]` for built-in presets so
+/// sliders, fonts, optics and colours all survive switching away and back.
+pub fn overrides_of(theme: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("palette".into(), theme.get("palette").cloned().unwrap_or(json!({})));
+    out.insert("tintMap".into(), theme.get("tintMap").cloned().unwrap_or(json!({})));
+    for field in OVERRIDE_SCALAR_FIELDS {
+        if let Some(value) = theme.get(field) {
+            out.insert(field.into(), value.clone());
+        }
+    }
+    if let Some(avatar) = theme.get("avatarColor") {
+        out.insert("avatarColor".into(), avatar.clone());
+    }
+    Value::Object(out)
+}
+
+/// Apply stored overrides onto `preset`: `themeOverrides[id]` (full style edits) wins over
+/// legacy `colorOverrides[id]` (colour-only edits).
+pub fn with_theme_overrides(preset: &Value, theme_overrides: &Value, color_overrides: &Value) -> Value {
+    let id = preset.get("id").and_then(Value::as_str).unwrap_or_default();
+    if let Some(own) = theme_overrides.get(id).and_then(Value::as_object) {
+        let mut theme = preset.clone();
+        if let Some(target) = theme.as_object_mut() {
+            for field in OVERRIDE_SCALAR_FIELDS {
+                if let Some(value) = own.get(field) {
+                    target.insert(field.into(), value.clone());
+                }
+            }
+            if let Some(avatar) = own.get("avatarColor") {
+                target.insert("avatarColor".into(), avatar.clone());
+            }
+            for key in ["palette", "tintMap"] {
+                let mut merged = target.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+                if let Some(extra) = own.get(key).and_then(Value::as_object) {
+                    merged.extend(extra.clone());
+                }
+                target.insert(key.into(), Value::Object(merged));
+            }
+        }
+        return normalize(&theme);
+    }
+    with_color_overrides(preset, color_overrides)
+}
+
+/// `withColorOverrides`: the preset with the user's legacy colours for its id.
 pub fn with_color_overrides(preset: &Value, overrides: &Value) -> Value {
     let mut theme = preset.clone();
     let id = preset.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -258,6 +416,18 @@ pub fn with_color_overrides(preset: &Value, overrides: &Value) -> Value {
         target.insert(key.into(), Value::Object(merged));
     }
     theme
+}
+
+/// Whether built-in theme `id` currently differs from its factory defaults (so "Сбросить к исходным" is meaningful).
+pub fn builtin_is_modified(id: &str, active: &Value, theme_overrides: &Value, color_overrides: &Value) -> bool {
+    let Some(factory) = builtin(id) else { return false };
+    let factory = normalize(&factory);
+    let effective = if active.get("id").and_then(Value::as_str) == Some(id) {
+        normalize(active)
+    } else {
+        normalize(&with_theme_overrides(&factory, theme_overrides, color_overrides))
+    };
+    overrides_of(&effective) != overrides_of(&factory)
 }
 
 /// The tint targets the theme knows (`tintRegistry`): the core's own two, then each module's
@@ -427,36 +597,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_completes_a_record_from_its_builtin() {
-        let theme = normalize(&json!({ "id": "sea-glass", "schemaVersion": 4, "accent": "#ABC", "radiusCard": 50.4, "fgRgb": "1,2, 3", "palette": { "lilac": "#CCCBFF", "bad": "#000" } }));
+    fn normalize_completes_a_record_from_its_builtin_and_migrates_v4() {
+        let theme = normalize(&json!({ "id": "sea-glass", "schemaVersion": 4, "material": "jelly", "accent": "#ABC", "radiusCard": 50.4, "fgRgb": "1,2, 3", "palette": { "lilac": "#CCCBFF", "bad": "#000" } }));
         assert_eq!(theme["accent"], "#aabbcc");
         assert_eq!(theme["accentRgb"], "170, 187, 204");
         assert_eq!(theme["radiusCard"], 32);
         assert_eq!(theme["fgRgb"], "1, 2, 3");
         assert_eq!(theme["palette"]["lilac"], "#cccbff");
         assert!(theme["palette"].get("bad").is_none());
-        assert_eq!((theme["material"].as_str(), theme["mgLayout"].as_str(), theme["isBuiltin"].as_bool()), (Some("jelly"), Some("pills"), Some(true)));
-        let custom = normalize(&json!({ "id": "custom-1", "name": "  Моя  ", "schemaVersion": 4 }));
-        assert_eq!((custom["material"].as_str(), custom["name"].as_str(), custom["isBuiltin"].as_bool()), (Some("flat"), Some("Моя"), Some(false)));
-        let legacy = normalize(&json!({ "id": "sea-glass", "schemaVersion": 3, "accent": "#000000", "sizes": { "clock": { "w": 300, "h": 280 } } }));
-        assert_eq!(legacy["accent"], "#4a5fc1");
-        assert_eq!(legacy["sizes"]["clock"], json!({ "w": 300, "h": 280 }));
+        assert!(theme.get("material").is_none());
+        assert_eq!((theme["cardColorMode"].as_str(), theme["borderOpacity"].as_f64(), theme["mgLayout"].as_str(), theme["isBuiltin"].as_bool()), (Some("palette"), Some(0.0), Some("pills"), Some(true)));
+
+        let v4_custom_jelly = normalize(&json!({ "id": "custom-1", "name": "  Моя  ", "schemaVersion": 4, "material": "jelly", "blur": 8 }));
+        assert_eq!((v4_custom_jelly["cardColorMode"].as_str(), v4_custom_jelly["borderOpacity"].as_f64(), v4_custom_jelly["blur"].as_i64(), v4_custom_jelly["name"].as_str(), v4_custom_jelly["isBuiltin"].as_bool()),
+            (Some("palette"), Some(0.0), Some(8), Some("Моя"), Some(false)));
+
+        let v4_custom_flat = normalize(&json!({ "id": "custom-2", "name": "Плоская", "schemaVersion": 4, "material": "flat", "surfaceTint": 0.35, "mgLayout": "panel" }));
+        assert_eq!((v4_custom_flat["cardColorMode"].as_str(), v4_custom_flat["borderOpacity"].as_f64(), v4_custom_flat["surfaceTint"].as_f64(), v4_custom_flat["mgLayout"].as_str()),
+            (Some("single"), Some(0.12), Some(0.0), Some("bare")));
+
+        let legacy_v3 = normalize(&json!({ "id": "sea-glass", "schemaVersion": 3, "accent": "#000000", "sizes": { "clock": { "w": 300, "h": 280 } } }));
+        assert_eq!(legacy_v3["accent"], "#4a5fc1");
+        assert_eq!(legacy_v3["sizes"]["clock"], json!({ "w": 300, "h": 280 }));
     }
 
     #[test]
-    fn overrides_carry_a_themes_colours_only() {
-        let theme = normalize(&json!({ "id": "sea-glass", "schemaVersion": 4, "accent": "#e6cf94", "radiusCard": 12 }));
-        let colors = colors_of(&theme);
-        assert_eq!(colors["accent"], "#e6cf94");
-        assert!(colors.get("radiusCard").is_none());
-        let back = with_color_overrides(&builtins()[1], &json!({ "sea-glass": colors }));
+    fn theme_overrides_preserve_sliders_fonts_and_colours_and_fall_back_to_legacy_color_overrides() {
+        let theme = normalize(&json!({ "id": "sea-glass", "schemaVersion": 5, "accent": "#e6cf94", "radiusCard": 12, "blur": 20, "cardColorMode": "single" }));
+        let ov = overrides_of(&theme);
+        assert_eq!((ov["accent"].as_str(), ov["radiusCard"].as_i64(), ov["blur"].as_i64(), ov["cardColorMode"].as_str()), (Some("#e6cf94"), Some(12), Some(20), Some("single")));
+        let restored = with_theme_overrides(&builtins()[1], &json!({ "sea-glass": ov }), &json!({}));
+        assert_eq!((restored["accent"].as_str(), restored["radiusCard"].as_i64(), restored["blur"].as_i64(), restored["cardColorMode"].as_str()), (Some("#e6cf94"), Some(12), Some(20), Some("single")));
+        assert!(builtin_is_modified("sea-glass", &builtins()[0], &json!({ "sea-glass": overrides_of(&theme) }), &json!({})));
+        assert!(!builtin_is_modified("sea-glass", &builtins()[0], &json!({}), &json!({})));
+
+        // Legacy colorOverrides fallback when themeOverrides has no entry yet.
+        let legacy_colors = colors_of(&theme);
+        let back = with_theme_overrides(&builtins()[1], &json!({}), &json!({ "sea-glass": legacy_colors }));
         assert_eq!((back["accent"].as_str(), back["radiusCard"].as_i64()), (Some("#e6cf94"), Some(20)));
     }
 
     #[test]
+    fn blank_theme_and_next_custom_name_are_clean_and_non_colliding() {
+        let mut list = builtins().to_vec();
+        assert_eq!(next_custom_name(&list), "Тема 1");
+        list.push(blank_theme("custom-1", "Тема 1"));
+        list.push(blank_theme("custom-3", "Тема 3"));
+        assert_eq!(next_custom_name(&list), "Тема 2");
+        let b = blank_theme("custom-2", "Тема 2");
+        assert_eq!((b["cardColorMode"].as_str(), b["isBuiltin"].as_bool(), b["schemaVersion"].as_u64()), (Some("single"), Some(false), Some(SCHEMA_VERSION)));
+    }
+
+    #[test]
     fn mulberry32_matches_the_page() {
-        // The first numbers of `mulberry32(1)`, computed with JavaScript's `Math.imul` and
-        // `>>>` semantics.
         let mut rand = Mulberry32(1);
         let first: Vec<String> = (0..3).map(|_| format!("{:.10}", rand.next())).collect();
         assert_eq!(first, ["0.6270739406", "0.0027357212", "0.5274470400"]);

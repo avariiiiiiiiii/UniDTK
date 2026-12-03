@@ -1415,25 +1415,25 @@
   background: rgba(var(--bg-elev-rgb), 0.18);
 }
 
-/* Jelly material (schema v4): panel body and white wells come from
+/* Light surface polarity (schema v5): panel body and white wells come from
    styles.css; selection is an accent-tinted pill that reads stronger than
    hover, active tabs and hash buttons are light convex pills. */
-:root[data-material="jelly"] .file-grid .file-item:hover {
+:root[data-surface-tone="light"] .file-grid .file-item:hover {
   background: rgba(var(--jelly-hi-rgb), 0.55);
   border-color: rgba(var(--jelly-hi-rgb), 0.8);
   box-shadow: 0 4px 12px rgba(var(--fg-rgb), 0.1);
 }
-:root[data-material="jelly"] :is(.file-grid .file-item.selected, .file-list .file-row.selected) {
+:root[data-surface-tone="light"] :is(.file-grid .file-item.selected, .file-list .file-row.selected) {
   background: rgba(var(--theme-accent-rgb), 0.16);
   border-color: rgba(var(--theme-accent-rgb), 0.45);
   box-shadow: inset 0 1px 0 rgba(var(--jelly-hi-rgb), 0.6), 0 2px 8px rgba(var(--theme-accent-rgb), 0.18);
 }
-:root[data-material="jelly"] :is(.tab.active, .sidebar-item.active, .hash-btn) {
+:root[data-surface-tone="light"] :is(.tab.active, .sidebar-item.active, .hash-btn) {
   color: rgb(var(--fg-rgb));
   background: linear-gradient(170deg, rgba(var(--jelly-hi-rgb), 0.98), rgba(var(--jelly-hi-rgb), 0.78));
   border-color: rgba(var(--jelly-hi-rgb), 0.9);
   box-shadow: inset 0 1px 0 rgba(var(--jelly-hi-rgb), 1), 0 2px 6px rgba(var(--fg-rgb), 0.14);
 }
-:root[data-material="jelly"] :is(.status-bar, .status-bar .status-hint, .sidebar-section) { color: rgba(var(--fg-rgb), 0.7); }
+:root[data-surface-tone="light"] :is(.status-bar, .status-bar .status-hint, .sidebar-section) { color: rgba(var(--fg-rgb), 0.7); }
 /* Sidebar glyphs are white line icons: ink them on the light panel. */
-:root[data-material="jelly"] .sidebar-item .item-icon { opacity: 0.72; filter: brightness(0); }
+:root[data-surface-tone="light"] .sidebar-item .item-icon { opacity: 0.72; filter: brightness(0); }

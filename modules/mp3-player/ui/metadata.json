@@ -4,7 +4,16 @@
   "specialType": "mp3-player",
   "chrome": "bare",
   "flatChrome": "none",
-  "radius": "strip",
+  "variants": {
+    "default": "bare",
+    "themeDefaults": { "nothing-dark": "bare", "sea-glass": "disc" },
+    "legacyMaterialDefaults": { "flat": "bare", "jelly": "disc" },
+    "options": [
+      { "id": "bare", "label": "Без подложки" },
+      { "id": "card", "label": "Карточка" },
+      { "id": "disc", "label": "Круглая карточка" }
+    ]
+  },
   "simulate": {
     "module": "widget.js",
     "function": "renderMusicPlayer",

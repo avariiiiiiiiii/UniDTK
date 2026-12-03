@@ -341,21 +341,39 @@ fn widget_sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, wi
             Some(host) => format!("Сейчас внутри «{host}»."),
             None => format!("Сейчас {}.", state_noun(&module, current)),
         }));
-    let mut actions = row().gap(8.0).py(8.0).flex_wrap();
+    if let Some(variant_module) = crate::catalog::desk_modules().find(|module| module.id == id) {
+        if !unidtk_api::widget_variants::options(&variant_module.meta).is_empty() && state.draws(id) {
+            body = body.child(controls::heading(look, "Варианты по темам"));
+            for preset in crate::menu_look::presets(state) {
+                if let Some(group) = crate::menu_look::variant_group(state, look, variant_module, &preset) {
+                    body = body.child(controls::field_heading(look, preset["name"].as_str().unwrap_or_default())).child(group);
+                }
+            }
+        }
+    }
     if host.is_some() {
         let id = id.to_string();
-        actions = actions.child(controls::button(look, "hit:eject".into(), "Вынуть на стол", ButtonKind::Normal, move |state: &mut S, tx: &mut Tx| {
-            state.apply(vec![json!({ "op": "eject", "id": id })], tx);
-        }));
+        body = body.child(
+            row().gap(8.0).py(8.0).flex_wrap().child(controls::button(
+                look,
+                "hit:eject".into(),
+                "Вынуть на стол",
+                ButtonKind::Normal,
+                move |state: &mut S, tx: &mut Tx| {
+                    state.apply(vec![json!({ "op": "eject", "id": id })], tx);
+                },
+            )),
+        );
     }
-    let declared = state.menu_ref().setting_modules.shown().is_some_and(|ids| ids.contains(id));
-    if declared || state.settings_factory(id).is_some() {
-        let id = id.to_string();
-        actions = actions.child(controls::button(look, "hit:module-settings".into(), &format!("Настроить {}…", module.name), ButtonKind::Normal, move |state: &mut S, tx: &mut Tx| {
-            menu::open_module_settings(state, &id, tx);
-        }));
+    if let Some(session) = state.menu_ref().sheet_settings.as_ref() {
+        let view = crate::settings::View::new(look, session.generation);
+        let section = el()
+            .w_full()
+            .mt(10.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.1))
+            .child(session.settings.pane(&view));
+        body = body.child(section);
     }
-    body = body.child(actions);
     menu::sheet_frame::<S>(state, look, theme, &module.name, width, height, body)
 }
 

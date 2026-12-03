@@ -3682,29 +3682,28 @@ textarea.tg-input {
 /* Colored avatars are a theme choice (avatarColor), not a Classic rule. */
 :root[data-avatar-color="true"] .tg-ava-img { filter: none; }
 
-/* Jelly material (schema v4), expanded panel: neutral table (styles.css),
-   white bubbles for incoming, the Telegram tint for own messages, white
-   frosted fields, coral instead of Classic red for pins and badges. */
-:root[data-material="jelly"] .telegram-widget.expanded {
+/* Light surface polarity (schema v5), expanded panel: frosted light table,
+   white bubbles for incoming, the Telegram tint for own messages, frosted fields. */
+:root[data-surface-tone="light"] .telegram-widget.expanded {
   --well-rgb: var(--jelly-hi-rgb);
   --accent-red: oklch(from var(--palette-coral) calc(l - 0.22) calc(c * 1.6) h);
 }
-:root[data-material="jelly"] .telegram-widget.expanded .tg-message {
+:root[data-surface-tone="light"] .telegram-widget.expanded .tg-message {
   color: rgba(var(--fg-rgb), 0.92);
   background: rgba(var(--jelly-hi-rgb), 0.82);
   box-shadow: inset 0 1px 0 rgba(var(--jelly-hi-rgb), 1), 0 1px 3px rgba(var(--fg-rgb), 0.1);
 }
-:root[data-material="jelly"] .telegram-widget.expanded .tg-message.out {
+:root[data-card-coloring="palette"] .telegram-widget.expanded .tg-message.out {
   --fg-rgb: var(--ink-tint-telegram);
   background: linear-gradient(165deg, rgb(from var(--tint-telegram) r g b / 0.95), oklch(from var(--tint-telegram) calc(l - 0.04) calc(c * 1.2) h));
 }
-:root[data-material="jelly"] .telegram-widget.expanded :is(.tg-chat-row:hover, .tg-chat-row.active, .tg-pinned-bar) {
+:root[data-surface-tone="light"] .telegram-widget.expanded :is(.tg-chat-row:hover, .tg-chat-row.active, .tg-pinned-bar) {
   background: rgba(var(--jelly-hi-rgb), 0.7);
   border-color: rgba(var(--jelly-hi-rgb), 0.9);
 }
-:root[data-material="jelly"] .telegram-widget.expanded .tg-row-preview { color: rgba(var(--fg-rgb), 0.62); }
-:root[data-material="jelly"] .telegram-widget.expanded .tg-row-title small { color: rgba(var(--fg-rgb), 0.5); }
-:root[data-material="jelly"] .telegram-widget.expanded :is(input, textarea) {
+:root[data-surface-tone="light"] .telegram-widget.expanded .tg-row-preview { color: rgba(var(--fg-rgb), 0.62); }
+:root[data-surface-tone="light"] .telegram-widget.expanded .tg-row-title small { color: rgba(var(--fg-rgb), 0.5); }
+:root[data-surface-tone="light"] .telegram-widget.expanded :is(input, textarea) {
   background: rgba(var(--jelly-hi-rgb), 0.75);
   border-radius: var(--r-full);
   box-shadow: inset 0 1px 2px rgba(var(--fg-rgb), 0.1);
@@ -3712,17 +3711,17 @@ textarea.tg-input {
 
 /* Unread badge: a chat with sound gets the light chip, a muted one the ink
    chip. These rules outrank the Classic `.muted` styling, so they restate it. */
-:root[data-material="jelly"] :is(.tg-row-unread, .tg-avatar em) {
+:root[data-surface-tone="light"] :is(.tg-row-unread, .tg-avatar em) {
   background: rgb(var(--jelly-hi-rgb));
   color: rgb(var(--fg-rgb));
   border: 0;
   box-shadow: 0 0 0 1px rgba(var(--fg-rgb), 0.18), 0 1px 2px rgba(var(--fg-rgb), 0.2);
 }
-:root[data-material="jelly"] :is(.tg-row-unread, .tg-avatar em).muted {
+:root[data-surface-tone="light"] :is(.tg-row-unread, .tg-avatar em).muted {
   background: rgb(var(--fg-rgb));
   color: rgb(var(--jelly-hi-rgb));
   box-shadow: none;
 }
 
 /* Portaled popups do not inherit the card tint. */
-:root[data-material="jelly"] [data-surface-tint="telegram"] { --card-tint: var(--tint-telegram); --fg-rgb: var(--ink-tint-telegram); }
+:root[data-card-coloring="palette"] [data-surface-tint="telegram"] { --card-tint: var(--tint-telegram); --fg-rgb: var(--ink-tint-telegram); }

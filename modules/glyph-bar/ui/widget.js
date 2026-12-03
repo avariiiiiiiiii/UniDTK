@@ -1,5 +1,7 @@
 import { invoke, listen } from '@unidtk/bridge';
 import { saveConfig, showDebugMessage, config, editMode } from '../../unidtk-core.js';
+import { getActiveTheme } from '../../theme.js';
+import { getWidgetVariant } from '../../widget-variants.js';
 
 const GB_SEGMENTS = 10;
 const GB_GAP = 3;
@@ -64,6 +66,7 @@ function renderGlyphBar(card, widgetId) {
   };
   card.classList.add("glyph-bar-widget");
   card.classList.add("no-header");
+  card.dataset.variant = getWidgetVariant("glyph-bar", widgetId) || "classic";
   const pos = config.positions[widgetId] || {};
   // Prefer saved width as square side. Cap old oversized saves (min-width:64 bug).
   let side = Math.round(pos.w || GB_SIDE_DEFAULT);
@@ -148,7 +151,7 @@ function applyGlyphBarVisual(card) {
   if (!segs.length) return;
   const { level, muted } = systemVolumeState;
   const lit = glyphBarLitCount(level, muted);
-  // Jelly draws the level as one continuous fill with a sliding knob (glyph-bar.css).
+  // The slider variant draws one continuous fill and a sliding knob.
   card.style.setProperty("--gb-lit", String(muted ? 0 : lit));
   card.style.setProperty("--gb-gap", `${GB_GAP}px`);
   card.classList.toggle("gb-has-level", !muted && lit > 0);
@@ -262,5 +265,16 @@ listen("system-volume", (event) => {
   systemVolumeReady = true;
   applyGlyphBarVisualAll();
 }).catch(() => {});
+
+function refreshGlyphBarVariants(event) {
+  if (event?.detail?.themeId && event.detail.themeId !== getActiveTheme().id) return;
+  if (event?.type === "unidtk-widget-variants-changed" && event.detail?.widgetId && event.detail.widgetId !== "glyph-bar") return;
+  document.querySelectorAll(".glyph-bar-widget").forEach((card) => {
+    card.dataset.variant = getWidgetVariant("glyph-bar", card.dataset.id) || "classic";
+  });
+}
+
+window.addEventListener("unidtk-theme-changed", refreshGlyphBarVariants);
+window.addEventListener("unidtk-widget-variants-changed", refreshGlyphBarVariants);
 
 export { renderGlyphBar, layoutGlyphBarSquares, glyphBarHeightForSide, nudgeSystemVolume, applyGlyphBarVisualAll };

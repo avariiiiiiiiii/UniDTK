@@ -7,6 +7,15 @@
     "function": "renderGlyphBar",
     "sandbox": "<div class=\"widget-header\"></div><div class=\"widget-body\"></div>"
   },
+  "variants": {
+    "default": "classic",
+    "themeDefaults": { "nothing-dark": "classic", "sea-glass": "jelly" },
+    "legacyMaterialDefaults": { "flat": "classic", "jelly": "jelly" },
+    "options": [
+      { "id": "classic", "label": "Светодиоды" },
+      { "id": "jelly", "label": "Ползунок" }
+    ]
+  },
   "tints": [
     {
       "id": "glyph-bar",

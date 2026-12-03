@@ -2,6 +2,7 @@ import { convertFileSrc, invoke, listen, openPath } from "@unidtk/bridge";
 import { getWidgets, getWidgetShortcuts, getWidgetConfig, saveWidgetConfig, getDisabledModules } from "./widgets-api.js";
 import { initMotionSystem, animate, spring, staggerEnter, fadeTransition, setMotionScale, getDuration, EASINGS, DURATIONS } from "./motion.js";
 import { initThemeSystem, applyTheme, getActiveTheme, getAllPresets, syncThemeIntoConfig, resolvePresetSize, registerThemeContracts, tintVarKey } from "./theme.js";
+import { initWidgetVariants, registerWidgetVariants, getWidgetVariant } from "./widget-variants.js";
 import { canNest, effectiveNested, moveNested } from "./nesting.js";
 import { showToast } from "./toast.js";
 import { surfaceManager } from "./surface-manager.js";
@@ -115,6 +116,7 @@ listen("sync-tasks", (event) => {
 async function loadConfig() {
   config = await getWidgetConfig().catch(() => ({ order: [], align: "left" }));
   initThemeSystem(config);
+  initWidgetVariants(config, saveConfig, { themes: getAllPresets, activeTheme: getActiveTheme });
   // Telegram dock always starts collapsed: `expanded` is runtime-only state and
   // must not be restored from disk (shell startup opened the full chat panel
   // whenever the app had quit with the widget open).
@@ -381,6 +383,7 @@ async function fetchRenderableWidgets() {
     specialType: widget.specialType || builtinSpecialTypes[widget.id] || "",
   }));
   registerThemeContracts(widgets);
+  registerWidgetVariants(widgets.filter((widget) => !widget.isFolder));
   disabledModules = new Set(await getDisabledModules());
   return widgets;
 }
@@ -2244,6 +2247,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     const active = document.activeElement;
     if (active && (active.matches("input, textarea, [contenteditable]") || active.closest?.("input, textarea, [contenteditable]"))) {
+      active.dispatchEvent(new CustomEvent("unidtk-escape-cancel", { bubbles: false }));
       active.blur();
       e.stopPropagation();
       e.preventDefault();
@@ -2318,8 +2322,8 @@ function captureDockGeometry(card) {
   const id = card.dataset.id;
   const prev = _dockGeometry.get(id);
   const widgetType = card.dataset.widgetType || id;
-  const version = config.positions[id]?.version || "digital";
-  const capabilities = widgetType === "clock" ? ["time", ...(["gooey", "gothic"].includes(version) ? ["date"] : [])] :
+  const version = getWidgetVariant(widgetType, id) || "digital";
+  const capabilities = widgetType === "clock" ? ["time", ...(version === "gooey" ? ["date"] : [])] :
     widgetType === "glyph-bar" ? ["system-volume"] : [];
   const surface = surfaceManager.getRecord(card);
   const frozen = card.classList.contains("expanded") || card._dockGeometryFrozen || card._collapseTimer ||

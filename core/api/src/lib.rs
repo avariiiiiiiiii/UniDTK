@@ -39,6 +39,7 @@ pub mod manifest;
 pub mod modules;
 pub mod paths;
 pub mod settings;
+pub mod widget_variants;
 
 // For `module_commands!`, so a module needs no `serde_json` of its own to use it.
 #[doc(hidden)]

@@ -8,8 +8,7 @@ use rune::{BlurCause, Color, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle};
 use serde_json::{json, Value};
 use unidtk_shell::controls::{glyph, readable_on, text_field};
 use unidtk_shell::motion::{Token, STANDARD};
-use unidtk_shell::theme::mix_oklch;
-use unidtk_shell::widget::{Act, Material, Theme, View};
+use unidtk_shell::widget::{Act, Theme, View};
 
 use crate::logic::{playlist_name, sync_task_label};
 use crate::Player;
@@ -328,7 +327,7 @@ pub fn time_seed() -> u64 {
 /// both Library and Settings/Graph popups.
 pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f32; 4]) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let jelly = theme.is_light_surface();
     let (w, h) = (v.frame.w, v.frame.h);
     let radius = theme.radius_surface;
     let border_col = if jelly { Color::WHITE.alpha(0.8) } else { theme.bg_elevated.alpha(0.12) };
@@ -388,22 +387,23 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
         .child(body);
 
     let mut shell = el().size(w, h).radius(radius).border(1.0, border_col);
-    if jelly {
-        let wash = mix_oklch(v.tint, theme.surface_tint, Color::WHITE);
-        shell = shell
-            .fill(wash.alpha(0.96))
-            .radial_gradient(
-                [0.15, 0.0],
-                [1.2 * w, 0.7 * h],
-                [(0.0, Color::WHITE.alpha(theme.glass_sheen * 0.55)), (0.6, Color::WHITE.alpha(0.0))],
-            )
-            .child(el().absolute(0.0, 0.0).w(w).h(1.5).fill(Color::WHITE.alpha(theme.glass_rim * 0.9)))
-            .child(el().absolute(0.0, 0.0).size(grain_size.0, grain_size.1).pixels(grain));
-    } else {
-        shell = shell.fill(theme.surface.alpha(0.95)).backdrop_blur(12.0);
-        if theme.glass_grain > 0.0 {
-            shell = shell.child(el().absolute(0.0, 0.0).size(grain_size.0, grain_size.1).pixels(grain));
-        }
+    let wash = theme.surface_wash(v.tint);
+    shell = shell.fill(wash.alpha(if jelly { 0.96 } else { 0.95 }));
+    if !jelly && theme.blur > 0.0 {
+        shell = shell.backdrop_blur(theme.blur.min(12.0));
+    }
+    if theme.glass_sheen > 0.0 {
+        shell = shell.radial_gradient(
+            [0.15, 0.0],
+            [1.2 * w, 0.7 * h],
+            [(0.0, Color::WHITE.alpha(theme.glass_sheen * 0.55)), (0.6, Color::WHITE.alpha(0.0))],
+        );
+    }
+    if theme.glass_rim > 0.0 {
+        shell = shell.child(el().absolute(0.0, 0.0).w(w).h(1.5).fill(Color::WHITE.alpha(theme.glass_rim * 0.9)));
+    }
+    if theme.glass_grain > 0.0 {
+        shell = shell.child(el().absolute(0.0, 0.0).size(grain_size.0, grain_size.1).pixels(grain));
     }
 
     // Clicking empty space inside the popup dismisses the playlist context menu if open.
@@ -434,7 +434,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
 
 fn grid_view(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let jelly = theme.is_light_surface();
     let body_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
 
     if player.library.loading && player.library.playlists.is_empty() {
@@ -647,7 +647,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
 
 fn add_view(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let jelly = theme.is_light_surface();
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);
     let surface_fill = if jelly { Color::WHITE.alpha(0.55) } else { theme.bg_elevated.alpha(0.06) };
     let border_col = if jelly { v.ink.alpha(0.16) } else { theme.bg_elevated.alpha(0.14) };
@@ -776,7 +776,7 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
 pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
     let menu = player.library.context_menu.as_ref()?;
     let theme = v.theme;
-    let jelly = theme.material == Material::Jelly;
+    let jelly = theme.is_light_surface();
     let menu_w = 220.0_f32;
     let menu_h = 128.0_f32;
     let x = menu.at.0.clamp(6.0, (v.canvas.0 - menu_w - 6.0).max(6.0));
@@ -788,11 +788,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
     let sep_col = if jelly { v.ink.alpha(0.12) } else { theme.bg_elevated.alpha(0.08) };
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);
 
-    let bg = if jelly {
-        mix_oklch(v.tint, theme.surface_tint, Color::WHITE).alpha(0.98)
-    } else {
-        theme.surface.alpha(0.98)
-    };
+    let bg = theme.surface_wash(v.tint).alpha(0.98);
     let border = if jelly { Color::WHITE.alpha(0.85) } else { theme.bg_elevated.alpha(0.14) };
 
     let mut box_el = col()

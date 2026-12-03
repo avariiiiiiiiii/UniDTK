@@ -12,14 +12,21 @@ import { invoke } from "@unidtk/bridge";
 import { getWidgets, getDefaultWidgetConfig, getDisabledModules, setModuleEnabled } from "./widgets-api.js";
 import { config, saveConfig, syncWidgets, relayoutWidgets, escapeHtml, enterArrangeMode, moveWidgetToHost } from "./unidtk-core.js";
 import { openSheet } from "./popup.js";
+import { surfaceManager } from "./surface-manager.js";
 import {
   getActiveTheme,
   getAllPresets,
+  getEffectivePreset,
+  isBuiltinModified,
   setLiveToken,
   commitLiveChange,
   selectPreset,
-  saveCustomPreset,
+  createBlankCustomPreset,
+  renameCustomPreset,
   deleteCustomPreset,
+  restoreCustomPreset,
+  resetBuiltinPreset,
+  restoreBuiltinOverrides,
   resetSizesToPreset,
   PALETTE_SLOTS,
   getTintTargets,
@@ -34,6 +41,7 @@ import {
   addItems, removeItem, renameItem, replaceItemTarget, missingTargets, pickTarget, clipboardDrafts,
 } from "./folders.js";
 import { hydrateShortcutIcons } from "./shortcut-icons.js";
+import { getVariantWidgets, getWidgetVariant, setWidgetVariant, restoreWidgetVariantBindings } from "./widget-variants.js";
 
 // One submission per click: the control stays disabled while its action is
 // in flight, so a double click cannot create a folder or shortcut twice.
@@ -106,6 +114,12 @@ function renderShell() {
  */
 export function handleMenuEscape() {
   if (!isMenuOpen()) return false;
+  if (closeThemeContextMenu()) return true;
+  if (renamingThemeId) {
+    renamingThemeId = null;
+    if (currentView === "look") renderLook();
+    return true;
+  }
   if (currentView === "vpn") showView("desk");
   else closeMenu();
   return true;
@@ -129,6 +143,8 @@ function onPanelKeydown(e) {
 }
 
 function showView(view) {
+  closeThemeContextMenu();
+  renamingThemeId = null;
   currentView = view;
   panel.querySelectorAll(".menu-tab").forEach((t) => {
     const active = t.dataset.tab === view;
@@ -176,6 +192,8 @@ export function openFoldersFor(folderId) {
 
 export function closeMenu({ restoreFocus = true } = {}) {
   if (!isMenuOpen()) return;
+  closeThemeContextMenu();
+  renamingThemeId = null;
   clearHighlight();
   panel.classList.remove("open");
   panel.classList.add("closing");
@@ -250,11 +268,20 @@ function widgetStatus(w, widgets, disabled) {
   return host ? `внутри «${host.name}»` : stateNoun(w, moduleState(w, disabled));
 }
 
+function variantSelect(widget, themeId, attribute) {
+  const selected = getWidgetVariant(widget.id, widget.id, themeId);
+  const value = attribute === "data-variant-theme" ? themeId : widget.id;
+  return `<select class="menu-select" ${attribute}="${escapeHtml(value)}" aria-label="${escapeHtml(widget.name)} — ${escapeHtml(getAllPresets().find((theme) => theme.id === themeId)?.name || themeId)}">
+    ${widget.options.map((option) => `<option value="${escapeHtml(option.id)}" ${option.id === selected ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}
+  </select>`;
+}
+
 function openWidgetSheet(w, origin, widgets, disabled) {
   openSheet(panel, origin, w.name, (body) => {
     const state = moduleState(w, disabled);
     const states = w.backend ? ["desk", "background", "off"] : ["desk", "off"];
     const host = nestingHost(w.id, widgets);
+    const variantWidget = getVariantWidgets().find((widget) => widget.id === w.id);
     body.innerHTML = `
       <p class="menu-note">${escapeHtml(w.description || "")}</p>
       <div class="menu-pills" role="radiogroup" aria-label="${escapeHtml(w.name)}">
@@ -263,10 +290,17 @@ function openWidgetSheet(w, origin, widgets, disabled) {
         `).join("")}
       </div>
       <p class="menu-note">${host ? `Сейчас внутри «${escapeHtml(host.name)}».` : `Сейчас ${stateNoun(w, state)}.`}</p>
+      ${variantWidget ? `
+        <h3 class="menu-heading">Варианты по темам</h3>
+        ${getAllPresets().map((theme) => `<label class="menu-field"><span class="menu-field-label">${escapeHtml(theme.name)}${theme.id === getActiveTheme().id ? " · текущая" : ""}</span>${variantSelect(variantWidget, theme.id, "data-variant-theme")}</label>`).join("")}
+      ` : ""}
       <div class="menu-actions">
         ${host ? `<button type="button" class="menu-btn" data-eject>Вынуть на стол</button>` : ""}
         ${w.settingsView ? `<button type="button" class="menu-btn" data-settings>Настроить ${escapeHtml(w.name)}…</button>` : ""}
       </div>`;
+    body.querySelectorAll("[data-variant-theme]").forEach((select) => {
+      select.addEventListener("change", () => runOnce(select, () => setWidgetVariant(select.dataset.variantTheme, w.id, select.value)));
+    });
     body.querySelectorAll("[data-state]").forEach((pill) => {
       pill.addEventListener("click", () => runOnce(pill, async () => {
         await setModuleState(w, disabled, pill.dataset.state);
@@ -716,50 +750,73 @@ const SLOT_LABELS = {
   lilac: "Цвет 4", peach: "Цвет 5", magenta: "Цвет 6", coral: "Коралловый",
 };
 
-// `material` limits a control to the material where it has an effect: jelly
-// cards draw text in ink derived from their tint, flat cards ignore the palette.
+// Secondary color fields in "Тонкая настройка" (only visibly painted tokens).
 const PALETTE_FIELDS = [
-  { field: "accent", label: "Акцент", kind: "hex", material: "flat" },
-  { field: "fgRgb", label: "Текст и значки", kind: "rgb", material: "flat" },
-  { field: "bgElevRgb", label: "Оттенок элементов", kind: "rgb" },
-  { field: "surfaceRgb", label: "Фон панелей", kind: "rgb" },
-  { field: "surfaceDeepRgb", label: "Глубокий фон", kind: "rgb" },
-  { field: "scrimRgb", label: "Затемнение", kind: "rgb" },
+  { field: "surfaceRgb", label: "Фон панелей", kind: "rgb", mode: "palette" },
+  { field: "bgElevRgb", label: "Подсветка и рамки", kind: "rgb" },
+  { field: "scrimRgb", label: "Тени и подложки", kind: "rgb" },
   { field: "statusOk", label: "Статус: норма", kind: "hex" },
   { field: "statusWarn", label: "Статус: внимание", kind: "hex" },
   { field: "statusError", label: "Статус: ошибка", kind: "hex" },
-  { field: "statusInfo", label: "Статус: сведения", kind: "hex" },
 ];
 
 const pct = (v) => `${Math.round(v * 100)}%`;
-// One generic live-preview/commit handler serves every slider.
-// radiusStrip shows its top value as a full pill (999 px).
-const SLIDERS = [
+
+// Unified elementary optics — every slider works in every theme.
+const OPTICS_SLIDERS = [
   { field: "glassOpacity", label: "Плотность стекла", min: 0.4, max: 1, step: 0.02, fmt: pct },
   { field: "blur", label: "Размытие фона", min: 0, max: 36, step: 4, fmt: (v) => `${v} пикс.` },
-  { field: "radiusCard", label: "Скругление углов", min: 0, max: 28, step: 2, fmt: (v) => `${v} пикс.`,
-    also: (v) => setLiveToken("radiusSurface", v + 8) },
-  { field: "motionScale", label: "Длительность анимаций", min: 0, max: 2, step: 0.05, fmt: (v) => (v === 0 ? "без анимаций" : `×${Number(v).toFixed(2)}`) },
   { field: "glassGrain", label: "Зерно", min: 0, max: 1, step: 0.02, fmt: pct },
-  { field: "glassDepth", label: "Тёмная кромка", min: 0, max: 1, step: 0.05, fmt: pct },
   { field: "glassSheen", label: "Блик", min: 0, max: 1, step: 0.05, fmt: pct },
   { field: "glassRim", label: "Светлый ободок", min: 0, max: 1, step: 0.05, fmt: pct },
+  { field: "glassDepth", label: "Тёмная кромка", min: 0, max: 1, step: 0.05, fmt: pct },
+  { field: "borderOpacity", label: "Обводка карточек", min: 0, max: 0.4, step: 0.02, fmt: pct },
   { field: "glassShadow", label: "Тень", min: 0, max: 1, step: 0.05, fmt: pct },
   { field: "shadowOffset", label: "Сдвиг тени", min: 0, max: 24, step: 1, fmt: (v) => `${v} пикс.` },
-  { field: "inkDepth", label: "Светлота текста", min: 0.15, max: 0.38, step: 0.01, fmt: (v) => Number(v).toFixed(2), material: "jelly" },
   { field: "surfaceTint", label: "Оттенок раскрытых окон", min: 0, max: 1, step: 0.05, fmt: pct },
+];
+
+const GEOMETRY_SLIDERS = [
+  { field: "radiusCard", label: "Скругление углов", min: 0, max: 28, step: 2, fmt: (v) => `${v} пикс.`,
+    also: (v) => setLiveToken("radiusSurface", v + 8) },
   { field: "radiusStrip", label: "Скругление полос", min: 0, max: 64, step: 2, fmt: (v) => (v >= 64 ? "пилюля" : `${v} пикс.`),
     toUi: (v) => Math.min(64, v), fromUi: (v) => (v >= 64 ? 999 : v) },
 ];
 
+const INK_SLIDER = {
+  field: "inkDepth", label: "Насыщенность авто-текста", min: 0.15, max: 0.38, step: 0.01,
+  fmt: (v) => Number(v).toFixed(2),
+};
+
+const MOTION_SLIDER = {
+  field: "motionScale", label: "Длительность анимаций", min: 0, max: 2, step: 0.05,
+  fmt: (v) => (v === 0 ? "без анимаций" : `×${Number(v).toFixed(2)}`),
+};
+
+const ALL_SLIDERS = [...OPTICS_SLIDERS, ...GEOMETRY_SLIDERS, INK_SLIDER, MOTION_SLIDER];
+
 const CHOICES = [
-  { field: "motionProfile", label: "Характер анимаций", options: [["responsive", "Отзывчивый"], ["balanced", "Сбалансированный"], ["fluid", "Плавный"]] },
-  // Must stay in sync with FONT_BODY_OPTIONS in theme.js (exact strings).
+  // Must stay in sync with FONT_DISPLAY_OPTIONS / FONT_BODY_OPTIONS in theme.js (exact strings).
+  { field: "fontDisplay", label: "Шрифт заголовков", options: [["'Ndot', monospace", "Ndot"], ["'Geist', sans-serif", "Geist"], ["'Segoe UI', 'Geist', sans-serif", "Segoe UI"], ["system-ui, sans-serif", "Системный"]] },
   { field: "fontBody", label: "Шрифт текста", options: [["'Geist', sans-serif", "Geist"], ["'Segoe UI', 'Geist', sans-serif", "Segoe UI"], ["system-ui, sans-serif", "Системный"], ["'Ndot', monospace", "Ndot"]] },
-  { field: "material", label: "Материал карточек", options: [["flat", "Плоское стекло"], ["jelly", "Морское стекло"]] },
+  { field: "motionProfile", label: "Характер анимаций", options: [["responsive", "Отзывчивый"], ["balanced", "Сбалансированный"], ["fluid", "Плавный"]] },
 ];
 
 let fineOpen = false;
+let renamingThemeId = null;
+let themeContextMenuEl = null;
+
+function closeThemeContextMenu() {
+  if (!themeContextMenuEl) return false;
+  const el = themeContextMenuEl;
+  themeContextMenuEl = null;
+  if (surfaceManager.getRecord(el)) {
+    surfaceManager.closeSurface(el);
+  } else if (el.isConnected) {
+    el.remove();
+  }
+  return true;
+}
 
 function rgbToHex(rgb) {
   const m = String(rgb || "").match(/(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/);
@@ -780,40 +837,233 @@ function safeColor(value, fallback = "#ffffff") {
   return /^#[0-9a-fA-F]{6}$/.test(value) ? value : fallback;
 }
 
-function renderLook() {
+function renderSliderHtml(sl, t) {
+  const v = Number(t[sl.field] ?? 0);
+  const ui = sl.toUi ? sl.toUi(v) : v;
+  return `
+    <label class="menu-field">
+      <span class="menu-field-label">${sl.label}<output data-out="${sl.field}">${sl.fmt(ui)}</output></span>
+      <input type="range" class="menu-range" data-slider="${sl.field}" min="${sl.min}" max="${sl.max}" step="${sl.step}" value="${ui}">
+    </label>`;
+}
+
+function startThemeRename(presetId) {
+  const target = getAllPresets().find((p) => p.id === presetId && !p.isBuiltin);
+  if (!target) return;
+  closeThemeContextMenu();
+  renamingThemeId = presetId;
+  renderLook();
+  const input = panel?.querySelector(`.menu-theme-rename[data-rename-preset="${CSS.escape(presetId)}"]`);
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function openThemeContextMenu(presetId, clientX, clientY, originEl) {
+  closeThemeContextMenu();
+  const preset = getAllPresets().find((p) => p.id === presetId);
+  if (!preset) return;
+
+  const menu = document.createElement("div");
+  menu.className = "menu-theme-ctx";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", `Действия для темы «${preset.name}»`);
+
+  if (preset.isBuiltin) {
+    const modified = isBuiltinModified(preset.id);
+    menu.innerHTML = `
+      <button type="button" class="menu-theme-ctx-item" role="menuitem" data-ctx="reset" ${modified ? "" : "disabled"}>
+        Сбросить к исходным
+      </button>`;
+  } else {
+    menu.innerHTML = `
+      <button type="button" class="menu-theme-ctx-item" role="menuitem" data-ctx="rename">Переименовать</button>
+      <button type="button" class="menu-theme-ctx-item menu-theme-ctx-danger" role="menuitem" data-ctx="delete">Удалить</button>`;
+  }
+
+  menu.style.left = `${Math.max(8, clientX)}px`;
+  menu.style.top = `${Math.max(8, clientY)}px`;
+  document.body.appendChild(menu);
+
+  // Clamp within viewport after mount so menu never clips off the right/bottom edge.
+  const rect = menu.getBoundingClientRect();
+  const clampedX = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
+  const clampedY = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${clampedX}px`;
+  menu.style.top = `${clampedY}px`;
+
+  themeContextMenuEl = menu;
+  menu.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-ctx]");
+    if (!item || item.disabled) return;
+    const action = item.dataset.ctx;
+    closeThemeContextMenu();
+    if (action === "rename") {
+      startThemeRename(preset.id);
+    } else if (action === "delete") {
+      const snap = deleteCustomPreset(preset.id);
+      if (renamingThemeId === preset.id) renamingThemeId = null;
+      renderLook();
+      if (snap) {
+        showUndo(`Тема «${snap.preset.name}» удалена`, () => {
+          const restored = restoreCustomPreset(snap.preset, snap.index, { activate: snap.wasActive });
+          if (restored) restoreWidgetVariantBindings(restored.id, snap.variants);
+          renderLook();
+        });
+      }
+    } else if (action === "reset") {
+      const snap = resetBuiltinPreset(preset.id);
+      renderLook();
+      if (snap) {
+        showUndo(`Тема «${preset.name}» сброшена`, () => {
+          restoreBuiltinOverrides(preset.id, snap);
+          renderLook();
+        });
+      }
+    }
+  });
+
+  surfaceManager.openSurface(menu, {
+    origin: originEl,
+    display: "flex",
+    closeOnOutsideClick: true,
+    onClosed: () => {
+      if (themeContextMenuEl === menu) themeContextMenuEl = null;
+      menu.remove();
+    },
+  });
+}
+
+function renderLook(opts = {}) {
   const pane = panel.querySelector("#pane-look");
+  const prevScroll = pane.querySelector(".menu-themes")?.scrollLeft || 0;
   const t = getActiveTheme();
   const presets = getAllPresets();
   const accents = [...new Set(PALETTE_SLOTS.map((s) => safeColor(t.palette?.[s], "")).filter(Boolean))];
-  const jelly = t.material === "jelly";
-  const forMaterial = (spec) => !spec.material || spec.material === t.material;
+  const paletteMode = t.cardColorMode === "palette";
+  const forMode = (spec) => !spec.mode || spec.mode === t.cardColorMode;
+  const variantWidgets = getVariantWidgets();
 
   pane.innerHTML = `
-    <h3 class="menu-heading">Тема</h3>
+    <h3 class="menu-sec-head menu-sec-first">Тема</h3>
     <div class="menu-themes" role="radiogroup" aria-label="Тема">
-      ${presets.map((p) => `
-        <button type="button" class="menu-theme" role="radio" aria-checked="${p.id === t.id}" data-preset="${escapeHtml(p.id)}"
-          data-material="${p.material === "jelly" ? "jelly" : "flat"}"
-          style="--theme-card-bg: rgb(${escapeHtml(p.surfaceRgb || "18, 18, 24")}); --theme-card-fg: rgb(${escapeHtml(p.fgRgb || "255, 255, 255")}); --theme-card-accent: ${safeColor(p.accent, "#d71921")};">
-          <span class="menu-theme-swatch" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span class="menu-theme-name">${escapeHtml(p.name)}</span>
-        </button>
-      `).join("")}
+      ${presets.map((p) => {
+        const eff = getEffectivePreset(p.id);
+        const isPalette = eff.cardColorMode === "palette";
+        const isRenaming = !p.isBuiltin && renamingThemeId === p.id;
+        const swatchHtml = isPalette
+          ? `<span style="background: ${safeColor(eff.accent, "#4a5fc1")}; opacity: 1;"></span>
+             <span style="background: ${safeColor(eff.palette?.[tintSlot(eff, "clock")] || eff.palette?.lilac, "#c9b8f2")}; opacity: 1;"></span>
+             <span style="background: ${safeColor(eff.palette?.[tintSlot(eff, "folder")] || eff.palette?.mint, "#b5e8b0")}; opacity: 1;"></span>`
+          : `<span style="background: ${safeColor(eff.accent, "#d71921")}; opacity: 1;"></span>
+             <span style="background: rgb(${escapeHtml(eff.bgBase || "15, 18, 30")}); opacity: 1; box-shadow: inset 0 0 0 1px rgba(${escapeHtml(eff.fgRgb || "255, 255, 255")}, 0.18);"></span>
+             <span></span>`;
+        return `
+        <div class="menu-theme" role="radio" tabindex="0" aria-checked="${p.id === t.id}"
+          data-preset="${escapeHtml(p.id)}" data-builtin="${p.isBuiltin ? "true" : "false"}"
+          data-sheen="${Number(eff.glassSheen) > 0 ? "true" : "false"}"
+          style="--theme-card-bg: rgb(${escapeHtml(eff.surfaceRgb || "18, 18, 24")}); --theme-card-fg: rgb(${escapeHtml(eff.fgRgb || "255, 255, 255")}); --theme-card-accent: ${safeColor(eff.accent, "#d71921")};">
+          <span class="menu-theme-swatch" aria-hidden="true">${swatchHtml}</span>
+          ${isRenaming
+            ? `<input type="text" class="menu-theme-rename" data-rename-preset="${escapeHtml(p.id)}" value="${escapeHtml(p.name)}" maxlength="32" aria-label="Название темы">`
+            : `<span class="menu-theme-name">${escapeHtml(p.name)}</span>`}
+        </div>`;
+      }).join("")}
+      <button type="button" class="menu-theme menu-theme-add" id="btnAddTheme" aria-label="Создать новую тему">
+        <span class="menu-theme-add-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </span>
+        <span class="menu-theme-add-label">Новая</span>
+      </button>
     </div>
 
-    ${jelly ? `<h3 class="menu-heading">Цвета</h3>
-    <div class="menu-accents" role="radiogroup" aria-label="Акцентный цвет">
-      ${accents.map((c) => `
-        <button type="button" class="menu-accent" role="radio" aria-checked="${c.toLowerCase() === String(t.accent).toLowerCase()}"
-          data-accent="${c}" style="background: ${c};" aria-label="Акцент ${c}"></button>
-      `).join("")}
+    ${variantWidgets.length ? `
+      <h3 class="menu-sec-head">Варианты виджетов</h3>
+      <div class="menu-variants">
+        ${variantWidgets.map((widget) => `<label class="menu-variant-row"><span>${escapeHtml(widget.name)}</span>${variantSelect(widget, t.id, "data-variant-widget")}</label>`).join("")}
+      </div>
+    ` : ""}
+
+    <h3 class="menu-sec-head">Цвета</h3>
+    <span class="menu-field-label">Окраска карточек</span>
+    <div class="menu-pills" role="radiogroup" aria-label="Окраска карточек">
+      <button type="button" class="menu-pill" role="radio" data-choice="cardColorMode" data-value="&quot;single&quot;" aria-checked="${!paletteMode}">Единый цвет</button>
+      <button type="button" class="menu-pill" role="radio" data-choice="cardColorMode" data-value="&quot;palette&quot;" aria-checked="${paletteMode}">Палитра</button>
     </div>
-    <div class="menu-actions">
-      <button type="button" class="menu-btn" id="btnShuffle">Перемешать цвета</button>
-    </div>` : ""}
+
+    ${paletteMode ? `
+      <div class="menu-colors" style="margin-top: 10px;">
+        <label class="menu-color"><input type="color" data-field="accent" data-kind="hex" value="${safeColor(t.accent, "#4a5fc1")}"><span>Акцентный цвет</span></label>
+      </div>
+      <div class="menu-accents" role="radiogroup" aria-label="Акцентный цвет">
+        ${accents.map((c) => `
+          <button type="button" class="menu-accent" role="radio" aria-checked="${c.toLowerCase() === String(t.accent).toLowerCase()}"
+            data-accent="${c}" style="background: ${c};" aria-label="Акцент ${c}"></button>
+        `).join("")}
+      </div>
+      <div class="menu-actions">
+        <button type="button" class="menu-btn" id="btnShuffle">Перемешать цвета</button>
+      </div>
+    ` : `
+      <div class="menu-colors" style="margin-top: 10px;">
+        <label class="menu-color"><input type="color" data-field="accent" data-kind="hex" value="${safeColor(t.accent, "#d71921")}"><span>Акцент</span></label>
+        <label class="menu-color"><input type="color" data-field="bgBase" data-kind="rgb" value="${rgbToHex(t.bgBase)}"><span>Фон карточек</span></label>
+        <label class="menu-color"><input type="color" data-field="fgRgb" data-kind="rgb" value="${rgbToHex(t.fgRgb)}"><span>Текст и значки</span></label>
+        <label class="menu-color"><input type="color" data-field="surfaceRgb" data-kind="rgb" value="${rgbToHex(t.surfaceRgb)}"><span>Фон панелей</span></label>
+      </div>
+    `}
 
     <details class="menu-details" id="lookFine" ${fineOpen ? "open" : ""}>
       <summary>Тонкая настройка</summary>
+
+      <h4 class="menu-subhead">Поверхность и оптика</h4>
+      ${OPTICS_SLIDERS.map((sl) => renderSliderHtml(sl, t)).join("")}
+
+      <h4 class="menu-subhead">Геометрия</h4>
+      ${GEOMETRY_SLIDERS.map((sl) => renderSliderHtml(sl, t)).join("")}
+      <div class="menu-actions">
+        <button type="button" class="menu-btn" id="btnResetSizes">Размеры виджетов как в теме</button>
+      </div>
+
+      <h4 class="menu-subhead">Палитра и поверхности</h4>
+      ${paletteMode ? `
+        ${renderSliderHtml(INK_SLIDER, t)}
+        <span class="menu-field-label">Палитра оттенков</span>
+        <div class="menu-colors">
+          ${PALETTE_SLOTS.map((slot) => `
+            <label class="menu-color"><input type="color" data-slot="${slot}" value="${safeColor(t.palette?.[slot])}"><span>${SLOT_LABELS[slot]}</span></label>
+          `).join("")}
+        </div>
+
+        <span class="menu-field-label">Каким цветом окрашено</span>
+        <div class="menu-tints">
+          ${getTintTargets().map(({ id: target, label }) => `
+            <div class="menu-tint">
+              <span>${escapeHtml(label)}</span>
+              <div class="menu-tint-dots" role="radiogroup" aria-label="${escapeHtml(label)}">
+                ${PALETTE_SLOTS.map((s) => `
+                  <button type="button" class="menu-tint-dot" role="radio" data-target="${target}" data-slot="${s}"
+                    aria-checked="${tintSlot(t, target) === s}" aria-label="${SLOT_LABELS[s]}"
+                    style="background: ${safeColor(t.palette?.[s])};"></button>
+                `).join("")}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+
+      <span class="menu-field-label">Дополнительные цвета и статусы</span>
+      <div class="menu-colors">
+        ${PALETTE_FIELDS.filter(forMode).map((f) => `
+          <label class="menu-color"><input type="color" data-field="${f.field}" data-kind="${f.kind}"
+            value="${f.kind === "rgb" ? rgbToHex(t[f.field]) : safeColor(t[f.field])}"><span>${f.label}</span></label>
+        `).join("")}
+      </div>
+
+      <h4 class="menu-subhead">Шрифты и анимации</h4>
       ${[...CHOICES, ...getLookOptions()].map((c) => `
         <div class="menu-field">
           <span class="menu-field-label">${c.label}</span>
@@ -825,78 +1075,103 @@ function renderLook() {
           </div>
         </div>
       `).join("")}
-
-      ${SLIDERS.filter(forMaterial).map((sl) => {
-        const v = Number(t[sl.field] ?? 0);
-        const ui = sl.toUi ? sl.toUi(v) : v;
-        return `
-          <label class="menu-field">
-            <span class="menu-field-label">${sl.label}<output data-out="${sl.field}">${sl.fmt(ui)}</output></span>
-            <input type="range" class="menu-range" data-slider="${sl.field}" min="${sl.min}" max="${sl.max}" step="${sl.step}" value="${ui}">
-          </label>`;
-      }).join("")}
-
-      ${jelly ? `<span class="menu-field-label">Палитра оттенков</span>
-      <div class="menu-colors">
-        ${PALETTE_SLOTS.map((slot) => `
-          <label class="menu-color"><input type="color" data-slot="${slot}" value="${safeColor(t.palette?.[slot])}"><span>${SLOT_LABELS[slot]}</span></label>
-        `).join("")}
-      </div>
-
-      <span class="menu-field-label">Каким цветом окрашено</span>
-      <div class="menu-tints">
-        ${getTintTargets().map(({ id: target, label }) => `
-          <div class="menu-tint">
-            <span>${escapeHtml(label)}</span>
-            <div class="menu-tint-dots" role="radiogroup" aria-label="${escapeHtml(label)}">
-              ${PALETTE_SLOTS.map((s) => `
-                <button type="button" class="menu-tint-dot" role="radio" data-target="${target}" data-slot="${s}"
-                  aria-checked="${tintSlot(t, target) === s}" aria-label="${SLOT_LABELS[s]}"
-                  style="background: ${safeColor(t.palette?.[s])};"></button>
-              `).join("")}
-            </div>
-          </div>
-        `).join("")}
-      </div>` : ""}
-
-      <span class="menu-field-label">Текст, фоны и статусы</span>
-      <div class="menu-colors">
-        ${PALETTE_FIELDS.filter(forMaterial).map((f) => `
-          <label class="menu-color"><input type="color" data-field="${f.field}" data-kind="${f.kind}"
-            value="${f.kind === "rgb" ? rgbToHex(t[f.field]) : safeColor(t[f.field])}"><span>${f.label}</span></label>
-        `).join("")}
-      </div>
-
-      <span class="menu-field-label">Свои темы</span>
-      <form class="menu-inline-form" id="presetForm">
-        <input type="text" class="menu-input" id="presetName" placeholder="Название темы" maxlength="32" aria-label="Название темы">
-        <button type="submit" class="menu-btn">Сохранить текущую</button>
-      </form>
-      ${presets.filter((p) => !p.isBuiltin).map((p) => `
-        <div class="menu-row">
-          <span class="menu-row-text"><span class="menu-row-name">${escapeHtml(p.name)}</span></span>
-          <button type="button" class="menu-icon-btn" data-delete-preset="${escapeHtml(p.id)}" aria-label="Удалить тему «${escapeHtml(p.name)}»">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-          </button>
-        </div>
-      `).join("")}
-      <div class="menu-actions">
-        <button type="button" class="menu-btn" id="btnResetSizes">Размеры виджетов как в теме</button>
-      </div>
+      ${renderSliderHtml(MOTION_SLIDER, t)}
     </details>
   `;
 
-  pane.querySelectorAll("[data-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const before = getActiveTheme().id;
-      selectPreset(btn.dataset.preset);
-      renderLook();
-      if (before !== btn.dataset.preset) {
-        showUndo(`Тема «${getActiveTheme().name}»`, () => {
-          selectPreset(before);
-          renderLook();
-        });
+  const strip = pane.querySelector(".menu-themes");
+  if (strip) {
+    strip.scrollLeft = prevScroll;
+    if (opts.scrollToAdd) {
+      pane.querySelector("#btnAddTheme")?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "end" });
+    }
+    strip.addEventListener("wheel", (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && strip.scrollWidth > strip.clientWidth) {
+        strip.scrollLeft += e.deltaY;
+        e.preventDefault();
       }
+    }, { passive: false });
+  }
+
+  pane.querySelectorAll("[data-variant-widget]").forEach((select) => {
+    select.addEventListener("change", () => runOnce(select, () => setWidgetVariant(t.id, select.dataset.variantWidget, select.value)));
+  });
+
+  pane.querySelectorAll("[data-preset]").forEach((card) => {
+    const presetId = card.dataset.preset;
+    const isBuiltin = card.dataset.builtin === "true";
+    card.addEventListener("click", (e) => {
+      if (e.target.closest(".menu-theme-rename")) return;
+      closeThemeContextMenu();
+      const before = getActiveTheme().id;
+      if (before === presetId) return; // Keep DOM intact so dblclick always fires reliably.
+      renamingThemeId = null;
+      selectPreset(presetId);
+      renderLook();
+      showUndo(`Тема «${getActiveTheme().name}»`, () => {
+        selectPreset(before);
+        renderLook();
+      });
+    });
+    card.addEventListener("keydown", (e) => {
+      if (e.target.closest(".menu-theme-rename")) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        card.click();
+      } else if (e.key === "F2" && !isBuiltin) {
+        e.preventDefault();
+        startThemeRename(presetId);
+      }
+    });
+    card.addEventListener("dblclick", (e) => {
+      if (isBuiltin || e.target.closest(".menu-theme-rename")) return;
+      e.preventDefault();
+      startThemeRename(presetId);
+    });
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openThemeContextMenu(presetId, e.clientX, e.clientY, card);
+    });
+  });
+
+  pane.querySelectorAll(".menu-theme-rename").forEach((input) => {
+    const presetId = input.dataset.renamePreset;
+    let cancelled = false;
+    let settled = false;
+    const finish = (commit) => {
+      if (settled) return;
+      settled = true;
+      renamingThemeId = null;
+      if (commit && !cancelled) {
+        renameCustomPreset(presetId, input.value);
+      }
+      renderLook();
+    };
+    input.addEventListener("unidtk-escape-cancel", () => { cancelled = true; });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(true);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelled = true;
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(!cancelled));
+  });
+
+  pane.querySelector("#btnAddTheme")?.addEventListener("click", () => {
+    closeThemeContextMenu();
+    renamingThemeId = null;
+    const { preset, previousId } = createBlankCustomPreset();
+    renderLook({ scrollToAdd: true });
+    showUndo(`Создана «${preset.name}»`, () => {
+      deleteCustomPreset(preset.id);
+      if (previousId) selectPreset(previousId);
+      renderLook();
     });
   });
 
@@ -930,7 +1205,7 @@ function renderLook() {
   });
 
   pane.querySelectorAll("[data-slider]").forEach((input) => {
-    const spec = SLIDERS.find((sl) => sl.field === input.dataset.slider);
+    const spec = ALL_SLIDERS.find((sl) => sl.field === input.dataset.slider);
     input.addEventListener("input", () => {
       const ui = parseFloat(input.value);
       const value = spec.fromUi ? spec.fromUi(ui) : ui;
@@ -964,29 +1239,9 @@ function renderLook() {
       const value = input.dataset.kind === "rgb" ? hexToRgb(input.value) : input.value;
       if (value !== null) setLiveToken(input.dataset.field, value);
     });
-    input.addEventListener("change", () => commitLiveChange());
-  });
-
-  pane.querySelector("#presetForm").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const name = pane.querySelector("#presetName").value.trim();
-    if (!name) return;
-    saveCustomPreset(name, getActiveTheme());
-    showToast(`Тема «${name}» сохранена`);
-    renderLook();
-  });
-
-  pane.querySelectorAll("[data-delete-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const preset = getAllPresets().find((p) => p.id === btn.dataset.deletePreset);
-      deleteCustomPreset(btn.dataset.deletePreset);
+    input.addEventListener("change", () => {
+      commitLiveChange();
       renderLook();
-      if (preset) {
-        showUndo(`Тема «${preset.name}» удалена`, () => {
-          saveCustomPreset(preset.name, preset);
-          renderLook();
-        });
-      }
     });
   });
 
@@ -1011,7 +1266,6 @@ async function renderVpn() {
       // The settings contract (frozen page: the first subscription only).
       invoke("settings_get", { module: "vpn" }).then((s) => ({
         subscription_url: s.values.subscriptions?.value?.[0] ?? "",
-        home_server: s.values.home_server?.value ?? {},
       })),
       invoke("vpn_status").catch(() => null),
     ]);
@@ -1039,9 +1293,6 @@ async function renderVpn() {
     return;
   }
 
-  const home = settings.home_server || {
-    enabled: false, host: "", port: 443, uuid: "", public_key: "", short_id: "", sni: "", subnet: "10.10.0.0/16",
-  };
   const statusLabel = !status ? "Состояние неизвестно" : status.connected ? "Подключено" : "Отключено";
   const field = (id, label, value, placeholder, type = "text") => `
     <label class="menu-field">
@@ -1067,28 +1318,6 @@ async function renderVpn() {
         <span class="menu-slider" aria-hidden="true"></span>
       </label>
     </div>
-
-    <h3 class="menu-heading">Домашний сервер</h3>
-    <div class="menu-row">
-      <span class="menu-row-text">
-        <span class="menu-row-name">Прямое подключение к своему серверу</span>
-        <span class="menu-row-sub">Отдельно от подписки, протокол VLESS Reality</span>
-      </span>
-      <label class="menu-switch">
-        <input type="checkbox" id="homeServerToggle" ${home.enabled ? "checked" : ""} aria-label="Домашний сервер">
-        <span class="menu-slider" aria-hidden="true"></span>
-      </label>
-    </div>
-    <form class="menu-form" id="homeServerForm" ${home.enabled ? "" : "hidden"}>
-      ${field("hsHost", "Адрес сервера", home.host, "IP или домен")}
-      ${field("hsPort", "Порт", home.port || 443, "443", "number")}
-      ${field("hsUuid", "UUID пользователя", home.uuid, "xxxxxxxx-xxxx-…")}
-      ${field("hsPublicKey", "Открытый ключ", home.public_key, "Reality public key")}
-      ${field("hsShortId", "Короткий ID", home.short_id, "Reality short id")}
-      ${field("hsSni", "Имя сервера (SNI)", home.sni, "example.com")}
-      ${field("hsSubnet", "Домашняя подсеть", home.subnet || "10.10.0.0/16", "10.10.0.0/16")}
-      <button type="submit" class="menu-btn menu-btn-primary">Сохранить сервер</button>
-    </form>
   `;
 
   pane.querySelector("[data-back]").addEventListener("click", () => {
@@ -1116,40 +1345,5 @@ async function renderVpn() {
       toggle.checked = !toggle.checked;
       showToast(`Автоподключение не сохранено: ${err?.message || err}`, { tone: "error" });
     }
-  });
-
-  const homeForm = pane.querySelector("#homeServerForm");
-  const homeToggle = pane.querySelector("#homeServerToggle");
-  const saveHome = async () => {
-    await invoke("settings_set", {
-      module: "vpn",
-      key: "home_server",
-      value: {
-        enabled: homeToggle.checked,
-        host: pane.querySelector("#hsHost").value.trim(),
-        port: parseInt(pane.querySelector("#hsPort").value, 10) || 443,
-        uuid: pane.querySelector("#hsUuid").value.trim(),
-        public_key: pane.querySelector("#hsPublicKey").value.trim(),
-        short_id: pane.querySelector("#hsShortId").value.trim(),
-        sni: pane.querySelector("#hsSni").value.trim(),
-        subnet: pane.querySelector("#hsSubnet").value.trim() || "10.10.0.0/16",
-      },
-    });
-  };
-  // The switch saves by itself: turning the server off must not wait for a
-  // second click on a form that is now hidden.
-  homeToggle.addEventListener("change", () => {
-    homeForm.hidden = !homeToggle.checked;
-    runOnce(homeToggle, async () => {
-      await saveHome();
-      showToast(homeToggle.checked ? "Домашний сервер включён" : "Домашний сервер выключен");
-    });
-  });
-  homeForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    runOnce(homeForm.querySelector('[type="submit"]'), async () => {
-      await saveHome();
-      showToast("Настройки сервера сохранены");
-    });
   });
 }

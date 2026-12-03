@@ -66,6 +66,21 @@ impl<'a> View<'a> {
         }
     }
 
+    /// [`View::on`] for a numeric control such as [`crate::controls::slider`].
+    pub fn on_number<P: Settings>(
+        &self,
+        handler: impl Fn(&mut P, f32, &mut Act) + 'static,
+    ) -> impl Fn(&mut Host, f32, &mut Tx) + 'static {
+        let generation = self.generation;
+        move |host, value, tx| {
+            run(host, generation, tx, |settings, act| {
+                if let Some(pane) = downcast::<P>(settings) {
+                    handler(pane, value, act);
+                }
+            });
+        }
+    }
+
     pub fn edit<P: Settings>(
         &self,
         field: impl Fn(&mut P) -> &mut TextEdit + 'static,
@@ -256,12 +271,11 @@ mod tests {
         );
         let mut tx = Tx::default();
         host.menu.open = true;
-        host.menu.sheet = Some(Sheet::Widget(EXAMPLE.id.into()));
-        menu::open_module_settings(&mut host, EXAMPLE.id, &mut tx);
+        menu::open_sheet(&mut host, Sheet::Widget(EXAMPLE.id.into()), "hit:test", &mut tx);
         assert!(host.widgets.is_empty());
 
-        let menu::View::ModuleSettings(session) = &host.menu.view else {
-            panic!("expected module settings")
+        let Some(session) = &host.menu.sheet_settings else {
+            panic!("expected module settings in widget sheet")
         };
         let first = session.generation;
         assert!(
@@ -278,14 +292,13 @@ mod tests {
         first_edit(&mut host).text = "first".into();
 
         menu::close(&mut host, &mut tx);
-        assert!(matches!(&host.menu.view, menu::View::ModuleSettings(_)));
+        assert!(host.menu.sheet_settings.is_some());
         assert!(host.menu.active_settings(first).is_none());
 
         menu::toggle(&mut host, &mut tx);
-        host.menu.sheet = Some(Sheet::Widget(EXAMPLE.id.into()));
-        menu::open_module_settings(&mut host, EXAMPLE.id, &mut tx);
-        let menu::View::ModuleSettings(session) = &host.menu.view else {
-            panic!("expected reopened settings")
+        menu::open_sheet(&mut host, Sheet::Widget(EXAMPLE.id.into()), "hit:test", &mut tx);
+        let Some(session) = &host.menu.sheet_settings else {
+            panic!("expected reopened settings in widget sheet")
         };
         let second = session.generation;
         assert_ne!(first, second);

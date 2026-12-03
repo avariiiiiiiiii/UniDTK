@@ -924,12 +924,13 @@
 }
 
 
-/* Jelly material (schema v4): the player is a round pebble around the disc;
-   ring and arcs are ink, the title a light convex sub-pill. */
-:root[data-material="jelly"] .widget-card.music-widget:not(.expanded) { border-radius: 50%; }
-:root[data-material="jelly"] .music-widget .ring-bg { stroke: rgba(var(--fg-rgb), 0.2); }
-:root[data-material="jelly"] .music-widget .ac-arc { filter: none; }
-:root[data-material="jelly"] .music-title {
+/* Card & circular disc variants (r[theme.widget-variants], schema v5):
+   `card` follows --theme-radius-card; `disc` stays a circle regardless of corner sliders. */
+.widget-card.music-widget[data-variant="card"]:not(.expanded) { border-radius: var(--theme-radius-card); }
+.widget-card.music-widget[data-variant="disc"]:not(.expanded) { border-radius: 50% !important; }
+:root[data-surface-tone="light"] .music-widget .ring-bg { stroke: rgba(var(--fg-rgb), 0.2); }
+:root[data-surface-tone="light"] .music-widget .ac-arc { filter: none; }
+:root[data-surface-tone="light"] .music-title {
   color: rgb(var(--fg-rgb));
   background: linear-gradient(170deg, rgba(var(--jelly-hi-rgb), 0.96), rgba(var(--jelly-hi-rgb), 0.76));
   border: none;
@@ -938,4 +939,4 @@
 }
 
 /* Portaled popups do not inherit the card tint. */
-:root[data-material="jelly"] [data-surface-tint="mp3-player"] { --card-tint: var(--tint-mp3-player); --fg-rgb: var(--ink-tint-mp3-player); }
+:root[data-card-coloring="palette"] [data-surface-tint="mp3-player"] { --card-tint: var(--tint-mp3-player); --fg-rgb: var(--ink-tint-mp3-player); }

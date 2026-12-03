@@ -7,11 +7,11 @@ use rune::el::{col, el, row, text, El};
 use rune::{Color, Family, LineCap, Shape, TextStyle, Tx};
 
 use crate::motion::{Motion, Token, STANDARD};
-use crate::theme::{ink_for, Material, Theme};
+use crate::theme::Theme;
 
-/// The tokens the menu panel paints with: `--fg-rgb` (the panel tint's ink under jelly),
-/// `--bg-elev-rgb`, `--bg-surface-rgb`, `--theme-accent`, `--on-accent-rgb` made readable on
-/// the accent, `--well-rgb` (the highlight under jelly, the scrim under flat), and the body font.
+/// The tokens the menu panel paints with: `--fg-rgb` (panel ink), `--bg-elev-rgb`,
+/// `--bg-surface-rgb`, `--theme-accent`, `--on-accent-rgb` made readable on the accent,
+/// `--well-rgb` (white on light surfaces, scrim on dark surfaces), and the body font.
 #[derive(Clone, Debug)]
 pub struct Look {
     pub fg: Color,
@@ -26,7 +26,7 @@ pub struct Look {
     pub status_error: Color,
     pub body: Family,
     pub display: Family,
-    pub material: Material,
+    pub light_surface: bool,
     pub motion: Motion,
     /// The actions in flight (`Menu::busy`, without `hit:`): their buttons show disabled.
     pub busy: std::rc::Rc<std::collections::HashSet<String>>,
@@ -54,22 +54,21 @@ pub fn readable_on(surface: Color, preferred: Color) -> Color {
 
 impl Look {
     pub fn panel(theme: &Theme) -> Look {
-        let jelly = theme.material == Material::Jelly;
-        let panel_tint = theme.tint("panel", "calm", "lilac");
+        let light = theme.is_light_surface();
         Look {
-            fg: if jelly { ink_for(panel_tint, theme.ink_depth) } else { theme.fg },
+            fg: theme.panel_ink(),
             elev: theme.bg_elevated,
-            surface: theme.surface,
+            surface: theme.panel_surface_color(),
             accent: theme.accent,
             on_accent: readable_on(theme.accent, theme.on_accent),
-            well: if jelly { Color::WHITE } else { theme.scrim },
+            well: if light { Color::WHITE } else { theme.scrim },
             scrim: theme.scrim,
             status_ok: theme.status_ok,
             status_warn: theme.status_warn,
             status_error: theme.status_error,
             body: Theme::family(theme.font_body),
             display: Theme::family(theme.font_display),
-            material: theme.material,
+            light_surface: light,
             motion: theme.motion(),
             busy: Default::default(),
         }
@@ -80,15 +79,74 @@ impl Look {
         TextStyle::new(size, weight).family(self.body).lh_normal()
     }
 
+    /// The display/heading font (`fontDisplay`) at `size`, on the font's own lines.
+    pub fn display_font(&self, size: f32, weight: f32) -> TextStyle {
+        TextStyle::new(size, weight).family(self.display).lh_normal()
+    }
+
     fn hover_anim(&self) -> rune::Anim {
         self.motion.tween(self.motion.duration(Token::Hover), STANDARD)
     }
 }
 
-/// `.menu-heading`: 12 px, 600, upper case, 0.04 em apart, at 75 %.
+/// `.menu-heading`: 12 px, 600, upper case, 0.04 em apart, at 75 % (used on the Desk tab).
 pub fn heading(look: &Look, label: &str) -> El {
     el().pl(4.0).pt(18.0).pr(4.0).pb(8.0)
-        .child(text(label.to_uppercase()).font(look.font(12.0, 600.0).tracking(0.48)).color(look.fg.alpha(0.75)))
+        .child(text(label.to_uppercase()).font(look.display_font(12.0, 600.0).tracking(0.48)).color(look.fg.alpha(0.75)))
+}
+
+/// Top-level section heading in the Appearance tab: 14 px, 600, sentence case, full ink,
+/// with an optional subtle hairline divider separating major blocks.
+pub fn section_heading(look: &Look, label: &str, divider: bool) -> El {
+    let mut box_el = el().w_full().pl(2.0).pr(2.0).pb(8.0);
+    if divider {
+        box_el = box_el.mt(16.0).pt(14.0).border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.10));
+    } else {
+        box_el = box_el.pt(10.0);
+    }
+    box_el.child(text(label.to_string()).font(look.display_font(14.0, 600.0)).color(look.fg.alpha(0.95)).single_line())
+}
+
+/// Sub-group heading inside "Тонкая настройка": 11 px, 600, UPPERCASE, tracked, muted 52 %,
+/// separated from the previous group by a faint hairline so it never competes with section titles.
+pub fn sub_heading(look: &Look, label: &str) -> El {
+    el().w_full().mt(14.0).pt(10.0).pl(2.0).pr(2.0).pb(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.08))
+        .child(text(label.to_uppercase()).font(look.display_font(11.0, 600.0).tracking(0.66)).color(look.fg.alpha(0.52)).single_line())
+}
+
+/// Compact dropdown trigger button (current label + down chevron) for inline selector rows.
+pub fn select_trigger<S: 'static>(
+    look: &Look,
+    key: String,
+    value_label: &str,
+    open: bool,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let chevron = [([6.0, 9.0], [12.0, 15.0]), ([12.0, 15.0], [18.0, 9.0])];
+    let turn = look.motion.tween(look.motion.duration(Token::Hover), STANDARD);
+    row()
+        .key(key)
+        .min_w(162.0)
+        .h(30.0)
+        .px(10.0)
+        .gap(8.0)
+        .radius(9.0)
+        .items_center()
+        .justify_between()
+        .fill(look.elev.alpha(if open { 0.14 } else { 0.07 }))
+        .hover_fill(look.elev.alpha(0.14))
+        .border(1.0, if open { look.accent } else { look.elev.alpha(0.16) })
+        .border_layout()
+        .hover_motion(look.hover_anim(), look.hover_anim())
+        .child(text(value_label.to_string()).font(look.font(12.5, 500.0)).color(look.fg).single_line().truncate())
+        .child(
+            el().size(13.0, 13.0)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(turn)
+                .shape(glyph(&chevron, look.fg.alpha(0.7), 2.0)),
+        )
+        .on_press_tx(on_press)
 }
 
 /// `.menu-note`: 12 px on 1.45 lines, at 75 %.
@@ -249,12 +307,12 @@ pub fn slider<S: 'static>(
         })
 }
 
-/// `.menu-field-label` inside a `.menu-field` (no margin of its own): the label and its value,
-/// 12 px at 78 %, the value in full ink.
+/// `.menu-field-label` inside a `.menu-field` (no margin of its own): the label at 72 %
+/// and its numeric value in full ink (500 weight, tabular figures).
 pub fn field_label(look: &Look, label: &str, output: &str) -> El {
     row().w_full().justify_between()
-        .child(text(label.to_string()).font(look.font(12.0, 400.0)).color(look.fg.alpha(0.78)).single_line())
-        .child(text(output.to_string()).font(look.font(12.0, 400.0).features("'tnum' 1")).color(look.fg).single_line())
+        .child(text(label.to_string()).font(look.font(12.0, 400.0)).color(look.fg.alpha(0.72)).single_line())
+        .child(text(output.to_string()).font(look.font(12.0, 500.0).features("'tnum' 1")).color(look.fg).single_line())
 }
 
 /// A `.menu-field-label` standing alone, between sections: 12 px above, 6 below.
@@ -267,7 +325,7 @@ pub fn field_heading(look: &Look, label: &str) -> El {
 /// subscription link was near invisible on a light theme; every host field goes through
 /// here and names the ink its surface needs (`theme.contrast`).
 pub fn text_field(edit: &rune::TextEdit, style: TextStyle, ink: Color) -> El {
-    rune::el::text_input(edit, style).color(ink).caret(ink, ink.alpha(0.2))
+    rune::el::text_input(edit, style).w_full().min_w(0.0).color(ink).caret(ink, ink.alpha(0.2))
 }
 
 /// `.menu-tabs`: a well of 18 % around equal tabs, the selected one on a 16 % fill; an
@@ -305,17 +363,17 @@ pub fn tabs<S: 'static>(look: &Look, tabs: &[(&str, &str)], selected: &str, choo
     bar
 }
 
-/// `.menu-details > summary`: 40 px, 500, with the `›` that turns a quarter when open.
+/// `.menu-details > summary`: 40 px, 14 px 600 matching section headings, with `›` turning on open.
 pub fn summary<S: 'static>(look: &Look, key: String, label: &str, open: bool, toggle: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let turn = look.motion.tween(look.motion.duration(Token::Hover), STANDARD);
-    row().key(key).w_full().min_h(40.0).px(4.0).py(0.0).items_center()
+    row().key(key).w_full().min_h(40.0).px(2.0).py(0.0).items_center()
         .child(
             el().w(16.0).child(
-                text("›").font(look.font(13.0, 500.0)).color(look.fg)
+                text("›").font(look.font(14.0, 600.0)).color(look.fg.alpha(0.85))
                     .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
                     .rotate_motion(turn),
             ),
         )
-        .child(text(label.to_string()).font(look.font(13.0, 500.0)).color(look.fg).single_line())
+        .child(text(label.to_string()).font(look.display_font(14.0, 600.0)).color(look.fg.alpha(0.95)).single_line())
         .on_press_tx(toggle)
 }

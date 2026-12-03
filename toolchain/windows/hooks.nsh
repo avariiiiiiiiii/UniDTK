@@ -37,6 +37,7 @@
       MessageBox MB_OK|MB_ICONSTOP "UniDTK is still running and could not be stopped. Close it and run the installer again." /SD IDOK
       Abort
   uni_pre_clean:
+  Delete "$INSTDIR\sing-box.exe"
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"
   RMDir /r "$INSTDIR\scheduler-tasks"

@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc, listen } from '@unidtk/bridge';
 import { saveConfig, showDebugMessage, editMode, widgetsCanvas, config, collapseActiveDesktopWidget, escapeHtml } from '../../unidtk-core.js';
 import { surfaceManager } from '../../surface-manager.js';
+import { getWidgetVariant } from '../../widget-variants.js';
 import { setupMusicAudioArcs } from './audio-arcs.js';
 
 let musicTrackCache = null;
@@ -1277,6 +1278,17 @@ async function renderMusicMenu(body, musicId) {
 function renderMusicPlayer(card, widgetId) {
   card.classList.add("music-widget");
   card.classList.add("no-header");
+  const syncVariant = () => {
+    if (!card.isConnected) {
+      window.removeEventListener("unidtk-widget-variants-changed", syncVariant);
+      window.removeEventListener("unidtk-theme-changed", syncVariant);
+      return;
+    }
+    card.dataset.variant = getWidgetVariant("mp3-player", widgetId) || "bare";
+  };
+  card.dataset.variant = getWidgetVariant("mp3-player", widgetId) || "bare";
+  window.addEventListener("unidtk-widget-variants-changed", syncVariant);
+  window.addEventListener("unidtk-theme-changed", syncVariant);
   restoreAiDjMode(widgetId);
   
   card.insertAdjacentHTML("beforeend", `

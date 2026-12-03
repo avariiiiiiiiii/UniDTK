@@ -143,7 +143,14 @@ pub fn make(source: &Source, size: (u32, u32), sigma: f32) -> Option<RgbaImage> 
     let laid_out = if source.path.is_empty() {
         RgbaImage::from_pixel(small.0, small.1, Rgba([source.colour[0], source.colour[1], source.colour[2], 255]))
     } else {
-        let picture = image::open(&source.path).ok()?;
+        // Windows stores active wallpapers in extensionless `TranscodedWallpaper`, so guess
+        // format from file magic bytes rather than relying on the filename extension.
+        let picture = image::ImageReader::open(&source.path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?;
         // Laid out at full size first, as Windows lays it out, then reduced.
         let full = lay_out(&picture, source.placement, source.colour, size);
         image::imageops::resize(&full, small.0, small.1, FilterType::Triangle)
@@ -212,5 +219,20 @@ mod tests {
         let middle = soft.get_pixel(16, 2).0[0];
         assert!(middle > 60 && middle < 200, "{middle}");
         assert_eq!(soft.get_pixel(0, 2).0[0], 0);
+    }
+
+    #[test]
+    fn extensionless_transcoded_wallpaper_png_decodes_and_blurs() {
+        let path = std::env::temp_dir().join(format!("unidtk-wallpaper-test-{}", std::process::id()));
+        let img = RgbaImage::from_fn(32, 32, |x, _| if x < 16 { Rgba([20, 40, 220, 255]) } else { Rgba([240, 200, 30, 255]) });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        std::fs::write(&path, bytes.into_inner()).unwrap();
+        let source = Source { path: path.to_string_lossy().into_owned(), placement: Placement::Fill, colour: [0, 0, 0] };
+        let made = make(&source, (64, 64), 16.0);
+        let _ = std::fs::remove_file(&path);
+        let made = made.expect("extensionless PNG wallpaper must decode via magic bytes");
+        assert_eq!(made.dimensions(), (16, 16));
+        assert_eq!(made.get_pixel(8, 8).0[3], 255);
     }
 }
