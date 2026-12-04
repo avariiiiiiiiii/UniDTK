@@ -1550,6 +1550,17 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     } else if !release_dir.join("onnxruntime.dll").exists() {
         return Err(format!("{} is missing and target/release has no copy", ort_src.display()));
     }
+    let wintun_src = root.join("opt/singbox/wintun.dll");
+    if wintun_src.exists() {
+        let wintun_dst = release_dir.join("wintun.dll");
+        let unchanged = matches!((sha256_of(&wintun_dst), sha256_of(&wintun_src)), (Ok(a), Ok(b)) if a == b);
+        if !unchanged {
+            std::fs::copy(&wintun_src, &wintun_dst)
+                .map_err(|e| format!("cannot copy {}: {e}", wintun_src.display()))?;
+        }
+    } else if !release_dir.join("wintun.dll").exists() {
+        return Err(format!("{} is missing and target/release has no copy", wintun_src.display()));
+    }
     // The binaries used to be copied into the data directory as well and
     // mirrored into `opt/`. Now there is exactly one copy: `target/release` in a
     // dev run, and the install directory, filled by the installer, in the
@@ -1742,6 +1753,7 @@ fn run_installer_and_verify(
         "unidtk-desktop.exe",
         "libmpv-2.dll",
         "onnxruntime.dll",
+        "wintun.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
     ] {
         let (a, b) = (

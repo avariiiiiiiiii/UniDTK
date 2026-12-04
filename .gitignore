@@ -23,6 +23,7 @@ opt/libmpv/*.7z
 opt/libmpv/extracted/
 opt/onnxruntime/*.dll
 opt/singbox/*.exe
+opt/singbox/*.dll
 opt/byedpi/*.exe
 *.7z
 

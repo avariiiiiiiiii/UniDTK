@@ -955,9 +955,12 @@ fn build_singbox_config(
     ];
 
     let rules = vec![
-        // Self-bypass: sing-box's own dials must never enter the TUN,
-        // or it would route itself into its own tunnel.
-        json!({ "outbound": "direct", "process_name": [unidtk_api::paths::VPN_CORE_EXE_NAME] }),
+        // Self-bypass needs no `process_name` rule on Windows: `auto_detect_interface`
+        // binds every outbound socket to the physical NIC (`IP_UNICAST_IF`), `sing-tun`
+        // disables `WeakHostSend`, `strict_route` installs a WFP `ALE_APP_ID` permit
+        // for the core process, and `dial` is already a resolved IPv4 literal. Omitting
+        // `process_name` avoids instantiating `windowsSearcher` + its 64 KiB per-lookup
+        // `MAX_LONG_PATH` heap churn and process cache.
         json!({ "action": "sniff" }),
         json!({ "action": "hijack-dns", "protocol": "dns" }),
         // Keep Russian domains on the normal network interface; all
@@ -1002,7 +1005,9 @@ fn build_singbox_config(
                 "mtu": 1280,
                 "auto_route": true,
                 "strict_route": true,
-                "stack": "system"
+                "stack": "system",
+                // Cap UDP NAT table for a single desktop (upstream default is 16,384).
+                "udp_nat_max": 256
             },
             {
                 // Local SOCKS inbound: the watchdog, the readiness probe and
@@ -3156,12 +3161,16 @@ mod subscription_tests {
         assert_eq!(tun["address"][0], "172.31.0.1/30");
         // The user's own traffic still resolves through the tunnel.
         assert_eq!(config["dns"]["servers"][0]["detour"], "proxy");
-        // Self-bypass must match the renamed UniDTK core executable so it never routes into its own TUN.
-        assert_eq!(
-            config["route"]["rules"][0]["process_name"][0],
-            unidtk_api::paths::VPN_CORE_EXE_NAME
+        // No `process_name` rule: Windows WFP (`strict_route`) + NIC bind (`auto_detect_interface`)
+        // already exempt the core without enabling `windowsSearcher` + 64 KiB/lookup heap churn.
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().all(|rule| rule.get("process_name").is_none()),
+            "unexpected process_name rule: {rules:?}"
         );
+        assert_eq!(rules[0]["action"], "sniff");
         assert_eq!(tun["stack"], "system");
+        assert_eq!(tun["udp_nat_max"], 256);
         assert_eq!(config["log"]["level"], "warn");
     }
 

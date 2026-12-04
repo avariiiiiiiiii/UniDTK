@@ -156,7 +156,8 @@ The parsed list is kept in the module's store (`servers_cache`), so a restart do
         "mtu": 1280,
         "auto_route": true,
         "strict_route": true,
-        "stack": "mixed"
+        "stack": "system",
+        "udp_nat_max": 256
     },
     {
         "type": "socks",
@@ -196,10 +197,11 @@ This server now serves only the user's traffic. As long as the outbound's `serve
 
 The rules are checked in this order:
 
-1. `process_name: unidtk-vpn-core.exe` goes to `direct`. This is the self-bypass rule: the VPN core's own connections must never enter the TUN, or it would route itself into its own tunnel.
-2. `action: sniff` reads the domain name from the connection, so that domain rules work.
-3. `action: hijack-dns` takes DNS queries into sing-box's own DNS.
-4. `domain_suffix: [".ru"]` goes to `direct`. Russian domains use the normal network.
+1. `action: sniff` reads the domain name from the connection, so that domain rules work.
+2. `action: hijack-dns` takes DNS queries into sing-box's own DNS.
+3. `domain_suffix: [".ru"]` goes to `direct`. Russian domains use the normal network.
+
+Self-bypass does not require a `process_name` rule on Windows: `auto_detect_interface: true` binds outbound sockets to the physical NIC (`IP_UNICAST_IF`), `sing-tun` disables `WeakHostSend`, `strict_route: true` registers a WFP `ALE_APP_ID` permit rule for the core process, and the proxy address is already resolved to an IPv4 literal. Omitting `process_name` avoids instantiating `windowsSearcher` and its per-lookup heap allocations.
 5. If the home server is enabled, `ip_cidr: [<subnet>]` goes to `lan-home`. The default subnet is `192.168.31.0/24`.
 
 Everything else goes to `final: "proxy"`.

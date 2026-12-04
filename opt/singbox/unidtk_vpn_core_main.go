@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"syscall"
 
 	box "github.com/sagernet/sing-box"
@@ -65,6 +66,9 @@ func loadOptions(ctx context.Context, path string) (option.Options, error) {
 	if err != nil {
 		return option.Options{}, fmt.Errorf("decode config %s: %w", path, err)
 	}
+	// Config JSON is parsed once at process start; drop the permanent reflection
+	// struct-field cache (~165 KiB) so it does not stay resident for the whole session.
+	json.ClearCache()
 	return opts, nil
 }
 
@@ -77,10 +81,24 @@ func parseConfigPath(args []string) (string, error) {
 	return "", fmt.Errorf("missing -c <config-path>")
 }
 
-func main() {
+func configureRuntime() {
+	// Single-user desktop tunnel: 1 Go P halves per-P mcache/sync.Pool caches
+	// and avoids multi-shard LRU overhead while easily saturating desktop WAN.
 	if os.Getenv("GOMAXPROCS") == "" {
-		runtime.GOMAXPROCS(2)
+		runtime.GOMAXPROCS(1)
 	}
+	// Tight GC ratio + soft memory limit keep Go heap inside a single 4 MiB
+	// arena without GC thrashing under bursts (overridable via env for tuning).
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(25)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(8 << 20)
+	}
+}
+
+func main() {
+	configureRuntime()
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: unidtk-vpn-core <run|check|version> [-c config.json]")
 		os.Exit(2)
@@ -131,6 +149,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		// One-shot post-startup reclaim: frees the ~2.1 MiB transient startup burst
+		// from net.adapterAddresses and JSON config decoding via VirtualFree(MEM_DECOMMIT)
+		// instead of waiting for Go's 2-minute idle GC + background scavenger.
+		runtime.GC()
+		debug.FreeOSMemory()
+
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig

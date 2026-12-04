@@ -6,7 +6,7 @@ This chapter states where the program lives, where its data lives, how it is bui
 
 r[install.program-files-read-only]
 
-The installed application lives in `C:\Program Files\UniDTK` (the installer runs in `perMachine` mode): `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-vpn-core.exe`, native DLLs, `modules/`, `scheduler-tasks/`, and the book. The directory is read-only to the application. It writes nothing next to itself.
+The installed application lives in `C:\Program Files\UniDTK` (the installer runs in `perMachine` mode): `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-vpn-core.exe`, `wintun.dll`, native DLLs, `modules/`, `scheduler-tasks/`, and the book. The directory is read-only to the application. It writes nothing next to itself.
 
 r[install.data-in-localappdata]
 

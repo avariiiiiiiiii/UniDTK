@@ -148,6 +148,12 @@ fn start() -> i32 {
         }
     }
 
+    // Ensure the Windows Firewall inbound TCP allow rule exists for the `system`
+    // TUN stack's loopback forwarder. Handled here (in the short-lived elevated
+    // helper) so `unidtk-vpn-core.exe` does not pull COM (`ole32`/`oleaut32`) into
+    // its permanent working set.
+    ensure_firewall_rule(&exe);
+
     match Command::new(&exe)
         .args(["run", "-c"])
         .arg(&config)
@@ -231,6 +237,117 @@ fn read_pid(dir: &Path) -> Option<u32> {
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok())
 }
+
+/// Checks the Windows Firewall registry store for an active inbound TCP allow
+/// rule for `exe` (~0.2 ms, zero child process). Only when missing (fresh
+/// install or new path) does it add the rule via `netsh` once.
+#[cfg(windows)]
+fn ensure_firewall_rule(exe: &Path) {
+    let exe_str = exe.to_string_lossy();
+    let app_needle = format!("|app={}|", exe_str.to_ascii_lowercase());
+    if firewall_rule_exists(&app_needle) {
+        return;
+    }
+    let rule_name = format!("sing-tun ({exe_str})");
+    let status = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={rule_name}"),
+            "dir=in",
+            "action=allow",
+            &format!("program={exe_str}"),
+            "protocol=tcp",
+            "profile=any",
+            "enable=yes",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    match status {
+        Ok(s) if s.success() => helper_log(&format!("start: added firewall rule for {exe_str}")),
+        Ok(s) => helper_log(&format!("start: netsh firewall rule add exited {s}")),
+        Err(err) => helper_log(&format!("start: netsh firewall rule add failed: {err}")),
+    }
+}
+
+#[cfg(windows)]
+fn firewall_rule_exists(app_needle_lower: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    };
+    let subkey: Vec<u16> =
+        "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules\0"
+            .encode_utf16()
+            .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut name_buf = [0u16; 256];
+        let mut data_buf = [0u8; 4096];
+        let mut index: u32 = 0;
+        let mut found = false;
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut value_type: u32 = 0;
+            let status = RegEnumValueW(
+                hkey,
+                index,
+                windows::core::PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut value_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            );
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            index += 1;
+            if status.is_err() || value_type != REG_SZ.0 || data_len < 2 {
+                continue;
+            }
+            let u16_len = (data_len as usize) / 2;
+            let words: Vec<u16> = data_buf[..u16_len * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&w| w != 0)
+                .collect();
+            let text = String::from_utf16_lossy(&words).to_ascii_lowercase();
+            if text.contains(app_needle_lower)
+                && text.contains("|action=allow|")
+                && text.contains("|active=true|")
+                && text.contains("|dir=in|")
+                && text.contains("|protocol=6|")
+            {
+                found = true;
+                break;
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_firewall_rule(_exe: &Path) {}
 
 /// Every running process whose image is our bundled `sing-box.exe`, terminated.
 /// The PID file covers the normal case; this covers a core that outlived it.
