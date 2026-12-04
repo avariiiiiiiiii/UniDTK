@@ -58,6 +58,7 @@ fn main() {
         "run" => run_cmd(&args).map_err(|e| (1, e)),
         "autostart" => autostart_cmd(&args).map_err(|e| (1, e)),
         "tasks" => tasks_cmd(&args).map_err(|e| (1, e)),
+        "prewarm" => prewarm_cmd(&args).map_err(|e| (1, e)),
         "path" => path_cmd(&args).map_err(|e| (1, e)),
         "doc" => doc_cmd(&args).map_err(|e| (1, e)),
         "help" => help_cmd(&args).map_err(|e| (1, e)),
@@ -761,7 +762,13 @@ fn gui_json_outcome(failed: bool, doc: String) -> Result<String, String> {
 }
 
 fn gui_cmd(args: &[String]) -> Result<String, String> {
-    if args.iter().any(|a| a == "--host") { return host::gui(args); }
+    if args.iter().any(|a| a == "--host")
+        || host::probe_kernel_ping()
+            .as_ref()
+            .is_some_and(is_native_host_ping)
+    {
+        return host::gui(args);
+    }
     let json_flag = args.iter().any(|a| a == "--json");
     let force = args.iter().any(|a| a == "--force");
     let steps: Vec<String> = args
@@ -1366,6 +1373,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "host", "args": "[run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|quit]", "desc": "Inspect and drive the native desktop host (unidtk-desktop) through its inspector door" },
                 { "name": "autostart", "args": "[status|enable|disable]", "desc": "Manage the logon autostart task (UniDTK)" },
                 { "name": "tasks", "args": "[status|register [name]|unregister <name>|cleanup-old]", "desc": "Manage Windows Task Scheduler tasks" },
+                { "name": "prewarm", "args": "[--data <dir>]", "desc": "Sequentially warm UniDTK binaries, DX12/Intel driver DLLs, and redb files into the OS page cache" },
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
                 { "name": "doc", "args": "[--check]", "desc": "Render the project book and open it in the browser; --check finds what rotted in it" },
                 { "name": "build", "args": "[-j N]", "desc": "Build the release, make the installer, install and verify (stops and restarts the app)" },
@@ -1500,8 +1508,9 @@ fn prune_stale_resources(root: &std::path::Path, build_dir: &std::path::Path) {
     }
 }
 
-/// udtk build — cargo tauri build (release) with .env vars, then copy runtime
-/// DLLs next to the release exe.
+/// udtk build — single canonical release build: `cargo build --release --bins`,
+/// standalone NSIS installer (`makensis`), silent per-machine install into
+/// `C:\Program Files\UniDTK`, SHA-256 verification, and live IPC restart gate.
 fn build_cmd(args: &[String]) -> Result<String, String> {
     let (jobs, _rest, parse) = parse_build_jobs(args);
     parse?;
@@ -1518,8 +1527,8 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     // relocate our own exe so cargo can relink it (os error 32 otherwise); the
     // guard puts it back on every way out that is not a successful build
     let mut held_exe = HeldExe::hold(&exe)?;
-    // 1. one tauri pass builds all four bins + the NSIS installer
-    run_cargo_tauri(&["build", "--bundles", "nsis"], jobs)?;
+    // 1. build all four native release binaries in one pass (zero Tauri)
+    run_cargo_build_release(jobs)?;
     eprintln!("build OK");
     // cargo placed a fresh udtk.exe at the canonical path; drop the renamed
     // placeholder so the installer packs the new CLI, not our running copy.
@@ -1561,11 +1570,15 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     } else if !release_dir.join("wintun.dll").exists() {
         return Err(format!("{} is missing and target/release has no copy", wintun_src.display()));
     }
-    // The binaries used to be copied into the data directory as well and
-    // mirrored into `opt/`. Now there is exactly one copy: `target/release` in a
-    // dev run, and the install directory, filled by the installer, in the
-    // product. What remains is to remove stale staged resources: otherwise a
-    // deleted module still serves a second widget card.
+    let vpn_core_src = root.join("opt/singbox/sing-box.exe");
+    if vpn_core_src.exists() {
+        let vpn_core_dst = release_dir.join(unidtk_api::paths::VPN_CORE_EXE_NAME);
+        let unchanged = matches!((sha256_of(&vpn_core_dst), sha256_of(&vpn_core_src)), (Ok(a), Ok(b)) if a == b);
+        if !unchanged {
+            std::fs::copy(&vpn_core_src, &vpn_core_dst)
+                .map_err(|e| format!("cannot copy {}: {e}", vpn_core_src.display()))?;
+        }
+    }
     prune_stale_resources(&root, &release_dir);
     let model_src = root.join("opt/models/discogs-maest-129e");
     if model_src.is_dir() {
@@ -1580,7 +1593,9 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
             }
         }
     }
-    // 2. install silently and prove by hashes
+    // 2. package standalone NSIS installer
+    run_makensis(&root)?;
+    // 3. install silently and prove by hashes
     let installer = find_installer(&root)
         .ok_or_else(|| "installer not found under target/release/bundle/nsis".to_string())?;
     let programs_dir = program_files_install_dir();
@@ -1748,6 +1763,7 @@ fn run_installer_and_verify(
         }
     }
     for name in [
+        "unidtk.exe",
         "udtk.exe",
         "vpn-helper.exe",
         "unidtk-desktop.exe",
@@ -1812,6 +1828,24 @@ fn stop_verdict(left: &[u32], killed: usize) -> Result<String, String> {
     }
 }
 
+/// Sends a session-local `WM_CLOSE` to the running native kernel window so it
+/// flushes `unidtk.redb`/`unidtk_logs.redb`, removes the tray icon, and tears
+/// down its supervised `unidtk-desktop.exe` cleanly before exit.
+fn request_kernel_graceful_close() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("UniDTK_KernelWindow"), w!("UniDTK Kernel")) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
 /// `udtk stop` — graceful quit of the running app (its own quit path), then
 /// force-kill anything from the install dir still holding DLLs open, then look
 /// again: success is reported only when nothing of the install is left running.
@@ -1820,11 +1854,11 @@ fn stop_cmd() -> Result<String, String> {
     let is_native = host::probe_kernel_ping()
         .as_ref()
         .is_some_and(is_native_host_ping);
-    // In supervised native mode the kernel's Job Object owns unidtk-desktop.exe and
-    // HostSupervisor would immediately respawn an exited child, so skip host::quit()
-    // and let killing unidtk.exe tear down the job cleanly.
-    let mut graceful = if !is_native { host::quit().is_ok() } else { false };
-    if !is_native {
+    let mut graceful = request_kernel_graceful_close();
+    if !is_native && !graceful {
+        graceful = host::quit().is_ok();
+    }
+    if !is_native && !graceful {
         match Cdp::open() {
             Ok(mut cdp) => match cdp.evaluate(
                 "(() => { const h = window.__UNIDTK_HARNESS__; if (!h) return false; h.invoke('quit_app').catch(() => {}); return true; })()",
@@ -1835,7 +1869,7 @@ fn stop_cmd() -> Result<String, String> {
             Err(_) => {}
         }
     }
-    let grace_ms = if graceful { 6000 } else if is_native { 0 } else { 2500 };
+    let grace_ms = if graceful { 5000 } else if is_native { 0 } else { 2500 };
     let deadline = std::time::Instant::now() + Duration::from_millis(grace_ms);
     let mut killed = 0usize;
     loop {
@@ -1983,21 +2017,22 @@ fn find_toolchain() -> Option<std::path::PathBuf> {
     None
 }
 
-/// One phase: `cargo tauri <args>` in the toolchain project. The tauri CLI
-/// itself runs `cargo build --bins` (all four binaries) before bundling, so
-/// no separate `cargo build --bins` pass is needed — a second pass with
-/// different features (no `tauri/custom-protocol`) forced a full recompile of
-/// the dependency graph on every build.
+/// Builds all four native release binaries (`unidtk`, `unidtk-desktop`, `udtk`,
+/// `vpn-helper`) directly via `cargo build --release --bins` (zero Tauri).
 ///
 /// `jobs` maps to `CARGO_BUILD_JOBS` and overrides `.cargo/config.toml`
 /// (`[build] jobs`), which is what `udtk build -j N` uses.
-fn run_cargo_tauri(args: &[&str], jobs: Option<usize>) -> Result<String, String> {
+fn run_cargo_build_release(jobs: Option<usize>) -> Result<String, String> {
     let toolchain = find_toolchain().ok_or("toolchain not found (run from repo root)")?;
     let envs = load_env();
     let mut cmd = std::process::Command::new("cargo");
-    cmd.current_dir(&toolchain).args(["tauri"]).args(args);
+    cmd.current_dir(&toolchain)
+        .args(["build", "--release", "--bins"]);
     for (k, v) in &envs {
         cmd.env(k, v);
+    }
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        cmd.env("RUST_MIN_STACK", "134217728");
     }
     if let Some(n) = jobs {
         cmd.env("CARGO_BUILD_JOBS", n.to_string());
@@ -2005,14 +2040,179 @@ fn run_cargo_tauri(args: &[&str], jobs: Option<usize>) -> Result<String, String>
     cmd.creation_flags(NO_WINDOW);
     let status = cmd.status().map_err(|e| format!("cargo failed: {e}"))?;
     if status.success() {
-        Ok(format!("cargo tauri {} OK", args.join(" ")))
+        Ok("cargo build --release --bins OK".into())
     } else {
         Err(format!(
-            "cargo tauri {} failed (exit {:?})",
-            args.join(" "),
+            "cargo build --release --bins failed (exit {:?})",
             status.code()
         ))
     }
+}
+
+fn find_makensis() -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("where.exe")
+        .arg("makensis.exe")
+        .creation_flags(NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            if let Some(line) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+            {
+                let p = PathBuf::from(line);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local).join("tauri").join("NSIS").join("makensis.exe"));
+        candidates.push(PathBuf::from(&local).join("NSIS").join("makensis.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(pf86).join("NSIS").join("makensis.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("NSIS").join("makensis.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn run_makensis(root: &std::path::Path) -> Result<String, String> {
+    let makensis = find_makensis().ok_or_else(|| {
+        "makensis.exe not found (checked PATH, %LOCALAPPDATA%\\tauri\\NSIS, Program Files\\NSIS)"
+            .to_string()
+    })?;
+    let windows_dir = root.join("toolchain").join("windows");
+    let script = windows_dir.join("installer.nsi");
+    if !script.is_file() {
+        return Err(format!("NSIS script not found at {}", script.display()));
+    }
+    let bundle_dir = root.join("target").join("release").join("bundle").join("nsis");
+    std::fs::create_dir_all(&bundle_dir)
+        .map_err(|e| format!("cannot create {}: {e}", bundle_dir.display()))?;
+    let status = std::process::Command::new(&makensis)
+        .current_dir(&windows_dir)
+        .args(["/V2", "installer.nsi"])
+        .creation_flags(NO_WINDOW)
+        .status()
+        .map_err(|e| format!("failed to execute {}: {e}", makensis.display()))?;
+    if status.success() {
+        Ok("makensis OK".into())
+    } else {
+        Err(format!("makensis failed (exit {:?})", status.code()))
+    }
+}
+
+/// `udtk prewarm [--data <dir>]` — sequentially reads UniDTK binaries, DX12/Intel
+/// GPU driver DLLs, and redb databases into the Windows OS Page Cache. Intended to
+/// run as a `SYSTEM` `<BootTrigger>` task so cold-boot logon hits warm RAM pages.
+fn prewarm_cmd(args: &[String]) -> Result<String, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let started = std::time::Instant::now();
+    let data_dir = args
+        .iter()
+        .position(|a| a == "--data")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(unidtk_api::paths::data_dir_view);
+
+    let install = install_dir();
+    let mut files: Vec<PathBuf> = vec![
+        install.join("unidtk.exe"),
+        install.join("unidtk-desktop.exe"),
+        install.join(unidtk_api::paths::VPN_CORE_EXE_NAME),
+        install.join("vpn-helper.exe"),
+        install.join("wintun.dll"),
+        data_dir.join("unidtk.redb"),
+        data_dir.join("unidtk_logs.redb"),
+    ];
+
+    let system_root = PathBuf::from(
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+    );
+    let system32 = system_root.join("System32");
+    for dll in ["dxgi.dll", "d3d12.dll", "D3D12Core.dll", "dcomp.dll", "D3DSCache.dll"] {
+        files.push(system32.join(dll));
+    }
+
+    // Warm the active Intel DX12 user-mode driver DLLs (newest iigd_dch* package).
+    let repo_dir = system32.join("DriverStore").join("FileRepository");
+    if let Ok(entries) = std::fs::read_dir(&repo_dir) {
+        let mut intel_dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if !name.starts_with("iigd_dch") {
+                    return None;
+                }
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let modified = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((modified, path))
+            })
+            .collect();
+        intel_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, driver_dir)) = intel_dirs.first() {
+            for dll in [
+                "igd12umd64.dll",
+                "igd12um64xel.dll",
+                "igc64.dll",
+                "igdgmm64.dll",
+                "igdgmm2_64.dll",
+                "igdext64.dll",
+                "igdinfo64.dll",
+                "igd12dxva64.dll",
+                "igddxvacommon64.dll",
+            ] {
+                files.push(driver_dir.join(dll));
+            }
+        }
+    }
+
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total_bytes: u64 = 0;
+    let mut warmed_files: usize = 0;
+
+    for path in files {
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(&path)
+        else {
+            continue;
+        };
+        let mut read_any = false;
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            total_bytes += n as u64;
+            read_any = true;
+        }
+        if read_any {
+            warmed_files += 1;
+        }
+    }
+
+    let mb = total_bytes as f64 / (1024.0 * 1024.0);
+    let elapsed_ms = started.elapsed().as_millis();
+    Ok(format!(
+        "prewarmed {warmed_files} file(s), {mb:.1} MiB in {elapsed_ms} ms"
+    ))
 }
 
 /// Scheduled task definitions
@@ -2028,9 +2228,13 @@ const SCHEDULER_TASKS: &[TaskDef] = &[
         name: "UniDTK",
         xml_filename: "UniDTKTask.xml",
         description: "UniDTK logon autostart",
-        // The shell autostart is registered with `LeastPrivilege` for the
-        // Users group: it runs in the user's own session, without elevation.
         elevated: false,
+    },
+    TaskDef {
+        name: "UniDTKPrewarm",
+        xml_filename: "UniDTKPrewarmTask.xml",
+        description: "Boot-time OS page cache warmer",
+        elevated: true,
     },
     TaskDef {
         name: "UniDTKSingbox",
@@ -2162,9 +2366,13 @@ fn task_templates_dir() -> Option<std::path::PathBuf> {
 
 fn prepare_task_xml(raw_xml: &str, install_dir: &std::path::Path) -> String {
     let install_str = install_dir.to_string_lossy();
+    let data_dir = unidtk_api::paths::data_dir_view();
+    let data_str = data_dir.to_string_lossy();
     let current_user = std::env::var("USERNAME").unwrap_or_else(|_| "admin".into());
 
-    let mut content = raw_xml.replace("@INSTALL_DIR@", &install_str);
+    let mut content = raw_xml
+        .replace("@INSTALL_DIR@", &install_str)
+        .replace("@DATA_DIR@", &data_str);
     if current_user != "admin" {
         content = content.replace("<UserId>admin</UserId>", &format!("<UserId>{current_user}</UserId>"));
     }
@@ -2172,12 +2380,27 @@ fn prepare_task_xml(raw_xml: &str, install_dir: &std::path::Path) -> String {
 }
 
 fn is_task_registered(task_name: &str) -> bool {
-    std::process::Command::new("schtasks")
+    if std::process::Command::new("schtasks")
         .args(["/query", "/tn", task_name])
         .creation_flags(NO_WINDOW)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+    {
+        return true;
+    }
+    // SYSTEM-owned tasks (such as `UniDTKPrewarm`, principal S-1-5-18) deny
+    // unelevated `schtasks /query`, whereas missing tasks return NotFound on
+    // the backing task file in `%SystemRoot%\System32\Tasks`.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let task_file = std::path::Path::new(&system_root)
+        .join("System32")
+        .join("Tasks")
+        .join(task_name.trim_start_matches('\\'));
+    match std::fs::metadata(&task_file) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
 }
 
 fn write_task_xml_file(path: &std::path::Path, xml_str: &str) -> std::io::Result<()> {
@@ -2322,7 +2545,7 @@ fn tasks_cmd(args: &[String]) -> Result<String, String> {
                 }
             }
             if results.is_empty() {
-                return Err(format!("Unknown task name '{target}'. Available: all, UniDTK, UniDTKSingbox, UniDTKVpnStop"));
+                return Err(format!("Unknown task name '{target}'. Available: all, UniDTK, UniDTKPrewarm, UniDTKSingbox, UniDTKVpnStop"));
             }
             let report = results.join("\n");
             if failed {
@@ -2620,11 +2843,11 @@ fn module_metadata() -> Vec<(String, String)> {
             if out.iter().any(|(known, _)| *known == id) {
                 continue;
             }
-            // Checkout keeps UI sources under `ui/`; installed/staged trees
-            // are already flattened to the module root.
+            // Native modules store metadata.json directly in the module root;
+            // retained legacy UI folders (telegram, explorer) keep it under `ui/`.
             let candidates = [
-                entry.path().join("ui").join("metadata.json"),
                 entry.path().join("metadata.json"),
+                entry.path().join("ui").join("metadata.json"),
             ];
             if let Some(text) = candidates.iter().find_map(|meta| std::fs::read_to_string(meta).ok()) {
                 out.push((id, text));
@@ -2923,7 +3146,7 @@ fn run_kernel_checks() -> (bool, Vec<unidtk_api::CheckResult>) {
                 if path.is_file() {
                     if let Ok(raw) = std::fs::read_to_string(&path) {
                         let prep = prepare_task_xml(&raw, &install);
-                        if !prep.contains("@INSTALL_DIR@") {
+                        if !prep.contains("@INSTALL_DIR@") && !prep.contains("@DATA_DIR@") {
                             valid_count += 1;
                         }
                     }
@@ -4062,6 +4285,7 @@ USAGE:
   udtk cdp-list
   udtk autostart [status|enable|disable]
   udtk tasks [status|register [name]|unregister <name>|cleanup-old]
+  udtk prewarm [--data <dir>]             Warm binaries, DX12/Intel DLLs, and redb into OS page cache
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
   udtk build [-j N] | stop | run [args...]"
@@ -4313,6 +4537,7 @@ mod tests {
         let sample = r#"
         <Exec>
           <Command>@INSTALL_DIR@\unidtk.exe</Command>
+          <Arguments>prewarm --data "@DATA_DIR@"</Arguments>
           <WorkingDirectory>@INSTALL_DIR@</WorkingDirectory>
         </Exec>
         <UserId>admin</UserId>
@@ -4322,8 +4547,8 @@ mod tests {
         assert!(result.contains(r"D:\Projects\my-unidtk\unidtk.exe"));
         assert!(result.contains(r"<WorkingDirectory>D:\Projects\my-unidtk</WorkingDirectory>"));
         assert!(
-            !result.contains("@INSTALL_DIR@"),
-            "placeholder must be fully substituted"
+            !result.contains("@INSTALL_DIR@") && !result.contains("@DATA_DIR@"),
+            "placeholders must be fully substituted"
         );
     }
 
@@ -4409,13 +4634,15 @@ mod tests {
 
     #[test]
     fn test_scheduler_tasks_definitions() {
-        assert_eq!(SCHEDULER_TASKS.len(), 3);
+        assert_eq!(SCHEDULER_TASKS.len(), 4);
         assert_eq!(SCHEDULER_TASKS[0].name, "UniDTK");
         assert_eq!(SCHEDULER_TASKS[0].elevated, false);
-        assert_eq!(SCHEDULER_TASKS[1].name, "UniDTKSingbox");
+        assert_eq!(SCHEDULER_TASKS[1].name, "UniDTKPrewarm");
         assert_eq!(SCHEDULER_TASKS[1].elevated, true);
-        assert_eq!(SCHEDULER_TASKS[2].name, "UniDTKVpnStop");
+        assert_eq!(SCHEDULER_TASKS[2].name, "UniDTKSingbox");
         assert_eq!(SCHEDULER_TASKS[2].elevated, true);
+        assert_eq!(SCHEDULER_TASKS[3].name, "UniDTKVpnStop");
+        assert_eq!(SCHEDULER_TASKS[3].elevated, true);
     }
 
     #[test]

@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 
-# Single manifest for the whole application: the app itself, the CLI debug bridge
-# and the elevated VPN helper. Sources live next to their domain in the workspace
-# (../core/kernel, ../opt/...). This is the only package with binaries.
+# Single manifest for the whole application: the native headless kernel (`unidtk`),
+# the native Rune desktop host (`unidtk-desktop`), the CLI debug bridge (`udtk`),
+# and the elevated VPN helper (`vpn-helper`). Zero Tauri, zero WebView2.
 
 [[bin]]
 name = "unidtk"
@@ -20,14 +20,11 @@ path = "../opt/cli/main.rs"
 name = "vpn-helper"
 path = "../modules/vpn/helper/main.rs"
 
-# The native desktop host on Rune (docs/dev/plan-rune-host.md), a process of its own
-# until the switch: Tauri runs on tao and Rune on winit, and one main thread cannot run both.
 [[bin]]
 name = "unidtk-desktop"
 path = "../core/desktop/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
 serde_json = "1"
 
 [dependencies]
@@ -48,14 +45,8 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 crossbeam-channel = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "5"
-tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png", "devtools"] }
-tauri-plugin-fs = "2"
-tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
-tauri-plugin-dialog = "2"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
-# The desktop host's engine, our copy of Rune (core/rune/UPSTREAM.md), the window
-# handle type Rune lends out, and the encoder of the host's inspector shots.
+# The desktop host's engine, our copy of Rune (core/rune/UPSTREAM.md).
 rune = { path = "../core/rune/rune" }
 # The native desk as a library; `unidtk-desktop` (../core/desktop/main.rs) is its binary.
 unidtk-shell = { path = "../core/desktop" }
@@ -102,6 +93,7 @@ features = [
   "Win32_System_Registry",
   "Win32_System_Shutdown",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock"

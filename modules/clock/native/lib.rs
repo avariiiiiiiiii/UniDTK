@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(face_of(&json!({ "x": 10 })), Face::Digital, "pos.version || \"digital\"");
         assert_eq!(face_of(&json!({ "version": "gooey" })), Face::Gooey);
         assert_eq!(face_of(&json!({ "version": "neon" })), Face::Unknown);
-        let default: Value = serde_json::from_str(include_str!("../ui/metadata.json")).unwrap();
+        let default: Value = serde_json::from_str(include_str!("../metadata.json")).unwrap();
         assert_eq!(face_of(&default["defaultPlacement"]), Face::Rings, "the module's default placement");
         assert_eq!(default["chrome"], "bare", "the clock draws its whole card");
     }

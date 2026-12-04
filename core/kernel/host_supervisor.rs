@@ -468,6 +468,8 @@ struct SupervisorState {
     ws_token: Option<String>,
     active: Option<HostProcess>,
     start_sent: bool,
+    prewarming: bool,
+    start_requested: bool,
     restart_attempts: u32,
 }
 
@@ -480,6 +482,8 @@ impl Default for SupervisorState {
             ws_token: None,
             active: None,
             start_sent: false,
+            prewarming: false,
+            start_requested: false,
             restart_attempts: 0,
         }
     }
@@ -512,38 +516,50 @@ fn spawn_and_watch(
     }
     let mut child = spawn_in_job(&exe, &["--supervised"])?;
     let nonce = child.instance_nonce.clone();
-    let start_sent = if let Some((ws_port, ws_token)) = start_payload {
-        let start_msg = ControlMessage::Start {
-            generation: child.generation,
-            instance_nonce: nonce.clone(),
-            ws_port,
-            ws_token,
-        };
-        if let Err(err) = child.write_control(&start_msg) {
-            child.terminate_job();
-            return Err(err);
-        }
-        true
-    } else {
-        false
-    };
     let pid = child.pid;
     let generation = child.generation;
     let wait_handle = child.duplicate_process_handle()?;
     let started_at = Instant::now();
 
-    {
+    let start_sent = {
         let mut guard = sup.state.lock().map_err(|e| e.to_string())?;
+        guard.prewarming = false;
         if guard.shutting_down || !guard.desired_running {
             child.terminate_job();
+            sup.exit_cv.notify_all();
             return Err("host supervisor stopped during spawn".into());
         }
+        let payload = start_payload.or_else(|| {
+            if guard.start_requested {
+                Some((guard.ws_port, guard.ws_token.clone()))
+            } else {
+                None
+            }
+        });
+        let sent = if let Some((ws_port, ws_token)) = payload {
+            let start_msg = ControlMessage::Start {
+                generation,
+                instance_nonce: nonce.clone(),
+                ws_port,
+                ws_token,
+            };
+            if let Err(err) = child.write_control(&start_msg) {
+                child.terminate_job();
+                sup.exit_cv.notify_all();
+                return Err(err);
+            }
+            true
+        } else {
+            false
+        };
         guard.active = Some(child);
-        guard.start_sent = start_sent;
+        guard.start_sent = sent;
         if let Ok(mut rt) = sup.runtime.lock() {
             rt.begin_generation(pid, generation, nonce);
         }
-    }
+        sup.exit_cv.notify_all();
+        sent
+    };
     crate::hotkeys::set_host_pid(pid);
 
     let sup_clone = sup.clone();
@@ -593,11 +609,10 @@ fn spawn_and_watch(
             }
             let attempts = sup_clone.state.lock().map(|g| g.restart_attempts).unwrap_or(0);
             if attempts >= CRASHES_BEFORE_FALLBACK {
-                crate::fall_back_to_web(&format!(
-                    "the native host exited {attempts} times in a row, each within {} s of its start",
+                crate::log_line(format!(
+                    "host_supervisor: native host exited {attempts} times in a row within {} s; throttling restarts to 5 s",
                     STABLE_UPTIME_FOR_BACKOFF_RESET.as_secs()
                 ));
-                return;
             }
 
             let delay_ms = {
@@ -636,24 +651,38 @@ fn spawn_and_watch(
     Ok((pid, generation))
 }
 
-/// Spawns `unidtk-desktop.exe --supervised` early in kernel startup so its process
-/// load, DX12 device initialization, and desktop attachment overlap with log-store
-/// recovery, tray creation, and module `init()`. `start_host()` later delivers
-/// `ControlMessage::Start` over the already-open stdin pipe once the WS door is up.
-pub fn prewarm_host() -> Result<(), String> {
+/// Launches `unidtk-desktop.exe --supervised` on a dedicated background thread at
+/// millisecond 0 of kernel startup so `CreateProcessW`, binary load, and DX12 GPU
+/// init overlap completely with `redb` open, module init, and WS startup.
+pub fn prewarm_host_async() {
     let sup = supervisor();
     {
-        let mut guard = sup.state.lock().map_err(|e| e.to_string())?;
-        if guard.shutting_down {
-            return Err("application is shutting down".into());
+        let Ok(mut guard) = sup.state.lock() else { return };
+        if guard.shutting_down || guard.active.is_some() || guard.prewarming {
+            return;
         }
         guard.desired_running = true;
+        guard.prewarming = true;
         STOPPING.store(false, Ordering::Release);
-        if guard.active.is_some() {
-            return Ok(());
-        }
     }
-    spawn_and_watch(sup, None).map(|_| ())
+    let sup_clone = sup.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("host-prewarm".into())
+        .spawn(move || {
+            if let Err(err) = spawn_and_watch(&sup_clone, None) {
+                if let Ok(mut guard) = sup_clone.state.lock() {
+                    guard.prewarming = false;
+                }
+                sup_clone.exit_cv.notify_all();
+                crate::log_line(format!("host_supervisor: async prewarm failed: {err}"));
+            }
+        })
+    {
+        if let Ok(mut guard) = sup.state.lock() {
+            guard.prewarming = false;
+        }
+        crate::log_line(format!("host_supervisor: could not spawn prewarm thread: {err}"));
+    }
 }
 
 pub fn start_host(ws_port: Option<u16>, ws_token: Option<String>) -> Result<(), String> {
@@ -664,6 +693,7 @@ pub fn start_host(ws_port: Option<u16>, ws_token: Option<String>) -> Result<(), 
             return Err("application is shutting down".into());
         }
         guard.desired_running = true;
+        guard.start_requested = true;
         STOPPING.store(false, Ordering::Release);
         if ws_port.is_some() {
             guard.ws_port = ws_port;
@@ -674,6 +704,10 @@ pub fn start_host(ws_port: Option<u16>, ws_token: Option<String>) -> Result<(), 
         let ws_p = guard.ws_port;
         let ws_t = guard.ws_token.clone();
         if guard.active.is_some() && guard.start_sent {
+            return Ok(());
+        }
+        if guard.prewarming && guard.active.is_none() {
+            crate::log_line("host_supervisor: queued Start handshake for in-flight prewarm");
             return Ok(());
         }
         if let Some(active) = guard.active.as_mut() {

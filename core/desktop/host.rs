@@ -220,6 +220,10 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     let _instance = crate::desktop_host::acquire_single_instance()?;
     let supervised = std::env::args().any(|arg| arg == "--supervised");
     crate::desktop_host::note(&format!("host: start supervised={supervised}"));
+    // Warm DX12 instance, Intel adapter, D3D12 device, and precompiled DXBC uber
+    // pipeline on a background thread immediately so GPU init overlaps with
+    // inspector setup, event loop startup, and window creation.
+    rune::warm_gpu_default();
     let inspector = Inspector::new()?;
     let (width, height) = crate::desktop_host::primary_size();
     let state_inspector = inspector.clone();
@@ -481,6 +485,24 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
             "host: window+gpu ready in {} ms",
             host_started.elapsed().as_millis()
         ));
+        {
+            let marks: Vec<String> = rune::marks::marks()
+                .into_iter()
+                .map(|(name, at)| {
+                    let ms = at.saturating_duration_since(host_started).as_millis();
+                    format!("{name}={ms}ms")
+                })
+                .collect();
+            let notes: Vec<String> = rune::marks::notes()
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            crate::desktop_host::note(&format!(
+                "host: marks [{}] notes [{}]",
+                marks.join(", "),
+                notes.join(", ")
+            ));
+        }
         // Start the deadline only after both window/GPU init and the supervisor `Start` handshake.
         ui.update(|state, _| state.note_window_ready());
         // r[kernel.no-blocking-main-thread], r[kernel.main-thread-once]: shell

@@ -66,3 +66,10 @@ debug = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Vendored wgpu-hal 30.0.1 with two surgical Windows cold-boot patches:
+# 1. `dx12::Instance::expose_adapter` so Rune's `gpu::pick::dxgi` avoids waking
+#    WARP and non-display adapters via `enumerate_adapters`.
+# 2. Lazy `d3dcompiler_47.dll` load in `CompilerFxc` when precompiled DXBC hits.
+[patch.crates-io]
+wgpu-hal = { path = "core/rune/vendor/wgpu-hal" }

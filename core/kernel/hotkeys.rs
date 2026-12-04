@@ -21,7 +21,6 @@ use windows::Win32::{
         },
     },
 };
-use tauri::AppHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeyDefinition {
@@ -62,7 +61,6 @@ impl HotkeyScope {
 }
 
 static HOTKEYS: OnceLock<RwLock<Vec<HotkeyDefinition>>> = OnceLock::new();
-static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static INPUT_FOCUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_GENERATION: AtomicU32 = AtomicU32::new(0);
 /// What the desk host last said about the keys, kept apart from the gate (`INPUT_FOCUSED`).
@@ -278,18 +276,6 @@ pub fn toggle_hotkey(id: &str, enabled: bool) -> Result<(), String> {
     } else {
         Err(format!("Hotkey '{id}' not found in registry"))
     }
-}
-
-pub fn set_input_focus(_app: &AppHandle, focused: bool) -> Result<(), String> {
-    set_web_input_focus(focused)
-}
-
-/// The WebView/DOM report: a delayed DOM focus message cannot claim input after the
-/// user left us.
-fn set_web_input_focus(focused: bool) -> Result<(), String> {
-    let focused = focused && !matches!(foreground_class(), ForegroundClass::Foreign);
-    apply_input_focus(focused, "page");
-    Ok(())
 }
 
 /// The native host's report, stored raw: clicking a WorkerW child does not restore the
@@ -920,8 +906,19 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if owner.is_some() { LRESULT(1) } else { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-pub fn init(app: AppHandle) {
-    let _ = APP_HANDLE.set(app);
+fn minimize_all_windows() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !tray.0.is_null() {
+                let _ = PostMessageW(tray, WM_COMMAND, WPARAM(419), LPARAM(0));
+            }
+        }
+    }
+}
+
+pub fn init() {
     let forwarder = std::sync::Arc::new(ControlForwarder::new());
     let _ = HOST_FORWARDER.set(forwarder.clone());
     std::thread::Builder::new().name("host-key-forwarder".into()).spawn(move || {
@@ -935,22 +932,20 @@ pub fn init(app: AppHandle) {
     std::thread::Builder::new().name("hotkey-actions".into()).spawn(move || {
         while let Ok(id) = rx.recv() {
             if crate::is_shutting_down() { break; }
-            if let Some(app) = APP_HANDLE.get() {
-                let action = get_registry().read().ok().and_then(|table| {
-                    table.iter().find(|entry| entry.id == id).map(|entry| (entry.event.clone(), entry.shows_desktop))
-                });
-                match action {
-                    Some((Some(event), shows_desktop)) => {
-                        let over = describe_window(TRIGGER_FOREGROUND.load(Ordering::Relaxed));
-                        crate::log_line(format!("hotkeys: {id} triggered over {over} (ours: pid={}), publishing {event}", std::process::id()));
-                        if shows_desktop {
-                            crate::wallpaper::minimize_all_windows();
-                            crate::request_wallpaper_visible(app);
-                        }
-                        unidtk_api::emit(&event, serde_json::json!(""));
+            let action = get_registry().read().ok().and_then(|table| {
+                table.iter().find(|entry| entry.id == id).map(|entry| (entry.event.clone(), entry.shows_desktop))
+            });
+            match action {
+                Some((Some(event), shows_desktop)) => {
+                    let over = describe_window(TRIGGER_FOREGROUND.load(Ordering::Relaxed));
+                    crate::log_line(format!("hotkeys: {id} triggered over {over} (ours: pid={}), publishing {event}", std::process::id()));
+                    if shows_desktop {
+                        minimize_all_windows();
+                        let _ = crate::host_supervisor::send_control(&crate::host_supervisor::ControlMessage::Show);
                     }
-                    _ => unidtk_api::emit("hotkey-pressed", serde_json::json!(id)),
+                    unidtk_api::emit(&event, serde_json::json!(""));
                 }
+                _ => unidtk_api::emit("hotkey-pressed", serde_json::json!(id)),
             }
         }
     }).expect("spawn hotkey dispatcher");
@@ -1202,14 +1197,11 @@ mod input_safety_tests {
     }
 
     // K1: clicking a WorkerW child does not restore the Desktop foreground, so the
-    // native host's focus report must survive a Foreign foreground; the DOM report
-    // keeps its filter.
+    // native host's focus report must survive a Foreign foreground.
     #[test]
     fn native_focus_report_survives_a_foreign_foreground() {
         let _guard = crate::host_supervisor::test_lock();
         TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::Foreign)));
-        set_web_input_focus(true).unwrap();
-        assert!(!INPUT_FOCUSED.load(Ordering::SeqCst), "the DOM report keeps its Foreign filter");
         set_native_input_focus(true).unwrap();
         assert!(INPUT_FOCUSED.load(Ordering::SeqCst), "the native report is stored raw; the hook gates keys on the live foreground");
         reset_input_focus("test");

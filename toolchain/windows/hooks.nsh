@@ -5,7 +5,7 @@
 ; task templates, substitution of the install path, and privilege elevation are its job;
 ; duplicating them in NSIS would create a second source of truth.
 ;
-; The installer is built in `perMachine` mode (see tauri.conf.json) and already runs
+; The installer is built in `perMachine` mode (see installer.nsi) and already runs
 ; with administrator rights, so registering tasks with `RunLevel
 ; HighestAvailable` goes through without a second UAC prompt.
 ;
@@ -42,6 +42,7 @@
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"
   RMDir /r "$INSTDIR\scheduler-tasks"
+  RMDir /r "$INSTDIR\book"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

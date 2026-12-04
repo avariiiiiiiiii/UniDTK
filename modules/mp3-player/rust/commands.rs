@@ -2,7 +2,7 @@
 //! (neuro-music desktop app, app-tauri wallpaper app, future shells).
 //!
 //! All hot-path commands are `async` and wrap blocking work in
-//! `tauri::async_runtime::spawn_blocking` so the IPC thread is never held.
+//! `unidtk_api::async_runtime::spawn_blocking` so the IPC thread is never held.
 //! Each binary's `main.rs` just builds the state and lists these names in
 //! `tauri::generate_handler!`.
 
@@ -90,9 +90,9 @@ impl AppState {
     pub fn start_background_jobs(&self) {
         let sync = self.sync.clone();
         let config = self.config.clone();
-        tauri::async_runtime::spawn(spawn_auto_playlist_sync(sync, config.clone()));
+        unidtk_api::async_runtime::spawn(spawn_auto_playlist_sync(sync, config.clone()));
         if config.get().auto_update_enabled && !should_stop_background() {
-            tauri::async_runtime::spawn(spawn_auto_update(config));
+            unidtk_api::async_runtime::spawn(spawn_auto_update(config));
         }
         if !should_stop_background() {
             let visualizer = self.config.get().visualizer_enabled;
@@ -231,7 +231,7 @@ impl Mp3PlayerModule {
 
 /// Runs an async command body on the blocking thread the kernel dispatches on.
 fn block<F: std::future::Future>(future: F) -> F::Output {
-    tauri::async_runtime::block_on(future)
+    unidtk_api::async_runtime::block_on(future)
 }
 
 unidtk_api::module_commands! {
@@ -548,7 +548,7 @@ pub async fn set_submodule_setting(
     value: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let state = state.clone();
-    tauri::async_runtime::spawn_blocking(move || apply_submodule_setting(&state, &module, &key, value))
+    unidtk_api::async_runtime::spawn_blocking(move || apply_submodule_setting(&state, &module, &key, value))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -613,7 +613,7 @@ fn apply_submodule_setting(
                 .mutate(|config| config.auto_update_enabled = enabled)?;
             // Check immediately when enabled; the marker prevents running more often than every ~20 h.
             if enabled {
-                tauri::async_runtime::spawn(spawn_auto_update(state.config.clone()));
+                unidtk_api::async_runtime::spawn(spawn_auto_update(state.config.clone()));
             }
             serde_json::json!(snapshot.auto_update_enabled)
         }
@@ -640,7 +640,7 @@ pub async fn list_tracks(
     sort_dir: Option<String>,
 ) -> Result<Vec<Track>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         db.list_tracks_sorted(search, sort_key.as_deref(), sort_dir.as_deref())
     })
     .await
@@ -652,7 +652,7 @@ pub async fn get_track(
     track_id: String,
 ) -> Result<Option<Track>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.get_track(&track_id))
+    unidtk_api::async_runtime::spawn_blocking(move || db.get_track(&track_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -663,7 +663,7 @@ pub async fn get_track_cover(
     url: Option<String>,
 ) -> Result<Option<String>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         crate::covers::resolve_track_cover(&db, &track_id, url.as_deref())
     })
     .await
@@ -672,7 +672,7 @@ pub async fn get_track_cover(
 
 pub async fn list_playlists(state: &AppState) -> Result<Vec<Playlist>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.list_playlists())
+    unidtk_api::async_runtime::spawn_blocking(move || db.list_playlists())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -689,7 +689,7 @@ pub async fn rename_playlist(
     if name.is_empty() {
         return Err("Пустое имя плейлиста".to_string());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         db.set_playlist_metadata(&playlist_id, Some(&name), None)
     })
     .await
@@ -699,7 +699,7 @@ pub async fn rename_playlist(
 /// Delete a playlist: its links and record; the files stay on disk.
 pub async fn delete_playlist(state: &AppState, playlist_id: String) -> Result<(), String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.delete_playlist(&playlist_id))
+    unidtk_api::async_runtime::spawn_blocking(move || db.delete_playlist(&playlist_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -711,7 +711,7 @@ pub async fn list_playlist_tracks(
     sort_dir: Option<String>,
 ) -> Result<Vec<Track>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         db.list_playlist_tracks_sorted(&playlist_id, sort_key.as_deref(), sort_dir.as_deref())
     })
     .await
@@ -726,7 +726,7 @@ pub async fn sync_url(
     name: Option<String>,
 ) -> Result<String, String> {
     let sync = state.sync.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.start_url(url, name))
+    unidtk_api::async_runtime::spawn_blocking(move || sync.start_url(url, name))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -736,21 +736,21 @@ pub async fn sync_playlist(
     playlist_id: String,
 ) -> Result<String, String> {
     let sync = state.sync.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.start_existing_playlist(playlist_id))
+    unidtk_api::async_runtime::spawn_blocking(move || sync.start_existing_playlist(playlist_id))
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn sync_all(state: &AppState) -> Result<Vec<String>, String> {
     let sync = state.sync.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.start_all())
+    unidtk_api::async_runtime::spawn_blocking(move || sync.start_all())
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn sync_tasks(state: &AppState) -> Result<Vec<SyncTask>, String> {
     let sync = state.sync.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.tasks())
+    unidtk_api::async_runtime::spawn_blocking(move || sync.tasks())
         .await
         .map_err(|e| e.to_string())
 }
@@ -842,7 +842,7 @@ pub async fn player_load_queue(
     start_index: usize,
 ) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.load_queue(track_ids, start_index))
+    unidtk_api::async_runtime::spawn_blocking(move || player.load_queue(track_ids, start_index))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -857,7 +857,7 @@ pub async fn player_load_view_queue(
 ) -> Result<PlayerState, String> {
     let db = state.db.clone();
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         let tracks = match playlist_id {
             Some(id) => {
                 db.list_playlist_tracks_sorted(&id, sort_key.as_deref(), sort_dir.as_deref())?
@@ -872,7 +872,7 @@ pub async fn player_load_view_queue(
 
 pub async fn player_toggle_pause(state: &AppState) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.toggle_pause())
+    unidtk_api::async_runtime::spawn_blocking(move || player.toggle_pause())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -882,7 +882,7 @@ pub async fn player_set_pause(
     paused: bool,
 ) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.set_pause(paused))
+    unidtk_api::async_runtime::spawn_blocking(move || player.set_pause(paused))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -892,7 +892,7 @@ pub async fn player_seek(
     seconds: f64,
 ) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.seek(seconds))
+    unidtk_api::async_runtime::spawn_blocking(move || player.seek(seconds))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -902,21 +902,21 @@ pub async fn player_set_volume(
     volume: f64,
 ) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.set_volume(volume))
+    unidtk_api::async_runtime::spawn_blocking(move || player.set_volume(volume))
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn player_next(state: &AppState) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.next())
+    unidtk_api::async_runtime::spawn_blocking(move || player.next())
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn player_previous(state: &AppState) -> Result<PlayerState, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.previous())
+    unidtk_api::async_runtime::spawn_blocking(move || player.previous())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -932,7 +932,7 @@ pub async fn toggle_ai_dj(
     enabled: bool,
 ) -> Result<bool, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         if enabled {
             player.enable_ai_dj()?;
         } else {
@@ -1064,7 +1064,7 @@ pub fn set_crossfade_duration(
 
 pub async fn ai_dj_undo(state: &AppState) -> Result<Option<PlayerState>, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.ai_dj_undo())
+    unidtk_api::async_runtime::spawn_blocking(move || player.ai_dj_undo())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1080,7 +1080,7 @@ pub async fn ai_dj_set_mode(
         "sequential" => crate::playback::player::AiDjMode::Sequential,
         _ => return Err(format!("Unknown AI DJ mode: {mode}")),
     };
-    tauri::async_runtime::spawn_blocking(move || player.ai_dj_set_mode(mode))
+    unidtk_api::async_runtime::spawn_blocking(move || player.ai_dj_set_mode(mode))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1100,7 +1100,7 @@ pub async fn ai_dj_build_queue(
     track_ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         let ai_dj = player.ai_dj.lock().map_err(|e| e.to_string())?;
         let ai_dj = ai_dj.as_ref().ok_or("AI DJ not enabled")?;
         if ai_dj.track_count() == 0 {
@@ -1114,7 +1114,7 @@ pub async fn ai_dj_build_queue(
 
 pub async fn check_track_finished(state: &AppState) -> Result<bool, String> {
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || player.check_track_finished())
+    unidtk_api::async_runtime::spawn_blocking(move || player.check_track_finished())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1285,7 +1285,7 @@ pub async fn analyze_tracks(state: &AppState) -> Result<usize, String> {
     }
 
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         let _guard = AnalysisGuard;
 
         // Ensure AiDj is initialized and session is ready under short lock
@@ -1342,7 +1342,7 @@ pub async fn reanalyze_tracks(state: &AppState) -> Result<usize, String> {
     }
 
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         let _guard = AnalysisGuard;
 
         // Clear existing embeddings and ensure session ready under short lock
@@ -1385,7 +1385,7 @@ pub async fn ai_dj_graph(
 ) -> Result<crate::ai::ai_dj::SimilarityGraph, String> {
     let db = state.db.clone();
     let player = state.player.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    unidtk_api::async_runtime::spawn_blocking(move || {
         // list_tracks is a full bincode read of the library: keep it inside
         // spawn_blocking so it does not block the async thread.
         let tracks = db.list_tracks(None).unwrap_or_default();

@@ -270,7 +270,7 @@ fn wordmark_column(color: bool, with_tagline: bool, with_stack: bool) -> Vec<Str
         out.push(paint(color, DIM, "Unified Desktop Täglich Kit"));
     }
     if with_stack {
-        out.push(paint(color, DIM, "Rust · Tauri v2 · WebView2 · redb"));
+        out.push(paint(color, DIM, "Rust · Rune · DX12 · redb"));
     }
     out
 }

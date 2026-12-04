@@ -1766,8 +1766,12 @@ fn bring_up(
     }
     unidtk_api::log("vpn: sing-box task started");
 
+    // Cold Windows boots can delay Task Scheduler + elevated helper launch by
+    // 8-12s while dozens of startup tasks compete for CPU/disk; allow up to
+    // 15s (60 × 250 ms) while honoring user disconnect cancellation every tick.
+    const TUN_WAIT_CHECKS: usize = 60;
     let mut tun_ready = false;
-    for attempt in 1..=20 {
+    for attempt in 1..=TUN_WAIT_CHECKS {
         if superseded() {
             return Err(abandon("VPN was disconnected while connecting"));
         }
@@ -1781,8 +1785,8 @@ fn bring_up(
             tun_ready = true;
             break;
         }
-        if attempt == 1 || attempt == 10 || attempt == 20 {
-            unidtk_api::log(format!("vpn: waiting for {TUN_NAME} at {tun_literal}, check {attempt}/20"));
+        if matches!(attempt, 1 | 10 | 20 | 40 | 60) {
+            unidtk_api::log(format!("vpn: waiting for {TUN_NAME} at {tun_literal}, check {attempt}/{TUN_WAIT_CHECKS}"));
         }
         std::thread::sleep(Duration::from_millis(250));
     }

@@ -1900,11 +1900,8 @@ impl unidtk_api::Module for MicrographicsModule {
             return Ok(());
         }
         // The kernel's location-permission window (`core/kernel/weather_location.rs`)
-        // writes the answer into this runtime through the host. It stays there until
-        // that window leaves with the WebView; a second `manage` on resume is a no-op.
-        if let Some(app) = ctx.host::<tauri::AppHandle>() {
-            tauri::Manager::manage(app, self.runtime.clone());
-        }
+        // writes the answer into this runtime through the shared service registry.
+        unidtk_api::register_service(self.runtime.clone());
         if !ctx.enabled() {
             unidtk_api::log("micrographics: disabled — weather refresh not started");
             return Ok(());

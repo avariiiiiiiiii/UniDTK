@@ -39,9 +39,19 @@ pub fn read_dir(modules: &std::path::Path) -> Vec<ModuleInfo> {
     ids.sort();
     ids.into_iter()
         .filter_map(|id| {
-            let ui = modules.join(&id).join("ui");
-            let meta: Value = serde_json::from_str(&std::fs::read_to_string(ui.join("metadata.json")).ok()?).ok()?;
-            let icon = std::fs::read_to_string(ui.join("icon.svg")).unwrap_or_default();
+            let root = modules.join(&id);
+            let meta_path = if root.join("metadata.json").is_file() {
+                root.join("metadata.json")
+            } else {
+                root.join("ui").join("metadata.json")
+            };
+            let icon_path = if root.join("icon.svg").is_file() {
+                root.join("icon.svg")
+            } else {
+                root.join("ui").join("icon.svg")
+            };
+            let meta: Value = serde_json::from_str(&std::fs::read_to_string(meta_path).ok()?).ok()?;
+            let icon = std::fs::read_to_string(icon_path).unwrap_or_default();
             Some(ModuleInfo { id, meta, icon })
         })
         .collect()

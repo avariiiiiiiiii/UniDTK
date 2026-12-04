@@ -12,11 +12,13 @@
     <LogonTrigger>
       <Enabled>true</Enabled>
       <Delay>PT0S</Delay>
+      <UserId>admin</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <GroupId>S-1-5-32-545</GroupId>
+      <UserId>admin</UserId>
+      <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>

@@ -776,7 +776,7 @@ mod prewarm {
 }
 
 mod warmup;
-pub use warmup::{warm_gpu, warm_gpu_with};
+pub use warmup::{warm_gpu, warm_gpu_default, warm_gpu_with};
 pub(crate) use warmup::{park_gpu, surface_gpu};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -219,6 +219,7 @@ impl Inspector {
 
         // Publish per-PID (and standalone when unsupervised) metadata only after binding succeeded.
         write_metadata(&self.data_dir, std::process::id(), port, &self.token, supervised)?;
+        spawn_stale_metadata_cleanup(self.data_dir.clone(), std::process::id());
 
         let accepting = match listener.try_clone() {
             Ok(accepting) => accepting,
@@ -603,11 +604,29 @@ fn write_metadata(dir: &std::path::Path, pid: u32, port: u16, token: &str, super
         "supervised": supervised,
     });
     let bytes = serde_json::to_vec(&payload).map_err(|e| format!("serialize host metadata: {e}"))?;
-    crate::desktop_host::write_private_file_atomic(&pid_metadata_path(dir, pid), &bytes)?;
+    crate::desktop_host::write_private_file_fast(&pid_metadata_path(dir, pid), &bytes)?;
     if !supervised {
-        crate::desktop_host::write_private_file_atomic(&standalone_metadata_path(dir), &bytes)?;
+        crate::desktop_host::write_private_file_fast(&standalone_metadata_path(dir), &bytes)?;
     }
     Ok(())
+}
+
+/// Removes stale `host-inspector.<dead_pid>.json` files left behind by hard exits/reboots,
+/// off the startup critical path.
+fn spawn_stale_metadata_cleanup(dir: PathBuf, self_pid: u32) {
+    let _ = std::thread::Builder::new().name("host-meta-clean".into()).spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix("host-inspector.") else { continue };
+            let Some(pid_str) = rest.strip_suffix(".json") else { continue };
+            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            if pid != self_pid && !crate::desktop_host::is_process_alive(pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
 }
 
 fn metadata_matches(path: &std::path::Path, pid: u32, token: &str) -> bool {

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Boot-time OS Page Cache warmer. Runs as SYSTEM at system startup (before user logon)
+  so UniDTK binaries, DX12/Intel GPU driver DLLs, and redb databases are already resident
+  in RAM by the time the interactive desktop session launches unidtk.exe.
+  @INSTALL_DIR@ and @DATA_DIR@ are substituted at registration time by `udtk tasks register`.
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Prewarms UniDTK binaries, DX12/Intel driver DLLs, and redb databases into the Windows file cache at boot so widgets appear immediately after logon.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT0S</Delay>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT60S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>@INSTALL_DIR@\udtk.exe</Command>
+      <Arguments>prewarm --data "@DATA_DIR@"</Arguments>
+      <WorkingDirectory>@INSTALL_DIR@</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>

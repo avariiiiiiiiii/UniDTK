@@ -163,6 +163,7 @@ mod dxgi {
     /// An app whose workspace doesn't patch wgpu-hal with Rune's copy (`[patch.crates-io]`, see
     /// `vendor/wgpu-hal`) gets wgpu-hal as published, which has no `expose_adapter`: the call then
     /// lands here (an inherent method wins over a trait's), and the pick falls back to wgpu's list.
+    #[allow(dead_code)]
     mod without_patch {
         pub(super) trait ExposeAdapter {
             unsafe fn expose_adapter(&self, _: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<wgpu::hal::ExposedAdapter<wgpu::hal::api::Dx12>> {

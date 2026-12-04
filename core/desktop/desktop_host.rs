@@ -134,6 +134,18 @@ pub fn random_token() -> Result<String, String> {
 /// The DACL is protected at creation, before any secret byte exists. Only the resolved
 /// `TokenUser` SID and SYSTEM can read it; atomic replacement preserves these permissions.
 pub fn write_private_file_atomic(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    write_private_file_impl(path, contents, true)
+}
+
+/// Same protected DACL and atomic rename as [`write_private_file_atomic`], without forcing
+/// disk write-through (`FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH`). Suitable for ephemeral
+/// per-PID runtime metadata that is discarded on reboot anyway, avoiding ~0.8 s cold-boot
+/// flush stalls while Windows I/O is saturated.
+pub fn write_private_file_fast(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    write_private_file_impl(path, contents, false)
+}
+
+fn write_private_file_impl(path: &std::path::Path, contents: &[u8], durable: bool) -> Result<(), String> {
     use std::io::Write;
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
     use windows::core::PCWSTR;
@@ -167,18 +179,45 @@ pub fn write_private_file_atomic(path: &std::path::Path, contents: &[u8]) -> Res
         let _ = LocalFree(HLOCAL(descriptor.0));
         let handle = created.map_err(|e| format!("create private file: {e}"))?;
         let mut file = std::fs::File::from_raw_handle(handle.0);
-        let written = file.write_all(contents).and_then(|_| file.sync_all());
+        let written = if durable {
+            file.write_all(contents).and_then(|_| file.sync_all())
+        } else {
+            file.write_all(contents)
+        };
         drop(file);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("write private file: {error}"));
         }
-        if let Err(error) = MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) {
+        let move_flags = if durable {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_REPLACE_EXISTING
+        };
+        if let Err(error) = MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), move_flags) {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("publish private file: {error}"));
         }
     }
     Ok(())
+}
+
+/// Returns true if a Windows process with `pid` is currently running.
+pub fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        ok
+    }
 }
 
 #[allow(dead_code)]

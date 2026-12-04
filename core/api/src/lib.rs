@@ -34,12 +34,30 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::Value;
 
+pub mod async_runtime;
 pub mod commands;
 pub mod manifest;
 pub mod modules;
 pub mod paths;
 pub mod settings;
 pub mod widget_variants;
+
+// Process-wide typed host services (e.g. micrographics WeatherRuntime for kernel consent UI).
+static SERVICES: OnceLock<RwLock<HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>>> =
+    OnceLock::new();
+
+pub fn register_service<T: Any + Send + Sync>(value: T) {
+    let map = SERVICES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = map.write() {
+        guard.insert(std::any::TypeId::of::<T>(), Arc::new(value));
+    }
+}
+
+pub fn service<T: Any + Send + Sync>() -> Option<Arc<T>> {
+    let map = SERVICES.get()?;
+    let guard = map.read().ok()?;
+    guard.get(&std::any::TypeId::of::<T>())?.clone().downcast::<T>().ok()
+}
 
 // For `module_commands!`, so a module needs no `serde_json` of its own to use it.
 #[doc(hidden)]

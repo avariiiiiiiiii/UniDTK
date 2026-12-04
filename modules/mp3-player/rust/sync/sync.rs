@@ -881,7 +881,7 @@ impl SyncManager {
 
         let manager = self.clone();
         let run_id = task_id.clone();
-        tauri::async_runtime::spawn(async move { manager.run_task(run_id).await });
+        unidtk_api::async_runtime::spawn(async move { manager.run_task(run_id).await });
         Ok(task_id)
     }
 
@@ -941,7 +941,7 @@ impl SyncManager {
 
         let manager = self.clone();
         let run_id = task_id.clone();
-        tauri::async_runtime::spawn(async move {
+        unidtk_api::async_runtime::spawn(async move {
             manager
                 .run_recording(
                     &run_id,
@@ -1227,19 +1227,19 @@ fn aggregate_progress(completed: i64, total: i64, fraction: f64) -> f64 {
     (completed as f64 + fraction) * 100.0 / total.max(1) as f64
 }
 
-fn parse_source(input: &str) -> Result<tauri::Url, String> {
+fn parse_source(input: &str) -> Result<url::Url, String> {
     let invalid = || "Enter a valid HTTP or HTTPS media URL".to_string();
     if input.is_empty() || input.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let url = tauri::Url::parse(input).map_err(|_| invalid())?;
+    let url = url::Url::parse(input).map_err(|_| invalid())?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(invalid());
     }
     Ok(url)
 }
 
-fn is_youtube(url: &tauri::Url) -> bool {
+fn is_youtube(url: &url::Url) -> bool {
     matches!(
         url.host_str(),
         Some(
@@ -1248,7 +1248,7 @@ fn is_youtube(url: &tauri::Url) -> bool {
     )
 }
 
-fn source_key(url: &tauri::Url) -> String {
+fn source_key(url: &url::Url) -> String {
     if is_youtube(url) {
         if let Some((_, list)) = url.query_pairs().find(|(name, value)| {
             name == "list"

@@ -161,19 +161,17 @@ impl ModuleSettings for KernelSettings {
     }
 }
 
-// ── The commands (`settings_*`), one body for the socket, the WebSocket and Tauri ──
+// ── The commands (`settings_*`), one body for the socket and WebSocket doors ──
 
-fn handle(app: &tauri::AppHandle, db: Arc<Database>, id: &str) -> Result<KernelSettings, String> {
-    use tauri::Manager;
-    let registry = app.try_state::<crate::registry::Registry>().ok_or("modules are not started yet")?;
+fn handle(app: &crate::KernelHandle, db: Arc<Database>, id: &str) -> Result<KernelSettings, String> {
+    let registry = app.registry().ok_or("modules are not started yet")?;
     let module = registry.get(id).ok_or_else(|| format!("unknown module: {id}"))?;
     Ok(KernelSettings::new(db, module))
 }
 
 /// Every module's declarations, for the menu to know where "Настроить…" goes.
-pub(crate) fn specs_of_all(app: &tauri::AppHandle) -> Result<Value, String> {
-    use tauri::Manager;
-    let registry = app.try_state::<crate::registry::Registry>().ok_or("modules are not started yet")?;
+pub(crate) fn specs_of_all(app: &crate::KernelHandle) -> Result<Value, String> {
+    let registry = app.registry().ok_or("modules are not started yet")?;
     Ok(Value::Object(
         registry
             .in_start_order()
@@ -185,7 +183,7 @@ pub(crate) fn specs_of_all(app: &tauri::AppHandle) -> Result<Value, String> {
 }
 
 /// One module's declarations, values and versions (the interface door only).
-pub(crate) fn get_all(app: &tauri::AppHandle, db: Arc<Database>, module: &str) -> Result<Value, String> {
+pub(crate) fn get_all(app: &crate::KernelHandle, db: Arc<Database>, module: &str) -> Result<Value, String> {
     let settings = handle(app, db, module)?;
     let mut values = serde_json::Map::new();
     for spec in settings.specs() {
@@ -194,12 +192,12 @@ pub(crate) fn get_all(app: &tauri::AppHandle, db: Arc<Database>, module: &str) -
     Ok(json!({ "specs": settings.specs(), "values": values }))
 }
 
-pub(crate) fn set_one(app: &tauri::AppHandle, db: Arc<Database>, module: &str, key: &str, value: Value, expected: Option<u64>) -> Result<Value, String> {
+pub(crate) fn set_one(app: &crate::KernelHandle, db: Arc<Database>, module: &str, key: &str, value: Value, expected: Option<u64>) -> Result<Value, String> {
     Ok(json!(handle(app, db, module)?.set(key, value, expected)?))
 }
 
 /// On the socket: what is declared and whether it is stored, never a value.
-pub(crate) fn keys_of(app: &tauri::AppHandle, db: Arc<Database>, module: &str) -> Result<Value, String> {
+pub(crate) fn keys_of(app: &crate::KernelHandle, db: Arc<Database>, module: &str) -> Result<Value, String> {
     let settings = handle(app, db, module)?;
     let mut stored = serde_json::Map::new();
     for spec in settings.specs() {

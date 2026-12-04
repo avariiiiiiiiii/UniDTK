@@ -16,7 +16,7 @@ use unidtk_api::commands::CommandSpec;
 // ── Kernel-owned infrastructure ────────────────────────────────────────────────
 
 pub const PING: CommandSpec =
-    CommandSpec::read_only_cli("ping", "Liveness probe; also reports the CDP port", "");
+    CommandSpec::read_only_cli("ping", "Liveness probe and native host status", "");
 pub const LOGS: CommandSpec = CommandSpec::read_only_cli(
     "logs",
     "Read journal records from redb",
@@ -55,9 +55,7 @@ pub const FRONTEND_LOG: CommandSpec =
 pub const WEATHER_LOCATION_REQUEST: CommandSpec =
     CommandSpec::write("weather_location_request", "Request Windows location permission for weather", "");
 pub const DESK_HOST_GET: CommandSpec =
-    CommandSpec::read_only("desk_host_get", "Active desktop host mode (web or native)", "");
-pub const DESK_HOST_SET: CommandSpec =
-    CommandSpec::write("desk_host_set", "Switch desktop host mode between web and native", "{mode}");
+    CommandSpec::read_only("desk_host_get", "Active desktop host mode (native)", "");
 pub const DESK_POSITION_SET: CommandSpec = CommandSpec::write(
     "desk_position_set",
     "Merge the position fields of one widget into the desk layout and publish it",
@@ -191,7 +189,6 @@ pub static ALL: &[&CommandSpec] = &[
     &COMMANDS,
     &WEATHER_LOCATION_REQUEST,
     &DESK_HOST_GET,
-    &DESK_HOST_SET,
     &DESK_POSITION_SET,
     &DESK_APPLY,
     &GET_FOLDERS,

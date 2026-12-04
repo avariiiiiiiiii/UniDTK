@@ -33,6 +33,12 @@ pub fn warm_gpu(features: wgpu::Features) {
     let _ = features;
 }
 
+/// Calls [`warm_gpu`] with no extra `wgpu::Features`, for callers that do not depend on `wgpu`
+/// directly.
+pub fn warm_gpu_default() {
+    warm_gpu(wgpu::Features::empty());
+}
+
 /// `warm_gpu`, then `prepare` on that thread with the device, new or the one a surface draws
 /// with: an app makes its own pipelines there, off the UI thread, for its compositor to find.
 /// On Windows, its first call in a process also makes the DX12-or-Vulkan choice on that thread.

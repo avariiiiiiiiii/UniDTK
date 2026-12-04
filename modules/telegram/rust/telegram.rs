@@ -547,7 +547,6 @@ pub struct TelegramDebugInfo {
 #[derive(Clone)]
 pub struct TelegramRuntime {
     inner: Arc<Mutex<TelegramInner>>,
-    app_handle: Option<tauri::AppHandle>,
 }
 
 /// Process-wide handle so vpn.rs can re-sync the managed proxy on
@@ -587,17 +586,7 @@ impl Default for TelegramRuntime {
         let _ = TELEGRAM_FOR_VPN.set(Arc::clone(&inner));
         Self {
             inner,
-            app_handle: None,
         }
-    }
-}
-
-impl TelegramRuntime {
-    pub fn set_app_handle(&mut self, handle: tauri::AppHandle) {
-        self.app_handle = Some(handle.clone());
-        self.inner.lock().unwrap().app_handle = Some(handle);
-        // Updates are drained by the dedicated TDLib receiver thread spawned in
-        // ensure_started() — no 10ms poll loop here.
     }
 }
 
@@ -627,7 +616,6 @@ struct TelegramInner {
     chats_exhausted: bool,
     archive_chats_exhausted: bool,
     next_extra: u64,
-    app_handle: Option<tauri::AppHandle>,
     /// File ids with an in-flight async `downloadFile` (synchronous: false),
     /// mapped to when the request was queued. Prevents duplicate TDLib requests
     /// from chat-parse + frontend retries; entries older than
@@ -712,7 +700,6 @@ impl TelegramInner {
             chats_exhausted: false,
             archive_chats_exhausted: false,
             next_extra: 1,
-            app_handle: None,
             downloading_files: HashMap::new(),
             attachment_file_owners: HashMap::new(),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -4741,7 +4728,7 @@ pub fn switch_account(
     }
     save_raw_config(&config)?;
 
-    let app_handle = {
+    {
         let mut inner = runtime.inner.lock().unwrap();
         inner.active_account_id = account_id;
         inner.my_user_id = None;
@@ -4761,8 +4748,7 @@ pub fn switch_account(
         inner.authorized = false;
         inner.auth_state = "starting".into();
         inner.auth_hint = "Switching account...".into();
-        inner.app_handle.clone()
-    };
+    }
 
     unidtk_api::log("telegram: switched account");
     if let Err(error) = ensure_started(&runtime.inner) {
@@ -4770,8 +4756,8 @@ pub fn switch_account(
         runtime.inner.lock().unwrap().remember_error(error);
     }
     let status = runtime.inner.lock().unwrap().status();
-    if let Some(app) = app_handle {
-        let _ = tauri::Emitter::emit(&app, "telegram-status-update", &status);
+    if let Ok(payload) = serde_json::to_value(&status) {
+        unidtk_api::emit("telegram-status-update", payload);
     }
     Ok(status)
 }
@@ -4802,7 +4788,7 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
     config.active_account_id = Some(new_id.clone());
     save_raw_config(&config)?;
 
-    let app_handle = {
+    {
         let mut inner = runtime.inner.lock().unwrap();
         inner.active_account_id = new_id;
         inner.my_user_id = None;
@@ -4822,8 +4808,7 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
         inner.authorized = false;
         inner.auth_state = "starting".into();
         inner.auth_hint = "Setting up new account...".into();
-        inner.app_handle.clone()
-    };
+    }
 
     unidtk_api::log("telegram: added new account");
     if let Err(error) = ensure_started(&runtime.inner) {
@@ -4831,8 +4816,8 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
         runtime.inner.lock().unwrap().remember_error(error);
     }
     let status = runtime.inner.lock().unwrap().status();
-    if let Some(app) = app_handle {
-        let _ = tauri::Emitter::emit(&app, "telegram-status-update", &status);
+    if let Ok(payload) = serde_json::to_value(&status) {
+        unidtk_api::emit("telegram-status-update", payload);
     }
     Ok(status)
 }
@@ -6353,12 +6338,7 @@ impl unidtk_api::Module for TelegramModule {
         }
 
         let _ = TELEGRAM_DB.set(ctx.db());
-        let handle = ctx
-            .host::<tauri::AppHandle>()
-            .cloned()
-            .ok_or("telegram: AppHandle missing in ModuleContext")?;
-        let mut runtime = TelegramRuntime::default();
-        runtime.set_app_handle(handle);
+        let runtime = TelegramRuntime::default();
         if !ctx.enabled() {
             unidtk_api::log("telegram: disabled — TDLib runtime kept inert, vpn events not subscribed");
         } else {

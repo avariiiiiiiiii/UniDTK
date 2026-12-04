@@ -132,7 +132,7 @@ impl unidtk_api::Module for ExplorerModule {
 
 /// Runs an async command body on the blocking thread the kernel dispatches on.
 fn block<F: std::future::Future>(future: F) -> F::Output {
-    tauri::async_runtime::block_on(future)
+    unidtk_api::async_runtime::block_on(future)
 }
 
 unidtk_api::module_commands! {
@@ -201,7 +201,7 @@ pub async fn get_drives() -> Result<Vec<crate::drives::DriveInfo>, String> {
     // mapped/network drives.  Never run that Windows I/O on Tauri's main
     // thread: the frontend has a short timeout and can fall back to raw drive
     // letters while this worker finishes.
-    tauri::async_runtime::spawn_blocking(crate::drives::get_all_drives)
+    unidtk_api::async_runtime::spawn_blocking(crate::drives::get_all_drives)
         .await
         .map_err(|error| format!("drive scan worker failed: {error}"))?
 }

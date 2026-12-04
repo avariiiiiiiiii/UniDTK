@@ -20,7 +20,6 @@
 
 use crate::log_store::LogStore;
 use crate::unidtk_db::UniDtkDatabase;
-use tauri::Manager;
 use unidtk_api::commands::{CommandSpec, Door};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,13 +56,12 @@ impl Drop for InflightGuard {
 #[derive(Clone)]
 pub struct IpcServer {
     db: Arc<UniDtkDatabase>,
-    logs: Option<Arc<LogStore>>,
-    app: tauri::AppHandle,
+    app: crate::KernelHandle,
 }
 
 impl IpcServer {
-    pub fn new(db: Arc<UniDtkDatabase>, logs: Option<Arc<LogStore>>, app: tauri::AppHandle) -> Self {
-        Self { db, logs, app }
+    pub fn new(db: Arc<UniDtkDatabase>, app: crate::KernelHandle) -> Self {
+        Self { db, app }
     }
 
     pub fn start(self) {
@@ -153,7 +151,7 @@ impl IpcServer {
             return spec.long;
         }
         self.app
-            .try_state::<crate::registry::Registry>()
+            .registry()
             .and_then(|registry| registry.command(cmd).map(|(_, spec)| spec.long))
             .unwrap_or(false)
     }
@@ -184,12 +182,12 @@ fn json_value<T: serde::Serialize>(value: T) -> Result<serde_json::Value, String
 /// the WebSocket call it from `dispatch`, the Tauri door from the kernel's invoke
 /// handler. The caller is never the main thread, because a module command may block.
 pub fn serve_module(
-    app: &tauri::AppHandle,
+    app: &crate::KernelHandle,
     cmd: &str,
     args: &serde_json::Value,
     door: Door,
 ) -> Option<Result<serde_json::Value, String>> {
-    let registry = app.try_state::<crate::registry::Registry>()?;
+    let registry = app.registry()?;
     let (module, spec) = registry.command(cmd)?;
     if let Err(refusal) = check_door(cmd, Some(spec), door) {
         return Some(Err(refusal));
@@ -298,7 +296,6 @@ static ROUTES: &[(&str, Handler)] = &[
         handle_weather_location_request,
     ),
     (crate::command_inventory::DESK_HOST_GET.name, handle_desk_host_get),
-    (crate::command_inventory::DESK_HOST_SET.name, handle_desk_host_set),
     (crate::command_inventory::DESK_POSITION_SET.name, handle_desk_position_set),
     (crate::command_inventory::DESK_LAYOUT_GET.name, handle_desk_layout_get),
     (crate::command_inventory::DESK_APPLY.name, handle_desk_apply),
@@ -337,16 +334,11 @@ pub(crate) fn ping_payload() -> serde_json::Value {
         // and refuses to guess when they differ (an installed bridge and the app are
         // replaced independently).
         "proto": PROTOCOL,
-        "capabilities": ["envelope-v1", "log-delta", "door-policy", "gui", "ws-door"],
-        // The bridge discovers the CDP port here instead of assuming 9222: a stale
-        // instance may hold the conventional port.
-        "cdpPort": crate::cdp_port(),
-        // The page's own door (S4). The port is public knowledge; the token that
-        // guards it is deliberately NOT reported here — this reply travels over the
-        // unauthenticated tool door.
+        "capabilities": ["envelope-v1", "log-delta", "door-policy", "ws-door", "native-host"],
+        "cdpPort": serde_json::Value::Null,
         "wsPort": crate::ws::port(),
         "host": {
-            "mode": crate::current_host_mode().as_str(),
+            "mode": "native",
             "pid": snap.pid,
             "generation": snap.generation,
             "inspectorPort": snap.inspector_port,
@@ -378,30 +370,30 @@ fn query_logs(logs: &LogStore, args: &Args) -> Result<Vec<crate::log_store::LogE
 
 fn handle_logs(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let logs = server
-        .logs
-        .as_ref()
+        .app
+        .logs()
         .ok_or_else(|| "log store unavailable".to_string())?;
-    json_value(query_logs(logs, args)?)
+    json_value(query_logs(&logs, args)?)
 }
 
 fn handle_log_stats(server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
     server
-        .logs
-        .as_ref()
+        .app
+        .logs()
         .ok_or_else(|| "log store unavailable".to_string())?
         .stats()
 }
 
 fn handle_log_max_id(server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
     let logs = server
-        .logs
-        .as_ref()
+        .app
+        .logs()
         .ok_or_else(|| "log store unavailable".to_string())?;
     Ok(serde_json::json!({ "maxId": logs.max_id()? }))
 }
 
 /// One round-trip instead of two: the caller passes its baseline and gets both the
-/// new high-water mark and the entries after it. `udtk gui` uses this per step.
+/// new high-water mark and the entries after it.
 fn handle_log_delta(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let since = args.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
     let limit = args
@@ -410,8 +402,8 @@ fn handle_log_delta(server: &IpcServer, args: &Args) -> Result<serde_json::Value
         .unwrap_or(50)
         .min(200) as usize;
     let logs = server
-        .logs
-        .as_ref()
+        .app
+        .logs()
         .ok_or_else(|| "log store unavailable".to_string())?;
     let (max_id, entries) = logs.get_delta(since, limit)?;
     Ok(serde_json::json!({ "maxId": max_id, "entries": entries }))
@@ -476,7 +468,7 @@ fn handle_set_module_enabled(
 fn handle_commands(server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
     // The running modules' tables, not `manifest()`: that one builds fresh module
     // instances, which the offline CLI needs and the running app does not.
-    let registry = server.app.try_state::<crate::registry::Registry>();
+    let registry = server.app.registry();
     let module_commands = registry
         .iter()
         .flat_map(|registry| registry.in_start_order().iter().flat_map(|module| module.commands()));
@@ -521,13 +513,11 @@ fn handle_weather_location_request(server: &IpcServer, _args: &Args) -> Result<s
     crate::weather_location::request(server.app.clone())
 }
 
-fn handle_desk_host_get(server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
-    let persisted = server.db.get_desk_host()?;
-    let active = crate::current_host_mode().as_str();
+fn handle_desk_host_get(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
     let sup = crate::host_supervisor::status();
     Ok(serde_json::json!({
-        "mode": active,
-        "persisted": persisted,
+        "mode": "native",
+        "persisted": "native",
         "supervisorPid": sup.pid,
         "generation": sup.generation,
         "supervisorRunning": sup.running,
@@ -619,13 +609,6 @@ fn handle_desk_apply(server: &IpcServer, args: &Args) -> Result<serde_json::Valu
     crate::desk_layout::apply(&server.db, args)
 }
 
-fn handle_desk_host_set(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
-    let raw = args.get("mode").and_then(|v| v.as_str()).ok_or("missing mode")?;
-    let target = crate::HostMode::parse_strict(raw)?;
-    crate::switch_desk_host(&server.app, target)?;
-    Ok(serde_json::json!({ "ok": true, "mode": target.as_str() }))
-}
-
 fn handle_host_register(_server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let pid = args
         .get("pid")
@@ -660,21 +643,14 @@ fn handle_host_register(_server: &IpcServer, args: &Args) -> Result<serde_json::
 }
 
 fn handle_set_desktop_input_focus(
-    server: &IpcServer,
+    _server: &IpcServer,
     args: &Args,
 ) -> Result<serde_json::Value, String> {
     let focused = args
         .get("focused")
         .and_then(|v| v.as_bool())
         .ok_or("set_desktop_input_focus requires {focused}")?;
-    // Two reporters, two rules: the page's DOM focus can be stale and is filtered against
-    // the foreground, while the native host's click on a WorkerW child never restores the
-    // Desktop foreground, so its raw report would otherwise latch input off forever.
-    if crate::is_native_host() {
-        crate::hotkeys::set_native_input_focus(focused)?;
-    } else {
-        crate::hotkeys::set_input_focus(&server.app, focused)?;
-    }
+    crate::hotkeys::set_native_input_focus(focused)?;
     Ok(serde_json::Value::Null)
 }
 
