@@ -1029,6 +1029,14 @@ impl SyncManager {
         let staging_dir = library_dir.join(RECORDING_STAGING).join(task_id);
         let mut created_staging = false;
         let mut seconds = 0.0_f64;
+        // The progress closure must own everything it touches ('static): the
+        // manager clone, the task id and the full duration, not borrows of
+        // this method's frame.
+        let progress_manager = self.clone();
+        let progress_task_id = task_id.to_string();
+        let progress_duration = duration;
+        let seconds_cell = Arc::new(Mutex::new(0.0_f64));
+        let progress_seconds_cell = seconds_cell.clone();
         let result = async {
             let staging_root = staging_dir
                 .parent()
@@ -1039,20 +1047,28 @@ impl SyncManager {
                 .map_err(|error| format!("Failed to create the recording folder: {error}"))?;
             created_staging = true;
             let output = record_live(
-                &self.config,
-                &task.source_url,
-                &staging_dir,
+                self.config.clone(),
+                task.source_url.clone(),
+                staging_dir.clone(),
                 duration,
                 cancel.clone(),
-                |elapsed| {
-                    seconds = seconds.max(elapsed);
-                    self.update_progress(task_id, |task| {
-                        task.recorded_seconds = Some(seconds);
-                        task.set_progress(seconds * 100.0 / duration.as_secs_f64());
+                move |elapsed| {
+                    let total = progress_duration.as_secs_f64();
+                    let mut cell = match progress_seconds_cell.lock() {
+                        Ok(cell) => cell,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *cell = cell.max(elapsed);
+                    let recorded = *cell;
+                    drop(cell);
+                    progress_manager.update_progress(&progress_task_id, |task| {
+                        task.recorded_seconds = Some(recorded);
+                        task.set_progress(recorded * 100.0 / total);
                     });
                 },
             )
             .await?;
+            seconds = seconds_cell.lock().map(|cell| *cell).unwrap_or(0.0);
             self.begin_recording_finalization(task_id, seconds)?;
             self.publish_recording(&task, &output, &library_dir, thumbnail, seconds)
         }
@@ -1061,6 +1077,8 @@ impl SyncManager {
         // The source is a single uniquely named directory created for this attempt.
         if created_staging {
             let _ = fs::remove_file(staging_dir.join("live.m4a"));
+            let _ = fs::remove_file(staging_dir.join("live.ts"));
+            let _ = fs::remove_dir_all(staging_dir.join("segments"));
             let _ = fs::remove_dir(&staging_dir);
         }
         self.update(task_id, |task| match result {

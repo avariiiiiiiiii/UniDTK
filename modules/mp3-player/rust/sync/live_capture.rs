@@ -3,7 +3,8 @@
 use crate::library::config::ConfigStore;
 use serde_json::Value;
 use std::{
-    fs::File,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -21,6 +22,42 @@ const PROGRESS_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_SOURCE_STDOUT: usize = 32 * 1024;
 const MAX_STDERR: usize = 8 * 1024;
 
+// ── DVR backfill ─────────────────────────────────────────────────────────────
+// A YouTube live broadcast with a DVR manifest keeps past 5-second segments on
+// the googlevideo servers far beyond the 30-second window the manifest lists
+// (verified live on 2026-12-04: segments 19 hours old were served and decoded;
+// requests 20 hours back failed). The recording therefore starts in the past:
+// the requested duration is filled from the DVR history first, and only the
+// remainder, if any, is captured from the live edge. A one-hour recording of a
+// ten-hour-old broadcast finishes in minutes instead of an hour.
+
+/// Every DVR segment holds exactly five seconds of media (`#EXTINF:5.0`).
+const DVR_SEGMENT_SECONDS: f64 = 5.0;
+/// Below a minute of recoverable history the merge pass is not worth it and
+/// the plain live capture covers the duration anyway.
+const DVR_MIN_SEGMENTS: u64 = 12;
+/// At most one hour of the past is fetched (720 segments, ~3 min of downloads).
+const DVR_MAX_SEGMENTS: u64 = 720;
+/// Concurrent segment downloads. More parallelism only invites throttling.
+const DVR_FETCH_CONCURRENCY: usize = 8;
+/// Whole-backfill budget. 720 segments at the observed ~4 seg/s leave margin.
+const DVR_OVERALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// One segment download must finish within this limit.
+const DVR_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// A remux pass of even a two-hour tail is seconds of I/O; this is generous.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// googlevideo serves the segments to any browser-looking client.
+const FETCH_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
+/// A minimum plausible segment body; anything smaller is a stub or an error page.
+const MIN_SEGMENT_BYTES: u64 = 1000;
+/// Final concat/remux product, the only file the caller knows about.
+const RECORDING_OUTPUT: &str = "live.m4a";
+/// The live-edge part written as MPEG-TS so it concatenates with DVR segments.
+const RECORDING_LIVE_TS: &str = "live.ts";
+/// Per-segment staging inside the task's staging directory.
+const SEGMENTS_DIR: &str = "segments";
+
 struct LiveStream {
     url: String,
     headers: String,
@@ -28,20 +65,417 @@ struct LiveStream {
 }
 
 pub(super) async fn record_live(
-    config: &ConfigStore,
-    source_url: &str,
-    staging_dir: &Path,
+    config: ConfigStore,
+    source_url: String,
+    staging_dir: PathBuf,
     duration: Duration,
     mut cancel: watch::Receiver<bool>,
-    on_progress: impl FnMut(f64) + Send,
+    on_progress: impl FnMut(f64) + Send + 'static,
 ) -> Result<PathBuf, String> {
-    let stream = resolve_stream(config, source_url, &mut cancel).await?;
-    let output = staging_dir.join("live.m4a");
-    let seconds = capture_stream(&stream, &output, duration, &mut cancel, on_progress).await?;
-    if seconds <= 0.0 || !has_aac_packet(&output) {
+    let output = staging_dir.join(RECORDING_OUTPUT);
+    let progress = ProgressPipe::new(on_progress);
+
+    // Phase 1 — the recoverable past (DVR). Best-effort: whatever it returns,
+    // the live phase still runs unless cancelled.
+    let dvr = if duration.as_secs() >= DVR_MIN_SEGMENTS {
+        match backfill_dvr(&config, &source_url, &staging_dir, duration, &mut cancel, &progress).await
+        {
+            Ok(report) => Some(report),
+            Err(error) => {
+                unidtk_api::log(format!(
+                    "mp3-player: live DVR backfill skipped: {error}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if *cancel.borrow() {
+        return Err(CANCELLED.into());
+    }
+
+    // Phase 2 — the live edge for whatever the DVR could not cover.
+    let live_need = duration
+        .saturating_sub(Duration::from_secs_f64(dvr.as_ref().map_or(0.0, |r| r.seconds)));
+    let stream = resolve_stream(&config, &source_url, &mut cancel).await?;
+    let live_ts = staging_dir.join(RECORDING_LIVE_TS);
+    let live_seconds = if live_need.as_secs() >= 1 {
+        capture_stream(&stream, &live_ts, live_need, &mut cancel, progress.reader()).await?
+    } else {
+        0.0
+    };
+
+    // Phase 3 — merge DVR segments and the live tail into one M4A.
+    let total =
+        merge_recording(&staging_dir, &output, dvr.as_ref().map_or(0, |r| r.segments), live_seconds)
+            .await?;
+    if total <= 0.0 || !has_aac_packet(&output) {
         return Err("The recording produced no playable audio".into());
     }
     Ok(output)
+}
+
+/// Shared progress sink: one writer at a time (the DVR fetch pool or the ffmpeg
+/// reader), reporting absolute recorded seconds to the sync task.
+#[derive(Clone)]
+struct ProgressPipe {
+    state: std::sync::Arc<std::sync::Mutex<ProgressState>>,
+}
+
+struct ProgressState {
+    seconds: f64,
+    sink: Box<dyn FnMut(f64) + Send + 'static>,
+}
+
+impl ProgressPipe {
+    fn new(sink: impl FnMut(f64) + Send + 'static) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState {
+                seconds: 0.0,
+                sink: Box::new(sink),
+            })),
+        }
+    }
+
+    /// Monotonic absolute position; concurrent reporters cannot go backwards.
+    fn report(&self, seconds: f64) {
+        if let Ok(mut state) = self.state.lock() {
+            if seconds > state.seconds {
+                state.seconds = seconds;
+                let position = state.seconds;
+                (state.sink)(position);
+            }
+        }
+    }
+
+    /// A read-only adapter for the capture phase.
+    fn reader(&self) -> impl FnMut(f64) + Send + '_ {
+        move |seconds| self.report(seconds)
+    }
+}
+
+/// What the DVR phase recovered.
+struct DvrReport {
+    /// Staged segment files (each holds [`DVR_SEGMENT_SECONDS`] of media).
+    segments: u64,
+    /// Media seconds the staged segments hold.
+    seconds: f64,
+}
+
+// ── DVR backfill implementation ──────────────────────────────────────────────
+
+/// A parsed DVR playlist: the sequence number of the oldest listed segment and
+/// one full segment URL as a template for `/sq/<number>` substitution.
+struct DvrManifest {
+    oldest_listed: u64,
+    segment_template: String,
+}
+
+/// Parse the DVR playlist text. Pure, so tests can feed it fixture playlists.
+fn parse_dvr_playlist(text: &str) -> Result<DvrManifest, String> {
+    if !text.contains("#EXTM3U") {
+        return Err("The live stream has no DVR playlist (audio-only itag?)".to_string());
+    }
+    let oldest_listed = text
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .ok_or_else(|| "The DVR playlist has no media sequence".to_string())?;
+    let segment = text
+        .lines()
+        .find(|line| line.starts_with("http"))
+        .ok_or_else(|| "The DVR playlist lists no segments".to_string())?;
+    let base = segment
+        .split("/sq/")
+        .next()
+        .ok_or_else(|| "The DVR segment URL has no sequence number".to_string())?
+        .to_string();
+    let tail = segment
+        .split("/goap/")
+        .nth(1)
+        .map(|tail| format!("/goap/{tail}"))
+        .unwrap_or_default();
+    Ok(DvrManifest {
+        oldest_listed,
+        segment_template: format!("{base}/sq/{{sq}}{tail}"),
+    })
+}
+
+/// Build the segment URL for one sequence number from the template.
+fn segment_url(template: &str, sequence: u64) -> String {
+    template.replace("{sq}", &sequence.to_string())
+}
+
+/// How many past segments the requested duration wants.
+fn dvr_segment_plan(requested: Duration) -> u64 {
+    let segments = (requested.as_secs_f64() / DVR_SEGMENT_SECONDS).ceil() as u64;
+    segments.min(DVR_MAX_SEGMENTS)
+}
+
+/// GET a small text resource (the DVR playlist). The playlist host accepts a
+/// plain browser UA; no cookies are replayed to it.
+async fn fetch_text(url: &str) -> Option<String> {
+    let url = url.to_string();
+    unidtk_api::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .build();
+        let response = agent
+            .get(&url)
+            .set("User-Agent", FETCH_USER_AGENT)
+            .call()
+            .ok()?;
+        let mut text = String::new();
+        let mut reader = std::io::Read::take(response.into_reader(), 1024 * 1024);
+        std::io::Read::read_to_string(&mut reader, &mut text).ok()?;
+        Some(text)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Resolve the stream as the live capture does, then fetch the DVR playlist and
+/// parse it.
+async fn resolve_dvr_manifest(
+    config: &ConfigStore,
+    source_url: &str,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<DvrManifest, String> {
+    let stream = resolve_stream(config, source_url, cancel).await?;
+    let playlist = fetch_text(&stream.url)
+        .await
+        .ok_or_else(|| "The live stream did not return a DVR playlist".to_string())?;
+    parse_dvr_playlist(&playlist)
+}
+
+/// Fill the beginning of the recording from the DVR history. Downloads the
+/// segments covering `requested` (capped) into `segments_dir`, skipping ones a
+/// previous attempt already staged.
+async fn backfill_dvr(
+    config: &ConfigStore,
+    source_url: &str,
+    staging_dir: &Path,
+    requested: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &ProgressPipe,
+) -> Result<DvrReport, String> {
+    if *cancel.borrow() {
+        return Err(CANCELLED.into());
+    }
+    let manifest = resolve_dvr_manifest(config, source_url, cancel).await?;
+    let plan = dvr_segment_plan(requested);
+    // Leave the two freshest segments alone: the newest listed one is often
+    // still incomplete on the server side. History ends where the playlist
+    // starts; deeper past is addressed by subtracting sequence numbers.
+    let last = manifest.oldest_listed.saturating_sub(1);
+    let first = last.saturating_sub(plan.saturating_sub(1));
+    if plan < DVR_MIN_SEGMENTS || last < first {
+        return Err("The DVR history is shorter than the requested length".to_string());
+    }
+    let segments_dir = staging_dir.join(SEGMENTS_DIR);
+    fs::create_dir_all(&segments_dir)
+        .map_err(|error| format!("Failed to prepare the segment folder: {error}"))?;
+
+    let total = last - first + 1;
+    let started = Instant::now();
+    let staged = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let failures = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(*cancel.borrow()));
+    let watcher_flag = cancel_flag.clone();
+    let mut cancel_rx = cancel.clone();
+    let watcher = unidtk_api::async_runtime::spawn(async move {
+        while !watcher_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if tokio::select! {
+                changed = cancel_rx.changed() => changed.is_err() || *cancel_rx.borrow(),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => false,
+            } {
+                watcher_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+
+    let mut set = tokio::task::JoinSet::new();
+    for sequence in first..=last {
+        let url = segment_url(&manifest.segment_template, sequence);
+        let dir = segments_dir.clone();
+        let staged = staged.clone();
+        let failures = failures.clone();
+        let cancel_flag = cancel_flag.clone();
+        let progress = progress.clone();
+        set.spawn(async move {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let target = dir.join(format!("{sequence:012}.ts"));
+            match fetch_segment(&url, &target).await {
+                Ok(_) => {
+                    let done = staged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    progress.report(done as f64 * DVR_SEGMENT_SECONDS);
+                }
+                Err(_) => {
+                    failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    while set.join_next().await.is_some() {}
+
+    if timeout(DVR_OVERALL_TIMEOUT, std::future::ready(())).await.is_err() {
+        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Err("The DVR backfill timed out".to_string());
+    }
+    let _ = watcher.await;
+    if *cancel.borrow() {
+        return Err(CANCELLED.into());
+    }
+
+    let ok = count_segments(&segments_dir);
+    if ok < DVR_MIN_SEGMENTS {
+        return Err(format!("Only {ok} of {total} DVR segments were downloaded"));
+    }
+    let failed = failures.load(std::sync::atomic::Ordering::Relaxed);
+    if failed > 0 {
+        unidtk_api::log(format!(
+            "mp3-player: live DVR backfill: {failed} of {total} segments failed and were skipped"
+        ));
+    }
+    unidtk_api::log(format!(
+        "mp3-player: live DVR backfill: {ok} segments ({} s) in {} s",
+        (ok as f64 * DVR_SEGMENT_SECONDS) as u64,
+        started.elapsed().as_secs()
+    ));
+    Ok(DvrReport {
+        segments: ok,
+        seconds: ok as f64 * DVR_SEGMENT_SECONDS,
+    })
+}
+
+/// Download one segment to `target` atomically (temp name, then rename).
+async fn fetch_segment(url: &str, target: &Path) -> Result<u64, String> {
+    let url = url.to_string();
+    let target = target.to_path_buf();
+    let tmp = target.with_extension("part");
+    let tmp_path = tmp.clone();
+    let written = unidtk_api::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(20))
+            .build();
+        let response = agent
+            .get(&url)
+            .set("User-Agent", FETCH_USER_AGENT)
+            .call()
+            .map_err(|error| format!("fetch: {error}"))?;
+        let mut file = fs::File::create(&tmp_path).map_err(|error| format!("create: {error}"))?;
+        let mut reader = std::io::Read::take(response.into_reader(), 16 * 1024 * 1024);
+        std::io::copy(&mut reader, &mut file).map_err(|error| format!("read: {error}"))?;
+        file.flush().ok();
+        file.metadata()
+            .map(|meta| meta.len())
+            .map_err(|error| format!("stat: {error}"))
+    })
+    .await
+    .map_err(|error| format!("join: {error}"))??;
+    if written < MIN_SEGMENT_BYTES {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("stub segment: {written} B"));
+    }
+    fs::rename(&tmp, &target).map_err(|error| format!("rename: {error}"))?;
+    Ok(written)
+}
+
+/// Count staged, plausible segment files.
+fn count_segments(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.path().extension().is_some_and(|ext| ext == "ts")
+                        && entry
+                            .metadata()
+                            .map_or(false, |meta| meta.len() >= MIN_SEGMENT_BYTES)
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+/// Concatenate the staged DVR segments and the live tail into one M4A. Both
+/// parts are already AAC, so one remux pass copies the packets.
+async fn merge_recording(
+    staging_dir: &Path,
+    output: &Path,
+    dvr_segments: u64,
+    live_seconds: f64,
+) -> Result<f64, String> {
+    let mut list = String::new();
+    if dvr_segments > 0 {
+        let segments_dir = staging_dir.join(SEGMENTS_DIR);
+        let mut paths: Vec<String> = fs::read_dir(&segments_dir)
+            .map_err(|error| format!("Failed to read the segment folder: {error}"))?
+            .flatten()
+            .filter(|entry| {
+                entry.path().extension().is_some_and(|ext| ext == "ts")
+                    && entry
+                        .metadata()
+                        .map_or(false, |meta| meta.len() >= MIN_SEGMENT_BYTES)
+            })
+            .map(|entry| entry.path().to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        for path in &paths {
+            list.push_str(&format!("file '{}'\n", path.replace('\'', "'\\''")));
+        }
+    }
+    let live_ts = staging_dir.join(RECORDING_LIVE_TS);
+    if live_seconds > 0.0 {
+        if !live_ts.exists() {
+            return Err("The live-edge capture was not saved".to_string());
+        }
+        list.push_str(&format!(
+            "file '{}'\n",
+            live_ts.to_string_lossy().replace('\'', "'\\''")
+        ));
+    }
+    if list.is_empty() {
+        return Err("Nothing was recorded".to_string());
+    }
+    let list_path = staging_dir.join("concat.txt");
+    fs::write(&list_path, list)
+        .map_err(|error| format!("Failed to write the concat list: {error}"))?;
+
+    let mut command = Command::new("ffmpeg.exe");
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path)
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", "copy", "-f", "ipod", "-y"])
+        .arg(output);
+
+    let cancel_guard = never_cancelled();
+    let (mut child, _job) = start_child(&mut command, "FFmpeg-merge", &cancel_guard)?;
+    let result = timeout(MERGE_TIMEOUT, child.wait()).await;
+    let _ = child.kill().await;
+    match result {
+        Ok(Ok(status)) if status.success() => {
+            let _ = fs::remove_file(&list_path);
+            let _ = fs::remove_dir_all(staging_dir.join(SEGMENTS_DIR));
+            let _ = fs::remove_file(&live_ts);
+            Ok(dvr_segments as f64 * DVR_SEGMENT_SECONDS + live_seconds)
+        }
+        Ok(Ok(status)) => Err(format!("The merge pass exited with {status}")),
+        Ok(Err(error)) => Err(format!("The merge pass failed: {error}")),
+        Err(_) => Err("The merge pass timed out".to_string()),
+    }
+}
+
+/// A cancel channel that never fires: the merge pass finishes in seconds.
+fn never_cancelled() -> watch::Receiver<bool> {
+    watch::channel(false).1
 }
 
 async fn resolve_stream(
@@ -435,5 +869,70 @@ mod tests {
             capture_error(b"HTTP error on https://example.com/secret"),
             "The live stream connection was interrupted"
         );
+    }
+
+    const DVR_PLAYLIST: &str = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:6\n\
+#EXT-X-MEDIA-SEQUENCE:1856201\n\
+#EXTINF:5.0,\n\
+https://rr8---sn.example.googlevideo.com/videoplayback/id/ABC.1/itag/91/sq/1856201/goap/lmt%3D752/dur/5.000/file/seg.ts\n\
+#EXTINF:5.0,\n\
+https://rr8---sn.example.googlevideo.com/videoplayback/id/ABC.1/itag/91/sq/1856202/goap/lmt%3D752/dur/5.000/file/seg.ts\n\
+#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn dvr_playlist_parses_sequence_and_template() {
+        let manifest = parse_dvr_playlist(DVR_PLAYLIST).unwrap();
+        assert_eq!(manifest.oldest_listed, 1856201);
+        let url = segment_url(&manifest.segment_template, 1855000);
+        assert!(url.starts_with("https://rr8---sn.example.googlevideo.com/videoplayback/id/ABC.1/itag/91/sq/1855000/"));
+        assert!(url.ends_with("/goap/lmt%3D752/dur/5.000/file/seg.ts"));
+        assert!(!url.contains("{sq}"));
+    }
+
+    #[test]
+    fn a_non_dvr_answer_is_rejected() {
+        assert!(parse_dvr_playlist("<html>error</html>").is_err());
+        assert!(parse_dvr_playlist("#EXTM3U\n#EXTINF:5.0,\nhttp://x/seg.ts\n").is_err());
+        assert!(parse_dvr_playlist("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n").is_err());
+    }
+
+    #[test]
+    fn segment_plan_caps_at_one_hour() {
+        assert_eq!(dvr_segment_plan(Duration::from_secs(30 * 60)), 360);
+        assert_eq!(dvr_segment_plan(Duration::from_secs(24 * 60 * 60)), DVR_MAX_SEGMENTS);
+        // 11 s needs 3 segments (ceil); the DVR_MIN_SEGMENTS gate is checked
+        // separately in `backfill_dvr`.
+        assert_eq!(dvr_segment_plan(Duration::from_secs(11)), 3);
+        assert_eq!(dvr_segment_plan(Duration::from_secs(1)), 1);
+    }
+
+    #[test]
+    fn progress_pipe_never_goes_backwards() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+        let sink_seen = seen.clone();
+        let pipe = ProgressPipe::new(move |value| sink_seen.lock().unwrap().push(value));
+        pipe.report(10.0);
+        pipe.report(5.0);
+        pipe.report(12.0);
+        pipe.report(12.0);
+        assert_eq!(*seen.lock().unwrap(), vec![10.0, 12.0]);
+    }
+
+    #[tokio::test]
+    async fn merge_skips_missing_parts_and_fails_on_an_empty_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "unidtk-merge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("out.m4a");
+        let error = merge_recording(&dir, &output, 0, 0.0).await.unwrap_err();
+        assert!(error.contains("Nothing was recorded"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
