@@ -79,6 +79,16 @@ pub struct Surface {
     pub nest: Option<[f32; 3]>,
 }
 
+/// How a surface's box is placed against its tile. `None` (the default) centres the box, as
+/// `card::surface_box` does; a dock strip names a side so its panel grows left or right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceAnchor {
+    /// The box's left edge stays at the tile's left edge; it grows to the right.
+    GrowRight,
+    /// The box's right edge stays at the tile's right edge; it grows to the left.
+    GrowLeft,
+}
+
 pub trait Widget: Any {
     /// Its record changed (a face, a setting); the layout's geometry is the shell's.
     fn sync(&mut self, _record: &Value) {}
@@ -110,6 +120,12 @@ pub trait Widget: Any {
         None
     }
 
+    /// How its surface's box is placed against its tile; `None` centres it. A dock strip names a
+    /// side so its panel grows left or right instead of around the tile's middle.
+    fn surface_anchor(&self) -> Option<SurfaceAnchor> {
+        None
+    }
+
     /// Content of an opt-in overlay above the unchanged tile. The shell calls this while
     /// the overlay is opening, open, **and closing**, with `v.frame` at the current window
     /// rectangle and `v.tile` in that rectangle's coordinates. `v.open` becomes false as
@@ -124,6 +140,14 @@ pub trait Widget: Any {
     /// to notches; `touchpad` identifies the system-direction touchpad stream. Return true
     /// when visible state changed. The shell never sends a wheel to a closing overlay.
     fn overlay_wheel(&mut self, _x: f32, _y: f32, _delta: f32, _touchpad: bool, _act: &mut Act<'_>) -> bool {
+        false
+    }
+
+    /// The wheel turned `delta` over its open container surface, at `(x, y)` in the surface's own
+    /// points. `delta` is raw Windows wheel units (+120 is a notch away from the user), not
+    /// rounded to notches; `touchpad` marks the system-direction stream. The shell has already
+    /// checked `surface_epoch`. Return true when visible state changed.
+    fn surface_wheel(&mut self, _x: f32, _y: f32, _delta: f32, _touchpad: bool, _act: &mut Act<'_>) -> bool {
         false
     }
 

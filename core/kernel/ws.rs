@@ -232,9 +232,15 @@ struct LongWork {
 
 #[derive(Default)]
 struct LongState {
-    /// The names running now: one of each at a time, at most [`MAX_LONG_IN_FLIGHT`].
-    running: Vec<String>,
+    /// The commands running now, each with its own token; at most [`MAX_LONG_IN_FLIGHT`].
+    running: Vec<LongRunning>,
     replies: std::collections::VecDeque<String>,
+    next_id: u64,
+}
+
+struct LongRunning {
+    id: u64,
+    cmd: String,
 }
 
 /// Long commands one connection may run at once.
@@ -245,27 +251,31 @@ impl LongWork {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn start(&self, cmd: &str) -> Result<(), String> {
+    /// Starts `cmd`, or refuses it. A command that did not opt into `parallel` keeps one of
+    /// its own name at a time; every command is bounded by [`MAX_LONG_IN_FLIGHT`].
+    fn start(&self, cmd: &str, parallel: bool) -> Result<u64, String> {
         let mut state = self.state();
-        if state.running.iter().any(|running| running == cmd) {
+        if !parallel && state.running.iter().any(|running| running.cmd == cmd) {
             return Err(format!("busy: '{cmd}' is already running"));
         }
         if state.running.len() >= MAX_LONG_IN_FLIGHT {
             return Err(format!("busy: {MAX_LONG_IN_FLIGHT} long commands are already running"));
         }
-        state.running.push(cmd.to_string());
-        Ok(())
+        let id = state.next_id;
+        state.next_id += 1;
+        state.running.push(LongRunning { id, cmd: cmd.to_string() });
+        Ok(id)
     }
 
-    fn finish(&self, cmd: &str, reply: String) {
+    fn finish(&self, id: u64, reply: String) {
         let mut state = self.state();
-        state.running.retain(|running| running != cmd);
+        state.running.retain(|running| running.id != id);
         state.replies.push_back(reply);
     }
 
-    /// A start whose worker never ran: the name is free again, and no reply is left.
-    fn abandon(&self, cmd: &str) {
-        self.state().running.retain(|running| running != cmd);
+    /// A start whose worker never ran: the token is free again, and no reply is left.
+    fn abandon(&self, id: u64) {
+        self.state().running.retain(|running| running.id != id);
     }
 
     fn busy(&self) -> bool {
@@ -280,6 +290,7 @@ impl LongWork {
 /// Runs `request` on a worker and wakes the connection when its reply is ready.
 fn spawn_long<F>(
     cmd: &str,
+    parallel: bool,
     request: serde_json::Value,
     dispatch: &std::sync::Arc<F>,
     work: &std::sync::Arc<LongWork>,
@@ -288,20 +299,25 @@ fn spawn_long<F>(
 where
     F: Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
 {
-    work.start(cmd)?;
+    let id = work.start(cmd, parallel)?;
     let (cmd, dispatch, work, wake) = (cmd.to_string(), dispatch.clone(), work.clone(), wake.clone());
     let name = format!("unidtk-ws-{cmd}");
     let spawned = std::thread::Builder::new().name(name).spawn({
-        let (cmd, work) = (cmd.clone(), work.clone());
+        let work = work.clone();
         move || {
-            let reply = crate::ipc::respond(request.get("id").cloned(), dispatch(&request));
+            // A panic in a long command must not leave its token occupied forever.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&request)));
+            let reply = match result {
+                Ok(result) => crate::ipc::respond(request.get("id").cloned(), result),
+                Err(_) => crate::ipc::respond(request.get("id").cloned(), Err("long command panicked".into())),
+            };
             // A connection that closed meanwhile never drains this: the reply goes with it.
-            work.finish(&cmd, reply);
+            work.finish(id, reply);
             wake();
         }
     });
     spawned.map(|_| ()).map_err(|error| {
-        work.abandon(&cmd);
+        work.abandon(id);
         format!("could not start '{cmd}': {error}")
     })
 }
@@ -311,13 +327,13 @@ fn handle_client_text<F, L>(
     socket: &mut tungstenite::WebSocket<TcpStream>,
     subscription: &crate::events::Subscription,
     dispatch: &std::sync::Arc<F>,
-    is_long: &L,
+    classify: &L,
     work: &std::sync::Arc<LongWork>,
     wake: &crate::events::WakeHook,
 ) -> bool
 where
     F: Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
-    L: Fn(&str) -> bool,
+    L: Fn(&str) -> (bool, bool),
 {
     let request: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
@@ -392,9 +408,10 @@ where
     }
 
     let cmd = request.get("cmd").and_then(|cmd| cmd.as_str()).unwrap_or_default().to_string();
-    if is_long(&cmd) {
+    let (long, parallel) = classify(&cmd);
+    if long {
         // The reply arrives later through `work`; the commands behind this one go on.
-        return match spawn_long(&cmd, request.clone(), dispatch, work, wake) {
+        return match spawn_long(&cmd, parallel, request.clone(), dispatch, work, wake) {
             Ok(()) => true,
             Err(refusal) => send_text(socket, crate::ipc::respond(request.get("id").cloned(), Err(refusal))),
         };
@@ -404,19 +421,19 @@ where
 }
 
 fn serve(stream: TcpStream, server: IpcServer, token: String) {
-    let long = server.clone();
+    let classify = server.clone();
     serve_with_dispatch(
         stream,
         token,
         move |request| server.dispatch(request, unidtk_api::commands::Door::Ui),
-        move |cmd| long.is_long(cmd),
+        move |cmd| (classify.is_long(cmd), classify.is_parallel(cmd)),
     );
 }
 
-fn serve_with_dispatch<F, L>(stream: TcpStream, token: String, dispatch: F, is_long: L)
+fn serve_with_dispatch<F, L>(stream: TcpStream, token: String, dispatch: F, classify: L)
 where
     F: Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
-    L: Fn(&str) -> bool,
+    L: Fn(&str) -> (bool, bool),
 {
     let dispatch = std::sync::Arc::new(dispatch);
     let work = std::sync::Arc::new(LongWork::default());
@@ -521,7 +538,7 @@ where
             match socket.read() {
                 Ok(tungstenite::Message::Text(text)) => {
                     last_activity = std::time::Instant::now();
-                    if !handle_client_text(&text, &mut socket, &subscription, &dispatch, &is_long, &work, &wake) {
+                    if !handle_client_text(&text, &mut socket, &subscription, &dispatch, &classify, &work, &wake) {
                         break 'conn;
                     }
                 }
@@ -593,7 +610,7 @@ mod tests {
                     }
                     Ok(serde_json::json!({ "ok": true }))
                 },
-                |_| false,
+                |_| (false, false),
             );
         });
 
@@ -670,7 +687,7 @@ mod tests {
         let server_token = token.clone();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            serve_with_dispatch(stream, server_token, |_| Ok(serde_json::json!({})), |_| false);
+            serve_with_dispatch(stream, server_token, |_| Ok(serde_json::json!({})), |_| (false, false));
         });
 
         let (mut client, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
@@ -741,7 +758,7 @@ mod tests {
                     }
                     _ => Ok(serde_json::json!("fast")),
                 },
-                |cmd| cmd == "slow",
+                |cmd| (cmd == "slow", false),
             );
         });
 

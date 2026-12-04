@@ -56,6 +56,7 @@ unidtk-native-glyph-bar = { path = "../modules/glyph-bar/native" }
 unidtk-native-vpn = { path = "../modules/vpn/native" }
 unidtk-native-mp3-player = { path = "../modules/mp3-player/native" }
 unidtk-native-micrographics = { path = "../modules/micrographics/native" }
+unidtk-native-telegram = { path = "../modules/telegram/native" }
 raw-window-handle = "0.6"
 png = "0.18"
 base64 = "0.22"

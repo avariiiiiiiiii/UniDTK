@@ -156,6 +156,18 @@ impl IpcServer {
             .unwrap_or(false)
     }
 
+    /// Whether a long command may run a second instance of its own name at a time. The default
+    /// is one of each name; a module opts into parallel with `read_ui(long, parallel)`.
+    pub fn is_parallel(&self, cmd: &str) -> bool {
+        if let Some(spec) = crate::command_inventory::find(cmd) {
+            return spec.parallel;
+        }
+        self.app
+            .registry()
+            .and_then(|registry| registry.command(cmd).map(|(_, spec)| spec.parallel))
+            .unwrap_or(false)
+    }
+
     fn route(&self, line: &str) -> String {
         let req: serde_json::Value = match serde_json::from_str(line.trim()) {
             Ok(v) => v,
@@ -304,6 +316,8 @@ static ROUTES: &[(&str, Handler)] = &[
     (crate::command_inventory::DELETE_FOLDER.name, handle_delete_folder),
     (crate::command_inventory::MISSING_TARGETS.name, handle_missing_targets),
     (crate::command_inventory::PICK_SHORTCUT_TARGET.name, handle_pick_shortcut_target),
+    (crate::command_inventory::PICK_FILE.name, handle_pick_file),
+    (crate::command_inventory::OPEN_PATH.name, handle_open_path),
     (crate::command_inventory::CLIPBOARD_SHORTCUT_TARGETS.name, handle_clipboard_shortcut_targets),
     (crate::command_inventory::DESCRIBE_SHORTCUT_TARGET.name, handle_describe_shortcut_target),
     (crate::command_inventory::SHORTCUT_ICON.name, handle_shortcut_icon),
@@ -564,6 +578,17 @@ fn handle_missing_targets(_server: &IpcServer, args: &Args) -> Result<serde_json
 fn handle_pick_shortcut_target(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let folder = args.get("folder").and_then(|v| v.as_bool()).unwrap_or(false);
     to_json(crate::pick_shortcut_target_with(&server.app, folder)?)
+}
+
+fn handle_pick_file(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
+    let path = crate::kernel_app::pick_file_or_folder(false)?;
+    Ok(serde_json::json!({ "path": path.map(|p| p.to_string_lossy().into_owned()) }))
+}
+
+fn handle_open_path(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
+    let target = string_arg(args, "target")?.to_string();
+    crate::open_path_at(&server.app, target)?;
+    Ok(serde_json::Value::Null)
 }
 
 fn handle_clipboard_shortcut_targets(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {

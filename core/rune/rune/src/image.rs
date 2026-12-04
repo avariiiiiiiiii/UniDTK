@@ -106,7 +106,7 @@ impl Input {
             #[cfg(not(target_arch = "wasm32"))]
             Input::File(path, px) => {
                 let bytes = std::fs::read(&path).map_err(|e| ImageError(format!("{}: {e}", path.display())))?;
-                if has_svg_extension(&path) || is_svg(&bytes) {
+                if has_svg_extension(&path) || is_svg_markup(&bytes) {
                     svg_rgba(&bytes, px).and_then(|(w, h, bytes)| mip_chain(w, h, &bytes))
                 } else {
                     decode(&bytes)
@@ -342,6 +342,12 @@ fn has_svg_extension(path: &std::path::Path) -> bool {
 /// Gzip (SVGZ), or markup after an optional BOM and whitespace. No raster format starts with `<`.
 fn is_svg(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x1f, 0x8b]) { return true; }
+    is_svg_markup(bytes)
+}
+
+/// Markup after an optional BOM and whitespace, with no gzip sniff: a `.tgs` Lottie file is
+/// gzipped JSON, not SVGZ, and a file's extension is the authority for the gzip case.
+fn is_svg_markup(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
 }

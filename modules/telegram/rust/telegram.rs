@@ -135,29 +135,30 @@ fn socks5_probe(port: u16, timeout: Duration) -> bool {
 /// connections. Reuses a still-running child, or a leftover instance from a
 /// previous app run listening on the same port (same args, same port).
 fn ensure_managed_proxy() -> Result<(), String> {
-    {
-        let mut guard = MANAGED_PROXY_CHILD.lock().unwrap();
-        let mut reusable = false;
-        if let Some(child) = guard.as_mut() {
-            match child.try_wait() {
-                Ok(None) => {
-                    if managed_proxy_port_open() {
-                        reusable = true;
-                    } else {
-                        // Alive but not listening — restart cleanly rather
-                        // than waiting forever.
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
+    // One starter at a time: the port probe and the spawn share the lock, so two parallel
+    // commands cannot both see "port closed" and leave an orphaned child behind.
+    let mut guard = MANAGED_PROXY_CHILD.lock().unwrap();
+    let mut reusable = false;
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(None) => {
+                if managed_proxy_port_open() {
+                    reusable = true;
+                } else {
+                    // Alive but not listening — restart cleanly rather
+                    // than waiting forever.
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
-                _ => {}
             }
+            _ => {}
         }
-        if reusable {
-            return Ok(());
-        }
-        *guard = None;
     }
+    if reusable {
+        return Ok(());
+    }
+    *guard = None;
+
     // A leftover (or foreign) SOCKS5 listener already owns the port.
     if managed_proxy_port_open() {
         unidtk_api::log(format!(
@@ -189,7 +190,7 @@ fn ensure_managed_proxy() -> Result<(), String> {
             return Err(format!("ciadpi exited early ({status})"));
         }
         if managed_proxy_port_open() {
-            *MANAGED_PROXY_CHILD.lock().unwrap() = Some(child);
+            *guard = Some(child);
             unidtk_api::log(format!(
                 "telegram: managed proxy byedpi up on 127.0.0.1:{MANAGED_PROXY_PORT}"
             ));
@@ -2484,6 +2485,10 @@ fn shutdown_client(inner: &Arc<Mutex<TelegramInner>>) {
     drop(td);
 }
 
+/// Serializes the one-time TDLib load: two long commands that start together must not each
+/// create a client and drop the loser.
+static TD_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Load TDLib if needed and spawn the single receiver thread. Never holds the
 /// inner mutex across TDLib waits.
 fn ensure_started(inner: &Arc<Mutex<TelegramInner>>) -> Result<TelegramStatus, String> {
@@ -2500,6 +2505,21 @@ fn ensure_started(inner: &Arc<Mutex<TelegramInner>>) -> Result<TelegramStatus, S
         // After a failed load, skip re-trying LoadLibrary until the cooldown
         // elapses (or save_config clears last_td_load_failure). Status/error
         // already live in mode/auth_state/auth_hint from the prior attempt.
+        if let Some(failed_at) = g.last_td_load_failure {
+            if failed_at.elapsed() < TD_LOAD_FAILURE_COOLDOWN {
+                return Ok(g.status());
+            }
+        }
+    }
+
+    // One loader at a time: a second long command waits for the first instead of creating a
+    // second TDLib client and dropping it.
+    let _load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let g = inner.lock().unwrap();
+        if g.td.is_some() {
+            return Ok(g.status());
+        }
         if let Some(failed_at) = g.last_td_load_failure {
             if failed_at.elapsed() < TD_LOAD_FAILURE_COOLDOWN {
                 return Ok(g.status());
@@ -2670,50 +2690,50 @@ fn await_auth_progress(inner: &Arc<Mutex<TelegramInner>>, previous_state: &str, 
 
 unidtk_api::module_commands! {
     impl TelegramModule {
-        read_only "telegram_status" "Telegram runtime status" |this| Ok(status(&this.rt()?));
-        read_only "telegram_chats" "Telegram chats" |this| Ok(chats(&this.rt()?));
-        read_only "telegram_chats_archive" "Telegram archived chats" |this| Ok(archive_chats(&this.rt()?));
-        write "telegram_set_archived" "Move a chat to or from Archive" |this, request: TelegramArchiveRequest| set_chat_archived(&this.rt()?, request);
-        read_ui "telegram_messages" "Messages of a chat or a forum thread" |this, chat_id: String, thread_id: Option<i64>| Ok(match thread_id { Some(thread_id) if thread_id != 0 => messages_for_thread(&this.rt()?, chat_id, Some(thread_id)), _ => messages(&this.rt()?, chat_id), });
-        read_ui "telegram_get_message" "One message" |this, chat_id: String, message_id: String| get_message(&this.rt()?, chat_id, message_id);
-        write "telegram_mark_read" "Mark a chat as read" |this, chat_id: String| { mark_read(&this.rt()?, chat_id); Ok(()) };
-        write "telegram_open_chat" "Tell Telegram a chat is open" |this, chat_id: String| { open_chat(&this.rt()?, chat_id); Ok(()) };
-        write "telegram_close_chat" "Tell Telegram a chat is closed" |this, chat_id: Option<String>| { close_chat(&this.rt()?, chat_id); Ok(()) };
-        read_ui "telegram_older_messages" "Messages before a given one" |this, chat_id: String, before_message_id: String, thread_id: Option<i64>| Ok(match thread_id {
+        read_only(long, parallel) "telegram_status" "Telegram runtime status" |this| Ok(status(&this.rt()?));
+        read_only(long, parallel) "telegram_chats" "Telegram chats" |this| Ok(chats(&this.rt()?));
+        read_only(long, parallel) "telegram_chats_archive" "Telegram archived chats" |this| Ok(archive_chats(&this.rt()?));
+        write(long) "telegram_set_archived" "Move a chat to or from Archive" |this, request: TelegramArchiveRequest| set_chat_archived(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_messages" "Messages of a chat or a forum thread" |this, chat_id: String, thread_id: Option<i64>| Ok(match thread_id { Some(thread_id) if thread_id != 0 => messages_for_thread(&this.rt()?, chat_id, Some(thread_id)), _ => messages(&this.rt()?, chat_id), });
+        read_ui(long, parallel) "telegram_get_message" "One message" |this, chat_id: String, message_id: String| get_message(&this.rt()?, chat_id, message_id);
+        write(long) "telegram_mark_read" "Mark a chat as read" |this, chat_id: String| { mark_read(&this.rt()?, chat_id); Ok(()) };
+        write(long) "telegram_open_chat" "Tell Telegram a chat is open" |this, chat_id: String| { open_chat(&this.rt()?, chat_id); Ok(()) };
+        write(long) "telegram_close_chat" "Tell Telegram a chat is closed" |this, chat_id: Option<String>| { close_chat(&this.rt()?, chat_id); Ok(()) };
+        read_ui(long, parallel) "telegram_older_messages" "Messages before a given one" |this, chat_id: String, before_message_id: String, thread_id: Option<i64>| Ok(match thread_id {
         Some(thread_id) if thread_id != 0 => older_messages_for_thread(&this.rt()?, chat_id, before_message_id, Some(thread_id)),
         _ => older_messages(&this.rt()?, chat_id, before_message_id),
     });
-        read_only "telegram_messages_around" "Messages centered around a target message" |this, chat_id: String, message_id: String, thread_id: Option<i64>, limit: Option<u32>| messages_around(&this.rt()?, chat_id, message_id, thread_id, limit);
-        write "telegram_send_message" "Send a text message" |this, request: TelegramSendRequest| send_message(&this.rt()?, request);
-        read_ui "telegram_chat_members" "Members of a chat, filtered by a query" |this, chat_id: String, query: Option<String>| chat_members(&this.rt()?, chat_id, query.unwrap_or_default());
-        write "telegram_send_attachment" "Send a file" |this, request: TelegramSendAttachmentRequest| send_attachment(&this.rt()?, request);
-        write "telegram_set_phone" "Sign-in: the phone number" |this, phone: TelegramPhone| set_phone(&this.rt()?, phone);
-        write "telegram_check_code" "Sign-in: the code" |this, code: TelegramAuthCode| check_code(&this.rt()?, code);
-        write "telegram_check_password" "Sign-in: the password" |this, password: TelegramPassword| check_password(&this.rt()?, password);
-        write "telegram_set_email" "Sign-in: the e-mail address" |this, email: TelegramEmail| set_email(&this.rt()?, email);
-        write "telegram_check_email_code" "Sign-in: the e-mail code" |this, code: TelegramEmailCode| check_email_code(&this.rt()?, code);
-        write "telegram_register_user" "Sign-up: the name" |this, registration: TelegramRegistration| register_user(&this.rt()?, registration);
-        read_ui "telegram_get_config" "Telegram settings" |this| Ok(get_config());
-        read_ui "telegram_debug" "Diagnostic state of the client" |this| Ok(debug_info(&this.rt()?));
-        write "telegram_restart" "Restart the client" |this| Ok(restart(&this.rt()?));
-        write "telegram_save_config" "Save Telegram settings" |this, config: TelegramConfig| save_config(&this.rt()?, config);
-        write "telegram_logout" "Sign out" |this| logout(&this.rt()?);
-        write "telegram_download_file" "Download a file and return its path" |this, file_id: i32| download_file(&this.rt()?, file_id);
-        write "telegram_edit_message" "Edit a message" |this, request: TelegramEditMessageRequest| edit_message(&this.rt()?, request);
-        write "telegram_delete_messages" "Delete messages" |this, request: TelegramDeleteMessagesRequest| delete_messages(&this.rt()?, request);
-        write "telegram_set_reaction" "Set or remove a reaction" |this, request: TelegramReactionRequest| set_reaction(&this.rt()?, request);
-        write "telegram_get_custom_emoji_path" "Download a custom emoji and return its path" |this, custom_emoji_id: String| get_custom_emoji_path(&this.rt()?, &custom_emoji_id);
-        write "telegram_pin_message" "Pin a message" |this, request: TelegramPinMessageRequest| pin_message(&this.rt()?, request);
-        write "telegram_unpin_message" "Unpin a message" |this, request: TelegramPinMessageRequest| unpin_message(&this.rt()?, request);
-        read_ui "telegram_get_chat_pinned_message" "The pinned message of a chat" |this, chat_id: String, thread_id: Option<i64>| get_chat_pinned_message(&this.rt()?, chat_id, thread_id);
-        write "telegram_forward_messages" "Forward messages" |this, request: TelegramForwardMessagesRequest| forward_messages(&this.rt()?, request);
-        write "telegram_delete_chat_history" "Clear a chat's history" |this, request: TelegramDeleteChatHistoryRequest| delete_chat_history(&this.rt()?, request);
-        write "telegram_send_callback_query" "Press an inline button" |this, request: TelegramCallbackQueryRequest| send_callback_query(&this.rt()?, request);
-        read_ui "telegram_get_forum_topics" "Topics of a forum" |this, request: TelegramForumTopicsRequest| get_forum_topics(&this.rt()?, request);
-        read_ui "telegram_list_accounts" "Signed-in accounts" |this| Ok(list_accounts(&this.rt()?));
-        write "telegram_switch_account" "Switch to another account" |this, account_id: String| switch_account(&this.rt()?, account_id);
-        write "telegram_add_account" "Start adding an account" |this| add_account(&this.rt()?);
-        write "telegram_remove_account" "Remove an account" |this, account_id: String| remove_account(&this.rt()?, account_id);
+        read_only(long, parallel) "telegram_messages_around" "Messages centered around a target message" |this, chat_id: String, message_id: String, thread_id: Option<i64>, limit: Option<u32>| messages_around(&this.rt()?, chat_id, message_id, thread_id, limit);
+        write(long) "telegram_send_message" "Send a text message" |this, request: TelegramSendRequest| send_message(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_chat_members" "Members of a chat, filtered by a query" |this, chat_id: String, query: Option<String>| chat_members(&this.rt()?, chat_id, query.unwrap_or_default());
+        write(long) "telegram_send_attachment" "Send a file" |this, request: TelegramSendAttachmentRequest| send_attachment(&this.rt()?, request);
+        write(long) "telegram_set_phone" "Sign-in: the phone number" |this, phone: TelegramPhone| set_phone(&this.rt()?, phone);
+        write(long) "telegram_check_code" "Sign-in: the code" |this, code: TelegramAuthCode| check_code(&this.rt()?, code);
+        write(long) "telegram_check_password" "Sign-in: the password" |this, password: TelegramPassword| check_password(&this.rt()?, password);
+        write(long) "telegram_set_email" "Sign-in: the e-mail address" |this, email: TelegramEmail| set_email(&this.rt()?, email);
+        write(long) "telegram_check_email_code" "Sign-in: the e-mail code" |this, code: TelegramEmailCode| check_email_code(&this.rt()?, code);
+        write(long) "telegram_register_user" "Sign-up: the name" |this, registration: TelegramRegistration| register_user(&this.rt()?, registration);
+        read_ui(long, parallel) "telegram_get_config" "Telegram settings" |this| Ok(get_config());
+        read_ui(long) "telegram_debug" "Diagnostic state of the client" |this| Ok(debug_info(&this.rt()?));
+        write(long) "telegram_restart" "Restart the client" |this| Ok(restart(&this.rt()?));
+        write(long) "telegram_save_config" "Save Telegram settings" |this, config: TelegramConfig| save_config(&this.rt()?, config);
+        write(long) "telegram_logout" "Sign out" |this| logout(&this.rt()?);
+        write(long) "telegram_download_file" "Download a file and return its path" |this, file_id: i32| download_file(&this.rt()?, file_id);
+        write(long) "telegram_edit_message" "Edit a message" |this, request: TelegramEditMessageRequest| edit_message(&this.rt()?, request);
+        write(long) "telegram_delete_messages" "Delete messages" |this, request: TelegramDeleteMessagesRequest| delete_messages(&this.rt()?, request);
+        write(long) "telegram_set_reaction" "Set or remove a reaction" |this, request: TelegramReactionRequest| set_reaction(&this.rt()?, request);
+        write(long) "telegram_get_custom_emoji_path" "Download a custom emoji and return its path" |this, custom_emoji_id: String| get_custom_emoji_path(&this.rt()?, &custom_emoji_id);
+        write(long) "telegram_pin_message" "Pin a message" |this, request: TelegramPinMessageRequest| pin_message(&this.rt()?, request);
+        write(long) "telegram_unpin_message" "Unpin a message" |this, request: TelegramPinMessageRequest| unpin_message(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_get_chat_pinned_message" "The pinned message of a chat" |this, chat_id: String, thread_id: Option<i64>| get_chat_pinned_message(&this.rt()?, chat_id, thread_id);
+        write(long) "telegram_forward_messages" "Forward messages" |this, request: TelegramForwardMessagesRequest| forward_messages(&this.rt()?, request);
+        write(long) "telegram_delete_chat_history" "Clear a chat's history" |this, request: TelegramDeleteChatHistoryRequest| delete_chat_history(&this.rt()?, request);
+        write(long) "telegram_send_callback_query" "Press an inline button" |this, request: TelegramCallbackQueryRequest| send_callback_query(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_get_forum_topics" "Topics of a forum" |this, request: TelegramForumTopicsRequest| get_forum_topics(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_list_accounts" "Signed-in accounts" |this| Ok(list_accounts(&this.rt()?));
+        write(long) "telegram_switch_account" "Switch to another account" |this, account_id: String| switch_account(&this.rt()?, account_id);
+        write(long) "telegram_add_account" "Start adding an account" |this| add_account(&this.rt()?);
+        write(long) "telegram_remove_account" "Remove an account" |this, account_id: String| remove_account(&this.rt()?, account_id);
     }
 }
 
@@ -4669,10 +4689,6 @@ pub fn save_config(
     runtime: &TelegramRuntime,
     mut config: TelegramConfig,
 ) -> Result<TelegramStatus, String> {
-    let path = telegram_config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let existing = load_config();
     if config.api_id.trim().is_empty() {
         config.api_id = existing.api_id;
@@ -4690,8 +4706,10 @@ pub fn save_config(
         config.active_account_id = existing.active_account_id;
     }
     config = with_config_defaults(config);
-    let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
-    std::fs::write(path, text).map_err(|error| error.to_string())?;
+    // The database is the source of truth; `save_raw_config` falls back to the legacy file
+    // only when no database is open. Writing the file first would leave a stale copy that
+    // `load_config` prefers as soon as the database has a row.
+    save_raw_config(&config)?;
 
     shutdown_client(&runtime.inner);
     let mut inner = runtime.inner.lock().unwrap();

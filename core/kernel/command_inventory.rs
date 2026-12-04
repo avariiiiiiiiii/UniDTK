@@ -72,7 +72,9 @@ pub const GET_FOLDERS: CommandSpec = CommandSpec::read_ui("get_folders", "The de
 pub const SAVE_FOLDER: CommandSpec = CommandSpec::write("save_folder", "Create or replace one desktop folder record", "{folder}");
 pub const DELETE_FOLDER: CommandSpec = CommandSpec::write("delete_folder", "Delete one desktop folder record", "{id}");
 pub const MISSING_TARGETS: CommandSpec = CommandSpec::read_ui("missing_targets", "Which shortcut targets no longer exist", "{targets}");
-pub const PICK_SHORTCUT_TARGET: CommandSpec = CommandSpec::write("pick_shortcut_target", "Ask the user for a file or folder in the system dialog and describe it", "{folder}");
+pub const PICK_SHORTCUT_TARGET: CommandSpec = CommandSpec::write("pick_shortcut_target", "Ask the user for a file or folder in the system dialog and describe it", "{folder}").long();
+pub const PICK_FILE: CommandSpec = CommandSpec::write("pick_file", "Ask the user for a file in the system dialog", "").long();
+pub const OPEN_PATH: CommandSpec = CommandSpec::write("open_path", "Open a downloaded file or a trusted link", "{target}");
 pub const CLIPBOARD_SHORTCUT_TARGETS: CommandSpec = CommandSpec::read_ui("clipboard_shortcut_targets", "The files or the text on the clipboard, for a folder's paste", "");
 pub const DESCRIBE_SHORTCUT_TARGET: CommandSpec = CommandSpec::read_ui("describe_shortcut_target", "A shortcut draft (name, kind) for a path or a link", "{target}");
 pub const SHORTCUT_ICON: CommandSpec = CommandSpec::read_ui("shortcut_icon", "The icon of a shortcut target as BGRA pixels", "{target, size?}");
@@ -196,6 +198,8 @@ pub static ALL: &[&CommandSpec] = &[
     &DELETE_FOLDER,
     &MISSING_TARGETS,
     &PICK_SHORTCUT_TARGET,
+    &PICK_FILE,
+    &OPEN_PATH,
     &CLIPBOARD_SHORTCUT_TARGETS,
     &DESCRIBE_SHORTCUT_TARGET,
     &SHORTCUT_ICON,

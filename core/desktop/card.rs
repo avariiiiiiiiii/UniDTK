@@ -10,6 +10,7 @@ use rune::{Color, Pixels, Shadow, TextStyle, Tx};
 use crate::desk::Placement;
 use crate::surface::Pose;
 use crate::theme::{derived, scaled, Theme};
+use crate::widget::SurfaceAnchor;
 use crate::Host;
 
 /// `.widget-card` without a stored size: 340 wide, the 64 px header high.
@@ -351,6 +352,22 @@ pub fn surface_box(tile: Placement, (w, h): (f32, f32), canvas: (f32, f32)) -> P
     Placement { x, y, w, h }
 }
 
+/// A sideways box: the tile's edge the anchor names stays at the box's edge, so the panel grows
+/// left or right from its strip. The box is top-aligned with the tile and clamped inside the
+/// window with the same 10 px margin; the tile is not forced inside the box (a strip at the very
+/// edge keeps its place and the box starts at the margin).
+pub fn surface_box_sideways(tile: Placement, (w, h): (f32, f32), canvas: (f32, f32), anchor: SurfaceAnchor) -> Placement {
+    let margin = 10.0;
+    let x = match anchor {
+        SurfaceAnchor::GrowRight => tile.x,
+        SurfaceAnchor::GrowLeft => tile.x + tile.w - w,
+    };
+    let y = tile.y;
+    let x = x.clamp(margin, (canvas.0 - margin - w).max(margin));
+    let y = y.clamp(margin, (canvas.1 - margin - h).max(margin));
+    Placement { x, y, w, h }
+}
+
 /// A press handler that toggles card `id`.
 pub fn toggle(id: &str) -> impl Fn(&mut Host, &mut Tx) + 'static {
     let id = id.to_string();
@@ -368,6 +385,21 @@ mod tests {
         assert_eq!((middle.x, middle.y), (400.0, 140.0));
         let corner = surface_box(Placement { x: 1200.0, y: 0.0, w: 70.0, h: 70.0 }, (400.0, 420.0), canvas);
         assert_eq!((corner.x, corner.y), (870.0, 0.0), "the tile stays inside the box");
+    }
+
+    #[test]
+    fn a_sideways_box_grows_from_the_named_edge_and_clamps_to_the_canvas() {
+        let canvas = (1280.0, 720.0);
+        let strip = Placement { x: 1090.0, y: 30.0, w: 70.0, h: 590.0 };
+        let left = surface_box_sideways(strip, (560.0, 590.0), canvas, SurfaceAnchor::GrowLeft);
+        assert_eq!((left.x, left.y, left.w, left.h), (600.0, 30.0, 560.0, 590.0), "the right edge stays at the tile's right edge");
+        let middle = Placement { x: 200.0, y: 30.0, w: 70.0, h: 590.0 };
+        let right = surface_box_sideways(middle, (560.0, 590.0), canvas, SurfaceAnchor::GrowRight);
+        assert_eq!((right.x, right.y), (200.0, 30.0), "the left edge stays at the tile's left edge");
+        let off = surface_box_sideways(Placement { x: 0.0, y: 0.0, w: 70.0, h: 590.0 }, (560.0, 590.0), canvas, SurfaceAnchor::GrowLeft);
+        assert_eq!(off.x, 10.0, "clamped to the 10 px margin");
+        let far = surface_box_sideways(strip, (560.0, 590.0), canvas, SurfaceAnchor::GrowRight);
+        assert_eq!(far.x, 710.0, "a right-edge strip's GrowRight box clamps inside the canvas");
     }
 
     #[test]

@@ -78,6 +78,9 @@ pub struct CommandSpec {
     /// the connection's thread so the commands behind it are not held
     /// (`r[ipc.long-commands-off-thread]`).
     pub long: bool,
+    /// A long command may run more than one instance of its own name at a time. The default is
+    /// false: the connection keeps one of each name, so a retry cannot race the first request.
+    pub parallel: bool,
 }
 
 impl CommandSpec {
@@ -92,6 +95,7 @@ impl CommandSpec {
             // Reading twice changes nothing, so a door is free to retry it.
             idempotency: Idempotency::Safe,
             long: false,
+            parallel: false,
         }
     }
 
@@ -116,6 +120,7 @@ impl CommandSpec {
             // Reading twice changes nothing, so a door is free to retry it.
             idempotency: Idempotency::Safe,
             long: false,
+            parallel: false,
         }
     }
 
@@ -134,6 +139,7 @@ impl CommandSpec {
             doors: &[Door::Ui],
             idempotency: Idempotency::Safe,
             long: false,
+            parallel: false,
         }
     }
 
@@ -147,12 +153,20 @@ impl CommandSpec {
             doors: &[Door::Ui],
             idempotency: Idempotency::Unsafe,
             long: false,
+            parallel: false,
         }
     }
 
     /// Marks the command as one that can take seconds; see [`CommandSpec::long`].
     pub const fn long(mut self) -> Self {
         self.long = true;
+        self
+    }
+
+    /// Marks a long command as safe to run more than once under its own name at a time; see
+    /// [`CommandSpec::parallel`].
+    pub const fn parallel(mut self) -> Self {
+        self.parallel = true;
         self
     }
 
@@ -229,7 +243,7 @@ macro_rules! module_commands {
     (
         impl $module:ty {
             $(
-                $access:ident $(($flag:ident))? $name:literal $summary:literal
+                $access:ident $(($($flag:ident),*))? $name:literal $summary:literal
                 |$this:ident $(, $arg:ident : $argty:ty)* $(,)?| $body:expr;
             )*
         }
@@ -242,7 +256,7 @@ macro_rules! module_commands {
                         $name,
                         $summary,
                         concat!($(stringify!($arg), " ",)*),
-                    )$(.$flag())?,
+                    )$($(.$flag())*)?,
                 )*
             ];
 

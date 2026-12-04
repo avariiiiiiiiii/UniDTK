@@ -100,6 +100,8 @@ Section "Install"
   File "${REPO_ROOT}\modules\vpn\icon.svg"
 
   SetOutPath "$INSTDIR\modules\telegram"
+  File "${REPO_ROOT}\modules\telegram\metadata.json"
+  File "${REPO_ROOT}\modules\telegram\icon.svg"
   File /r "${REPO_ROOT}\modules\telegram\ui\*.*"
 
   SetOutPath "$INSTDIR\modules\explorer"

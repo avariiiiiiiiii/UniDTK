@@ -438,22 +438,27 @@ impl Host {
         let tint = card.tint(theme);
         let ink = theme.ink_on(tint);
         let nested = desk_cards::nested_zone(self, desk, theme, ink, &card.id).map_or(0.0, |(_, h)| 10.0 + h);
-        let size = if card.folder {
-            (OPEN_WIDTH, (desk_cards::folder_height(theme, &card.items) + nested + 80.0).min(OPEN_MAX))
+        let (size, anchor) = if card.folder {
+            ((OPEN_WIDTH, (desk_cards::folder_height(theme, &card.items) + nested + 80.0).min(OPEN_MAX)), None)
         } else {
             let slot = self.widgets.get(&card.id)?;
             let probe = Placement { x: 0.0, y: 0.0, w: OPEN_WIDTH, h: OPEN_MAX };
             let view = self.view_of(&card.id, theme, tint, ink, probe, Placement { x: 0.0, y: 0.0, w: tile.w, h: tile.h }, None, &[]);
-            match slot.widget.surface(&view)?.size {
+            let anchor = slot.widget.surface_anchor();
+            let size = match slot.widget.surface(&view)?.size {
                 SurfaceSize::Box(w, h) => (w, h),
                 // The module reports its own content; the nesting zone is added here, so a
                 // card with nothing nested is exactly as tall as its content and one that
                 // hosts a widget grows by that widget's compact height (as a folder grows
                 // with its items). A header card's chrome is part of the module's number.
                 SurfaceSize::Body(body) => (OPEN_WIDTH, (body + nested).min(OPEN_MAX)),
-            }
+            };
+            (size, anchor)
         };
-        Some(card::surface_box(tile, size, self.canvas))
+        Some(match anchor {
+            Some(anchor) => card::surface_box_sideways(tile, size, self.canvas, anchor),
+            None => card::surface_box(tile, size, self.canvas),
+        })
     }
 
     /// The size the grain image covers: every tile and every surface on the desk, rounded up
@@ -761,11 +766,23 @@ impl Host {
         if self.inspector.surface_epoch.load(Ordering::Acquire) != expected_epoch { return false; }
         if self.arrange.is_some() || self.menu.open { return false; }
         if let Some(id) = self.open.clone() {
-            let Some(morph) = self.morphs.iter().find(|m| m.id == id && m.is_overlay() && m.is_open()) else { return false };
-            let frame = morph.frame_at(Instant::now());
-            if x < frame.x || y < frame.y || x >= frame.x + frame.w || y >= frame.y + frame.h { return false; }
+            let Some(morph) = self.morphs.iter().find(|m| m.id == id) else { return false };
+            if morph.is_overlay() {
+                if !morph.is_open() { return false; }
+                let frame = morph.frame_at(Instant::now());
+                if x < frame.x || y < frame.y || x >= frame.x + frame.w || y >= frame.y + frame.h { return false; }
+                let mut changed = false;
+                let redraw = self.with_dyn(&id, tx, |widget, act| changed = widget.overlay_wheel(x - frame.x, y - frame.y, delta, touchpad, act));
+                return changed || redraw;
+            }
+            // A container surface: raw deltas to the widget, in the visible clip's points.
+            let frame = morph.frame;
+            let window = morph.pose(Instant::now()).clip.window(frame);
+            let px = x - frame.x;
+            let py = y - frame.y;
+            if px < window.x || py < window.y || px >= window.x + window.w || py >= window.y + window.h { return false; }
             let mut changed = false;
-            let redraw = self.with_dyn(&id, tx, |widget, act| changed = widget.overlay_wheel(x - frame.x, y - frame.y, delta, touchpad, act));
+            let redraw = self.with_dyn(&id, tx, |widget, act| changed = widget.surface_wheel(px, py, delta, touchpad, act));
             return changed || redraw;
         }
         let Some(desk) = self.desk() else { return false };
@@ -1397,6 +1414,13 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
     }
 
     let mut overlay = Vec::new();
+    if card.bare && opening {
+        // A bare card has no header body to carry the reversal press, and the widget's own
+        // background may swallow it; the shell lays the same `opening-body` over the box so a
+        // press while it opens folds it back (`r[motion.reversal]`).
+        let id = card.id.clone();
+        overlay.push(el().key("opening-body").absolute(0.0, 0.0).size(frame.w, frame.h).on_press_tx(card::toggle(&id)));
+    }
     if let Some(decor) = tile_decor {
         overlay.push(decor);
     }

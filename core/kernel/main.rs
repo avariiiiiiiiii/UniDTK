@@ -333,6 +333,38 @@ pub(crate) fn open_explorer_at(_app: &KernelHandle, path: Option<String>) {
     unidtk_api::emit("explorer-open", serde_json::json!(target_path));
 }
 
+/// Opens a downloaded file or a link the widget asks for. A URI is allowed only for the schemes
+/// the app trusts, and `tg:` is handed to the Telegram widget instead of the system handler; a
+/// local target must be an absolute path. Nothing here takes a raw message-derived string to
+/// `ShellExecuteW` without the scheme check.
+pub(crate) fn open_path_at(_app: &KernelHandle, target: String) -> Result<(), String> {
+    if target.is_empty() || target.chars().any(|c| c.is_control()) {
+        return Err("empty or malformed target".into());
+    }
+    if let Some((scheme, _)) = target.split_once(':') {
+        let scheme_ok = !scheme.is_empty()
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if scheme_ok {
+            let scheme = scheme.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "tg") {
+                return Err(format!("the {scheme}: scheme is not allowed"));
+            }
+            if target.chars().any(|c| c.is_whitespace()) {
+                return Err("a link cannot contain whitespace".into());
+            }
+            if scheme == "tg" {
+                unidtk_api::emit("telegram-open-uri", serde_json::json!(target));
+                return Ok(());
+            }
+            return start_menu::launch(&target, "");
+        }
+    }
+    if !std::path::Path::new(&target).is_absolute() {
+        return Err("a local target must be an absolute path".into());
+    }
+    start_menu::launch(&target, "")
+}
+
 static DISPLAY_CHANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn trigger_display_change() {

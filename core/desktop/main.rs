@@ -10,6 +10,7 @@ static WIDGETS: &[&unidtk_shell::widget::WidgetType] = &[
     &unidtk_native_vpn::WIDGET,
     &unidtk_native_mp3_player::WIDGET,
     &unidtk_native_micrographics::WIDGET,
+    &unidtk_native_telegram::WIDGET,
 ];
 
 fn main() {

@@ -1,0 +1,42 @@
+{
+  "name": "Telegram",
+  "description": "Чат, пристыкованный к краю стола",
+  "specialType": "telegram",
+  "simulate": {
+    "module": "widget.js",
+    "function": "renderTelegramWidget",
+    "sandbox": "<div class=\"widget-header\"></div><div class=\"widget-body\"></div>"
+  },
+  "motion": {
+    "open": ".tg-rail-toggle"
+  },
+  "tints": [
+    {
+      "id": "telegram",
+      "label": "Telegram",
+      "default": "peach",
+      "role": "social"
+    }
+  ],
+  "lookOptions": [
+    {
+      "field": "avatarColor",
+      "label": "Аватары Telegram",
+      "options": [
+        [
+          false,
+          "Чёрно-белые"
+        ],
+        [
+          true,
+          "Цветные"
+        ]
+      ]
+    }
+  ],
+  "radius": "strip",
+  "chrome": "bare",
+  "backend": true,
+  "instanceSize": { "w": 56, "h": 520 },
+  "defaultPlacement": { "x": 1090, "y": 30, "w": 70, "h": 590, "expanded": false, "showSettings": false }
+}
