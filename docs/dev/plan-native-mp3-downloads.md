@@ -79,7 +79,7 @@ Key playlist cards by playlist ID. Keep the title at its normal theme contrast d
 ### Verification pending
 
 - [x] After an approved installation window, the changed widget was verified in the native runtime: the queue renders resolved titles, whole-task progress and expandable details; the legacy empty **lofi hip hop radio** card opens its inline empty state with **Повторить**; the retry resolves the live source, shows the 30-minute duration control, starts a capture, reports **Записываем эфир · 0:00 / 30:00**, and **Отменить** stops it (row becomes **Отменено** with **Повторить**, no `ffmpeg`/`yt-dlp` processes left). Screenshots: `unidtk_host_2026-12-04_00-1*.png`/`00-2*.png`.
-- [ ] Playback, both themes, and the pressed-title contrast were not exercised in this pass.
+- [x] Playback verified live: `player_status` reported `running: true` / `status: playing` with `time_pos` advancing, and the card drew the cover, the title pill and the audio arcs. Both built-in themes were screenshotted with the player running (`unidtk_host_2026-12-04_17-5*.png`): the title pill keeps `v.ink` and lives outside the press/hover transform, and playlist tiles use a hover overlay with no `press_scale`, so a press does not scale or dim the title (code-verified in `card.rs` and `library.rs`).
 
 ## Acceptance checks
 
