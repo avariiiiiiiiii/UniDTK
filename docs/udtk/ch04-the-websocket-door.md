@@ -8,7 +8,7 @@ The socket of Chapter 2 is read-only by policy. The page, however, must change s
 
 The token is made once per launch by `ws::new_token()`. It is 32 hexadecimal characters, built from two values of the standard library's OS-seeded hasher (`RandomState`) plus the process id and the time. No new dependency is needed. The token only has to be unpredictable to other local processes, and it changes on every launch.
 
-The token reaches the page in **one** place: the Tauri command `session_info` in [core/kernel/main.rs](../../core/kernel/main.rs). It returns `{"v": 1, "wsPort": ..., "token": ...}`. The page asks for it through the facade, [core/ui/unidtk-bridge.js](../../core/ui/unidtk-bridge.js), which calls `session_info` through Tauri and never through the public `invoke`. The token is not written to a file, to a URL, or to the command line.
+The token reaches the native desktop host over its private supervised stdin handshake ([core/kernel/host_supervisor.rs](../../core/kernel/host_supervisor.rs)), carrying `{"wsPort": ..., "wsToken": ...}` directly to `unidtk-desktop.exe` (`core/desktop/ws_client.rs`). Previously, while the WebView2 page existed, `core/ui/unidtk-bridge.js` fetched the same token via Tauri's `session_info`. The token is never written to a file, to a URL, or to the command line.
 
 The socket's `ping` reply publishes the **port** of the door as `wsPort`, but never the token. The comment in `handle_ping` explains why: that reply travels over the unauthenticated socket.
 
@@ -62,7 +62,7 @@ The rules for subscribing:
 
 ## 4.6 The client side: the facade and the transport flag
 
-The page never calls Tauri or the WebSocket directly. It imports one module, `@unidtk/bridge`, which is [core/ui/unidtk-bridge.js](../../core/ui/unidtk-bridge.js) (the facade). An import map and a build lint enforce this, as Chapter 15 explains.
+The native host connects exclusively over this WebSocket door ([core/desktop/ws_client.rs](../../core/desktop/ws_client.rs)). Historically, during the WebView2 migration, the retired `core/ui/unidtk-bridge.js` facade switched transports with a session flag (`tauri`, `shadow`, `ws`):
 
 The facade chooses the transport **once**, when the module loads:
 

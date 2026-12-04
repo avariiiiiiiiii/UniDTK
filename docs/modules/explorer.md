@@ -18,19 +18,19 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [registry.rs](../../modules/explorer/rust/registry.rs), [window.rs](../../modules/explorer/rust/window.rs) | The per-user shell overlay; parsing of the command line that asks for a folder. |
 | [explorer.js](../../modules/explorer/ui/explorer.js) | The controller `NothingExplorer`: navigation, rendering, selection, operations (2,621 lines). |
 | [tabs.js](../../modules/explorer/ui/tabs.js), [preview.js](../../modules/explorer/ui/preview.js), [context-menu.js](../../modules/explorer/ui/context-menu.js) | Tab manager, preview panel, context menu. |
-| [main.rs](../../core/kernel/main.rs), [unidtk-core.js](../../core/ui/unidtk-core.js) | The Tauri wrappers and `open_explorer` in the kernel; `openExplorer()` in the shell page. |
+| [main.rs](../../core/kernel/main.rs), [ipc.rs](../../core/kernel/ipc.rs) | The kernel command dispatch and `open_explorer` event emission (`explorer-open`). *(The legacy `core/ui/` shell wrapper was retired in session 162; `modules/explorer/ui/` is retained as the reference UI pending native Rune porting.)* |
 
 ---
 
 ## Step 1: How the explorer opens
 
-The explorer is an overlay on the desk, not a window of its own. The shell loads `explorer.js` lazily with a dynamic import, and reports a failure to the frontend log ([unidtk-core.js](../../core/ui/unidtk-core.js) line 2280).
+The explorer is an overlay on the desk, not a window of its own. Historically, the retired WebView2 shell (`core/ui/unidtk-core.js`) loaded `explorer.js` lazily with a dynamic import; `modules/explorer/ui/` is retained until the native Rune explorer port replaces it.
 
 Four entry points all end in `openExplorer(path)`:
 
-1. **The `explorer-open` event.** The kernel's `open_explorer` command emits it through `unidtk_api::emit`. The page listens at [unidtk-core.js](../../core/ui/unidtk-core.js) line 2439.
+1. **The `explorer-open` event.** The kernel's `open_explorer` command emits it through `unidtk_api::emit`.
 2. **The command line and the shell verbs.** The single-instance handler and the startup code both pass argv to `parse_open_arg`, then emit the same event.
-3. **A shortcut on the desk.** [folder-body.js](../../core/ui/folder-body.js) calls `openExplorer(s.path, btn)`, or `openExplorer(null, btn)` for the shortcut named "explorer".
+3. **A shortcut on the desk.** Desk shortcuts invoke `open_explorer` with the target path or `This PC`.
 4. **The `shell-open-explorer` and `unidtk-open-explorer` window events**, which carry an optional `detail.path`.
 
 `parse_open_arg` in [window.rs](../../modules/explorer/rust/window.rs) understands `open <path>`, a bare drive or UNC path, and the explorer-style `/select,<file>` and `/e,<path>`. An empty result means `This PC`. The registry verbs of Step 11 pass `open "%1"`, so a folder double-clicked in Windows reaches this parser.
@@ -188,7 +188,7 @@ The hash buttons call `hash_file_md5` or `hash_file_sha256` ([hashing.rs](../../
 
 `open_terminal` ([commands.rs](../../modules/explorer/rust/commands.rs) line 218) opens the folder of the item, or the parent of a file, or the home folder for `This PC`. It tries Windows Terminal (`wt -d`), then PowerShell with `-NoExit`, then `cmd /k`. Each attempt counts as a success if `spawn()` returned, not if the terminal works.
 
-Copy path calls the kernel command `set_clipboard_text`, which puts the text on the clipboard. If that fails, the page uses `navigator.clipboard`. Several selected paths are joined with CRLF. Send to Telegram dispatches a `telegram-send-file` window event with the path, which the shell listens for at [unidtk-core.js](../../core/ui/unidtk-core.js) line 2453.
+Copy path calls the kernel command `set_clipboard_text`, which puts the text on the clipboard. If that fails, the page uses `navigator.clipboard`. Several selected paths are joined with CRLF. Send to Telegram dispatches a `telegram-send-file` event with the path.
 
 ---
 

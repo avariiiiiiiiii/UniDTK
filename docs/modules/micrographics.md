@@ -16,12 +16,10 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 
 | File | Role |
 | :--- | :--- |
-| [modules/micrographics/rust/micrographics.rs](../../modules/micrographics/rust/micrographics.rs) | The module: fetching, caching, the refresh thread, and the door handler (3,091 lines). |
-| [modules/micrographics/ui/widget.js](../../modules/micrographics/ui/widget.js) | The panel: cell reconciliation, layout calls, the edit-mode controls, and the event subscriptions. |
-| [modules/micrographics/ui/composition.js](../../modules/micrographics/ui/composition.js) | Pure functions: `buildTokens` turns a snapshot into cells, `routeElements` places them. |
-| [modules/micrographics/ui/metadata.json](../../modules/micrographics/ui/metadata.json) | Module declaration: `backend: true`, `singleton: true`, the tints, and the `mgLayout` look option. |
-| [modules/micrographics/ui/location-permission.html](../../modules/micrographics/ui/location-permission.html) | The page of the temporary window that hosts the Windows consent prompt. |
-| [core/kernel/weather_location.rs](../../core/kernel/weather_location.rs) | The kernel side of the permission request: the window, the foreground check, and the timeout. |
+| [modules/micrographics/rust/micrographics.rs](../../modules/micrographics/rust/micrographics.rs) | The module: fetching, caching, the refresh thread, and the door handler. |
+| [modules/micrographics/native/lib.rs](../../modules/micrographics/native/lib.rs) | The native Rune desk half: token building, cell layout, pill backdrops, and event subscriptions. |
+| [modules/micrographics/metadata.json](../../modules/micrographics/metadata.json) | Module declaration: `backend: true`, `singleton: true`, the tints, and the `mgLayout` look option. |
+| [core/kernel/weather_location.rs](../../core/kernel/weather_location.rs) | The kernel side of the permission request: native Win32 foreground consent host window and WinRT `Geolocator::RequestAccessAsync`. |
 | [core/kernel/command_inventory.rs](../../core/kernel/command_inventory.rs) | Declares the kernel's `weather_location_request` as write; `weather_current` is in the module's own table. |
 
 The crate `unidtk-mod-micrographics` depends on `unidtk-api` and not on the kernel, as [modules.contract-only](../reference/modules.md#r-modules.contract-only) requires.
@@ -257,14 +255,7 @@ The reason is in the comment on `stop`. `ureq` has no cancellation, so a join co
 
 ## Tests and checks
 
-`micrographics.rs` holds 59 `#[test]` functions. Their names cover provider order and cooldowns, place-name matching, the Open-Meteo field rules, permission revocation, restart restore, route changes, and a shutdown that does not wait. The file does not say how they are run.
-
-The files under `tests/` run in the real WebView:
-
-- [tests/composition.js](../../modules/micrographics/tests/composition.js) checks 350 randomized layouts, the overlap and dock rules, the attribution labels, and forecast windows across an hour boundary. Its header says it runs through `udtk gui js`.
-- [tests/network.js](../../modules/micrographics/tests/network.js) checks that the IP label goes stale without another backend event.
-- [tests/live.js](../../modules/micrographics/tests/live.js) checks the live widget in a tight viewport: scrolling, the reachable last value, and a relayout that keeps the nodes and the scroll position.
-- [tests/resume.ps1](../../modules/micrographics/tests/resume.ps1) posts the resume message to the session-end window and waits up to 30 seconds for a fresh snapshot. It needs a Windows session and reads through `udtk invoke weather_current`.
+`micrographics.rs` holds 59 `#[test]` functions covering provider order and cooldowns, place-name matching, Open-Meteo field rules, permission revocation, restart restore, route changes, and non-blocking shutdown. Native composition and routing tests live in `modules/micrographics/native/` (the legacy WebView2 `modules/micrographics/tests/` scripts were retired in session 162).
 
 ---
 

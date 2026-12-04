@@ -18,15 +18,13 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | :--- | :--- |
 | [modules/glyph-bar/rust/glyph_bar.rs](../../modules/glyph-bar/rust/glyph_bar.rs) | The WASAPI poll thread, the reads and writes of the master volume, the `Module` implementation, and the socket routes (333 lines). |
 | [modules/glyph-bar/rust/Cargo.toml](../../modules/glyph-bar/rust/Cargo.toml) | The crate. It depends on `unidtk-api` and the `windows` crate, and on no other module. |
-| [modules/glyph-bar/ui/widget.js](../../modules/glyph-bar/ui/widget.js) | The LED strip: layout, drawing, click, drag, wheel, and the event listener (266 lines). |
-| [modules/glyph-bar/ui/glyph-bar.css](../../modules/glyph-bar/ui/glyph-bar.css) | LED and slider variant styles. |
-| [modules/glyph-bar/ui/metadata.json](../../modules/glyph-bar/ui/metadata.json) | Declares `specialType: "glyph-bar"`, the tint slot, `backend: true`, and for the native desk `"chrome": "bare"` and `"flatChrome": "none"` (the strip has no card under the flat material). |
-| [modules/glyph-bar/native/lib.rs](../../modules/glyph-bar/native/lib.rs), [logic.rs](../../modules/glyph-bar/native/logic.rs) | The native desk's half: the LEDs and slider variants, the click and drag gestures, the `system-volume` event, and aspect-locked geometry through `Widget::normalize_size` and `Widget::resize`; `logic.rs` holds the rules of `widget.js` as pure functions with their tests. The wheel arrives through the kernel's hook as a `wheel` control message and reaches `Widget::wheel`; `logic::nudge` applies a notch as 10 %; a touchpad is read the other way round (`logic::step`), so fingers up is louder under the system's natural scrolling. |
+| [modules/glyph-bar/metadata.json](../../modules/glyph-bar/metadata.json) | Declares `specialType: "glyph-bar"`, the tint slot, `backend: true`, and for the native desk `"chrome": "bare"` and `"flatChrome": "none"` (the strip has no card under the flat material). |
+| [modules/glyph-bar/native/lib.rs](../../modules/glyph-bar/native/lib.rs), [logic.rs](../../modules/glyph-bar/native/logic.rs) | The native desk's half: the LEDs and slider variants, the click and drag gestures, the `system-volume` event, and aspect-locked geometry through `Widget::normalize_size` and `Widget::resize`; `logic.rs` holds the rules as pure functions with their tests. The wheel arrives through the kernel's hook as a `wheel` control message and reaches `Widget::wheel`; `logic::nudge` applies a notch as 10 %; a touchpad is read the other way round (`logic::step`), so fingers up is louder under the system's natural scrolling. |
 | [core/api/src/lib.rs](../../core/api/src/lib.rs) | The contract: `emit`, `subscribe`, `state`. |
-| [core/kernel/main.rs](../../core/kernel/main.rs) | Starts the module through the registry, serves its commands from the Tauri door, and sets the emitter that sends events to the page. |
-| [core/kernel/events.rs](../../core/kernel/events.rs) | The event broker that serves the socket door and keeps the newest `system-volume` value. |
-| [core/kernel/ipc.rs](../../core/kernel/ipc.rs) | Routes the socket commands to the module. |
-| [core/ui/unidtk-bridge.js](../../core/ui/unidtk-bridge.js) | Chooses, per call, between the Tauri door and the socket door. |
+| [core/kernel/main.rs](../../core/kernel/main.rs) | Starts the module through the registry and sets the emitter that publishes events to the broker. |
+| [core/kernel/events.rs](../../core/kernel/events.rs) | The event broker that serves the UI WebSocket door and keeps the newest `system-volume` value. |
+| [core/kernel/ipc.rs](../../core/kernel/ipc.rs) | Routes the socket and UI WebSocket commands to the module. |
+| [core/desktop/ws_client.rs](../../core/desktop/ws_client.rs) | Delivers `system-volume` events and volume/mute commands between the native desk and the kernel UI door. |
 
 The module is a vertical slice, so its backend and its page share one folder ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)). Its crate depends on `unidtk-api` and not on the kernel ([modules.contract-only](../reference/modules.md#r-modules.contract-only)). It never calls another module; it talks only through the contract's events ([modules.no-module-to-module](../reference/modules.md#r-modules.no-module-to-module)).
 
@@ -130,7 +128,7 @@ listen("system-volume", (event) => {
 }).catch(() => {});
 ```
 
-`listen` comes from [core/ui/unidtk-bridge.js](../../core/ui/unidtk-bridge.js). The bridge's transport flag is read from the URL parameter `transport` or from `sessionStorage`, and defaults to `tauri`. Only in the `ws` or `shadow` transport does `system-volume` arrive over the socket. The state is one object, `systemVolumeState`, and the listener replaces it and redraws every strip on the page.
+Events arrive over the authenticated kernel WebSocket door ([core/desktop/ws_client.rs](../../core/desktop/ws_client.rs)); the native Rune widget subscribes to `system-volume` and fetches the initial level via `get_system_volume`. (The retired WebView2 `core/ui/unidtk-bridge.js` facade was removed in session 162.)
 
 When a strip is first drawn and no reading has arrived, `renderGlyphBar` calls `refreshSystemVolume()`, which runs `invoke("get_system_volume")`. That read uses the Tauri door, because `get_system_volume` is not in the bridge's `WS_COMMANDS` list.
 

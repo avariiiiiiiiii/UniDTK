@@ -20,7 +20,7 @@ Facts in Part 2 are taken from the code. Facts in Part 1 that come from the rese
 | [modules/mp3-player/rust/ai/model_fetch.rs](../../modules/mp3-player/rust/ai/model_fetch.rs) | Downloading the model with retries, resume, and SHA-256 records (1,639 lines). |
 | [modules/mp3-player/rust/commands.rs](../../modules/mp3-player/rust/commands.rs) | The analysis loop (`run_analysis_loop`) and the AI DJ commands. |
 | [modules/mp3-player/rust/playback/player.rs](../../modules/mp3-player/rust/playback/player.rs) | Enabling the AI DJ, the modes, and the end-of-track advance. |
-| [modules/mp3-player/ui/widget.js](../../modules/mp3-player/ui/widget.js) | The `AI DJ` mode button. |
+| [modules/mp3-player/native/lib.rs](../../modules/mp3-player/native/lib.rs) | The native Rune `AI DJ` mode control and similarity graph overlay. |
 | [modules/mp3-player/rust/Cargo.toml](../../modules/mp3-player/rust/Cargo.toml) | The libraries the code uses: `ort`, `symphonia`, `rustfft`, `ureq`, `sha2`. |
 | [opt/models/discogs-maest-129e/](../../opt/models/discogs-maest-129e) | A local export of the model, with the Python script that produced it. |
 
@@ -196,7 +196,7 @@ Enabling the AI DJ (`enable_ai_dj`) loads the module's `AiDj` object from the st
 | Random | `ai_dj_play_random`, a random track from the library. |
 | Sequential | `jump_relative(1)`, the next track in the queue. |
 
-The end of a track is found by the end-of-track monitor described in [the libmpv chapter](mp3-player.md) (Step 7). The `AI DJ` button in the music widget ([modules/mp3-player/ui/widget.js](../../modules/mp3-player/ui/widget.js)) selects the mode.
+The end of a track is found by the end-of-track monitor described in [the libmpv chapter](mp3-player.md) (Step 7). The `AI DJ` button in the native music widget ([modules/mp3-player/native/lib.rs](../../modules/mp3-player/native/lib.rs)) selects the mode.
 
 A crossfade duration is stored in the player state and clamped to 0 to 10 seconds (`set_crossfade_duration`). No playback code reads it. The research's crossfade at a beat-matched point is not implemented.
 

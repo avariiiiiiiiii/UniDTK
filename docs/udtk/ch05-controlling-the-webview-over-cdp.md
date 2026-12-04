@@ -40,7 +40,7 @@ Keyboard input is `Input.dispatchKeyEvent`, and the `press:` step emulates a **U
 
 ## 5.5 The page harness
 
-The page defines `window.__UNIDTK_HARNESS__`, implemented in [core/ui/harness.js](../../core/ui/harness.js). The CLI uses three of its functions:
+The legacy WebView2 page previously defined `window.__UNIDTK_HARNESS__` (`core/ui/harness.js`, retired in session 162 when Tauri/WebView2 was removed in favor of the native Rune host inspector in [core/desktop/inspector.rs](../../core/desktop/inspector.rs)). The CLI kept three harness concepts:
 
 - `getSemanticTree()`: a list of the interactive elements, each with a numeric `id`, a `ref`, an accessible name, a `point` (the centre in CSS pixels), and an `occluded` flag with the `covering` element when something sits on top.
 - `getErrors(clear)`: the page errors collected since the last call. With `true`, the buffer is cleared.
@@ -50,4 +50,4 @@ A node that has neither a test id nor an element id is marked `fragile: true`. T
 
 ## 5.6 Security boundary
 
-Honest statement, unchanged since the design decision of [Chapter 6](ch06-design-decisions.md#chapter-6-design-decisions): CDP is always on in release. Any local process of the same Windows user can connect to it and run JavaScript in the page. The boundary is the **Windows user account**, not a token and not a flag. Two things do close the web-page class: the CDP HTTP endpoint checks the `Host` header (only IP or localhost is accepted), and it sends no CORS headers. These two statements come from the recorded live probes of slice S0, not from code that can be read here. The CSP of the page allows `ws://127.0.0.1:*` in `connect-src` ([toolchain/tauri.conf.json](../../toolchain/tauri.conf.json)), so the page can reach the WebSocket door.
+Honest statement, unchanged since the design decision of [Chapter 6](ch06-design-decisions.md#chapter-6-design-decisions): CDP was always on in legacy WebView2 builds (in native Rune builds `ping` reports `"cdpPort": null` and `udtk gui`/`udtk shot` automatically route through the authenticated native host inspector in [core/desktop/inspector.rs](../../core/desktop/inspector.rs)). When WebView2 was active, any local process of the same Windows user could connect to CDP and run JavaScript in the page; the boundary was the **Windows user account**, with Host-header checks and no CORS headers closing web-page access.

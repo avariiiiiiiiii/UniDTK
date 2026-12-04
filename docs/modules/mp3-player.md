@@ -28,7 +28,7 @@ For an active YouTube broadcast, choose the recording duration and start the cap
 | [modules/mp3-player/rust/library/config.rs](../../modules/mp3-player/rust/library/config.rs) | Holds an `mpv_path` setting that nothing reads (Step 9). |
 | [opt/libmpv/fetch-libmpv.ps1](../../opt/libmpv/fetch-libmpv.ps1) | Downloads the DLL and its headers. |
 | [toolchain/build.rs](../../toolchain/build.rs) | Copies `opt/libmpv` next to the built binaries. |
-| [toolchain/tauri.conf.json](../../toolchain/tauri.conf.json) | Lists `libmpv-2.dll` as an installer resource. |
+| [toolchain/windows/installer.nsi](../../toolchain/windows/installer.nsi) | Bundles `libmpv-2.dll` and `onnxruntime.dll` into the NSIS installer. |
 
 ---
 

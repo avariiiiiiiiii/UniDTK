@@ -16,17 +16,11 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 
 | File | Role |
 | :--- | :--- |
-| [modules/clock/ui/widget.js](../../modules/clock/ui/widget.js) | Renders every style, runs the tick, cycles styles, builds the dashboard (299 lines). |
-| [modules/clock/ui/gooey.js](../../modules/clock/ui/gooey.js) | The gooey face: glyph paths, four digit slots, date line (70 lines). |
-| [modules/clock/ui/clock.css](../../modules/clock/ui/clock.css) | Styles for the classic faces, the switcher, and the dashboard (293 lines). |
-| [modules/clock/ui/gooey.css](../../modules/clock/ui/gooey.css) | Styles for the gooey face, scoped to its container (52 lines). |
-| [modules/clock/ui/metadata.json](../../modules/clock/ui/metadata.json) | Name, `specialType`, tint slot, `container` flag, and `"chrome": "bare"` for the native desk. |
+| [modules/clock/metadata.json](../../modules/clock/metadata.json) | Name, `specialType`, tint slot, `container` flag, ten face variants, and `"chrome": "bare"` for the native desk. |
 | [modules/clock/native/lib.rs](../../modules/clock/native/lib.rs) | The native half: the widget on the Rune desk, its dashboard layout, the flight of its face, the face switcher of arrange mode ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
-| [modules/clock/native/faces.rs](../../modules/clock/native/faces.rs) and [dashboard.rs](../../modules/clock/native/dashboard.rs) | The ten faces as `clock.css` and `gooey.css` style them, and the month and the connection badge. |
-| [modules/clock/tests/runtime.js](../../modules/clock/tests/runtime.js) and [runtime.ps1](../../modules/clock/tests/runtime.ps1) | Live checks of the expand and collapse animation in the installed app. |
-| [modules/clock/tests/ui.js](../../modules/clock/tests/ui.js) and [ui.ps1](../../modules/clock/tests/ui.ps1) | The same checks, run against a fixture built from the core's `unidtk-core.js`. |
+| [modules/clock/native/faces.rs](../../modules/clock/native/faces.rs) and [dashboard.rs](../../modules/clock/native/dashboard.rs) | The ten faces, the month calendar, and the connection badge. |
 
-The core loads the module into the page. [core/ui/index.html](../../core/ui/index.html) links the two stylesheets, and [core/ui/unidtk-core.js](../../core/ui/unidtk-core.js) imports `widget.js` when a clock card is built. The expand animation that moves a clock into its dashboard is not in this module either: it is the core's container transform (`morph: "container"` in [surfaces](../reference/surfaces.md#r-motion.shared-flight)). This module only names the parts that fly: `clockSharedElements(card, body)` returns one entry per face of the dock clock, with the matching face of the dashboard as its target. The surface manager and `core/ui/shared-flight.js` do the rest.
+*(The legacy WebView2 files `modules/clock/ui/*`, `modules/clock/tests/*`, and `core/ui/*` were removed in session 162 after the native Rune port replaced them.)* The native desk ([core/desktop/shell.rs](../../core/desktop/shell.rs)) hosts the clock widget directly and animates its expand/collapse into the dashboard through [core/desktop/surface.rs](../../core/desktop/surface.rs) ([surfaces](../reference/surfaces.md#r-motion.shared-flight)).
 
 The module is a vertical slice, so everything it draws lives under `modules/clock/` ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)). It has no backend, so its only state is the desk configuration ([modules.states](../reference/modules.md#r-modules.states)).
 
@@ -223,9 +217,7 @@ The module has no network, no disk and no backend of its own, so this table cove
 
 ## Step 9: Tests
 
-The test folders check the expand and collapse animation, not the time display. [runtime.ps1](../../modules/clock/tests/runtime.ps1) passes `runtime.js` to `udtk gui js:` through `target/release/udtk.exe`, so it runs inside the installed app. The script opens and closes a real clock card for seven styles, and checks that the flight's planes stay opaque, that exactly one owner is visible on every closing frame, and that the real clock is shown again with nothing left behind. It restores the saved style when it finishes.
-
-[ui.ps1](../../modules/clock/tests/ui.ps1) runs checks against a fixture card that goes through the real surface manager and the real flight engine, at two scales of the host (1 and 1.5). It covers the setup time, the hidden endpoints, the planes' exact position on the dock's ink in the last frame of a close, a reversal that reuses the planes, an unmount in flight, the gooey ink staying in step, and zero motion. The page imports the module, the motion module and the surface manager and passes them in as `deps`. Both scripts print `passed` and `total`, and fail unless the two numbers are equal.
+Native unit tests live in [modules/clock/native/lib.rs](../../modules/clock/native/lib.rs) and `core/desktop/tests.rs` (the legacy WebView2 `runtime.ps1` / `ui.ps1` harness scripts were removed with WebView2 in session 162). Live expand/collapse and frame-timing verification runs through `udtk host` and `udtk shot`.
 
 ---
 
