@@ -113,9 +113,11 @@ impl Task {
             current: string(value, "current")
                 .filter(|title| !looks_like_url(title))
                 .map(str::to_string),
-            message: (matches!(status, Status::Partial | Status::Error))
-                .then(|| string(value, "message").map(sanitize_detail))
-                .flatten(),
+            // The sync log line: what yt-dlp is doing right now or what the
+            // finished run concluded ("Downloaded 5 track(s)", "Already in
+            // archive", a failure reason). Shown for every status.
+            message: string(value, "message")
+                .map(|message| sanitize_detail(message).to_string()),
         })
     }
 
@@ -173,6 +175,12 @@ impl Task {
                 _ => self.status.label().to_string(),
             },
         }
+    }
+
+    /// The download log line for the details view: the backend's own account of
+    /// what happened (progress messages while running, the outcome when done).
+    fn log_line(&self) -> Option<&str> {
+        self.message.as_deref()
     }
 
     fn has_actions(&self) -> bool {
@@ -533,6 +541,8 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
     let status_color = match task.status {
         Status::Error => v.theme.status_error,
         Status::Partial => v.theme.status_warn,
+        // Done is a success: green, not the accent (which reads as a problem).
+        Status::Done => v.theme.status_ok,
         _ => v.theme.accent,
     };
     let pending = queue.actions.contains(id);
@@ -692,10 +702,16 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         body = body.child(actions);
     }
 
+    // The small running line: the track being downloaded, or the sync log
+    // message (what yt-dlp is doing right now).
     let current = task
         .current
         .as_deref()
-        .filter(|title| Some(*title) != task.title.as_deref());
+        .filter(|title| Some(*title) != task.title.as_deref())
+        .or_else(|| match task.status {
+            Status::Done => None,
+            _ => task.message.as_deref(),
+        });
     body = body.child(
         row()
             .w_full()
@@ -714,11 +730,14 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
     );
 
     if show_details {
-        let error = queue
+        // The details line is the download log: the backend's own report
+        // (progress messages, the outcome of the run, or the failure reason).
+        // Without a log entry the source URL stands in.
+        let log = queue
             .action_errors
             .get(id)
             .map(String::as_str)
-            .or(task.message.as_deref());
+            .or(task.log_line());
         body = body.child(
             col()
                 .w_full()
@@ -726,13 +745,13 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
                 .clip_rounded(2.0)
                 .gap(3.0)
                 .child(
-                    text(error.unwrap_or(&task.source).to_string())
+                    text(log.unwrap_or(&task.source).to_string())
                         .font(font(v, 10.0, 400.0))
                         .color(v.ink)
                         .wrap_anywhere(),
                 )
                 .child(
-                    text(if error.is_some() {
+                    text(if log.is_some() {
                         task.source.clone()
                     } else {
                         String::new()
