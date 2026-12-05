@@ -777,7 +777,7 @@ mod live_recording_smoke_test {
     }
 
     async fn wait_for_status(sync: &SyncManager, id: &str, expected: &str) -> SyncTask {
-        let result = tokio::time::timeout(Duration::from_secs(110), async {
+        let result = tokio::time::timeout(Duration::from_secs(300), async {
             loop {
                 if let Some(task) = sync.tasks().into_iter().find(|task| task.id == id) {
                     if task.status == expected {
@@ -820,7 +820,8 @@ mod live_recording_smoke_test {
         let resolved = wait_for_status(&sync, &id, "awaiting_duration").await;
         assert!(!resolved.label.starts_with("http"));
         assert!(db.list_playlists().unwrap().is_empty());
-        let id = sync.start_recording(id, 12).unwrap();
+        let seconds: u64 = std::env::var("UNIDTK_MP3_TEST_RECORD_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let id = sync.start_recording(id, seconds).unwrap();
         let completed = wait_for_status(&sync, &id, "done").await;
         assert_eq!(completed.progress_pct, Some(100.0));
         let playlists = db.list_playlists().unwrap();

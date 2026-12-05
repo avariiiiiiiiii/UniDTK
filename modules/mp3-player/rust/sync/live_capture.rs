@@ -267,12 +267,19 @@ async fn backfill_dvr(
     }
     let manifest = resolve_dvr_manifest(config, source_url, cancel).await?;
     let plan = dvr_segment_plan(requested);
-    // Leave the two freshest segments alone: the newest listed one is often
-    // still incomplete on the server side. History ends where the playlist
-    // starts; deeper past is addressed by subtracting sequence numbers.
+    if plan < DVR_MIN_SEGMENTS {
+        return Err(format!(
+            "The requested {requested_secs} s is below the {} s worth fetching from the DVR history",
+            (DVR_MIN_SEGMENTS as f64 * DVR_SEGMENT_SECONDS) as u64,
+            requested_secs = requested.as_secs()
+        ));
+    }
+    // Leave the freshest listed segment alone: it is often still incomplete on
+    // the server side. History continues below `oldest_listed`; deeper past is
+    // addressed by subtracting sequence numbers.
     let last = manifest.oldest_listed.saturating_sub(1);
     let first = last.saturating_sub(plan.saturating_sub(1));
-    if plan < DVR_MIN_SEGMENTS || last < first {
+    if last < first {
         return Err("The DVR history is shorter than the requested length".to_string());
     }
     let segments_dir = staging_dir.join(SEGMENTS_DIR);
@@ -283,6 +290,7 @@ async fn backfill_dvr(
     let started = Instant::now();
     let staged = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let failures = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(DVR_FETCH_CONCURRENCY));
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(*cancel.borrow()));
     let watcher_flag = cancel_flag.clone();
     let mut cancel_rx = cancel.clone();
@@ -306,12 +314,26 @@ async fn backfill_dvr(
         let failures = failures.clone();
         let cancel_flag = cancel_flag.clone();
         let progress = progress.clone();
+        let permits = permits.clone();
         set.spawn(async move {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
+            // One of `DVR_FETCH_CONCURRENCY` workers: the semaphore bounds the
+            // fetch pool, the timeout bounds one download.
+            let Ok(_guard) = permits.acquire().await else {
+                return;
+            };
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let target = dir.join(format!("{sequence:012}.ts"));
-            match fetch_segment(&url, &target).await {
+            let outcome = timeout(DVR_FETCH_TIMEOUT, fetch_segment(&url, &target)).await;
+            let result = match outcome {
+                Ok(result) => result,
+                Err(_) => Err("segment fetch timed out".to_string()),
+            };
+            match result {
                 Ok(_) => {
                     let done = staged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     progress.report(done as f64 * DVR_SEGMENT_SECONDS);
@@ -322,13 +344,14 @@ async fn backfill_dvr(
             }
         });
     }
-    while set.join_next().await.is_some() {}
-
-    if timeout(DVR_OVERALL_TIMEOUT, std::future::ready(())).await.is_err() {
+    let join_all = async {
+        while set.join_next().await.is_some() {}
+    };
+    if timeout(DVR_OVERALL_TIMEOUT, join_all).await.is_err() {
         cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         return Err("The DVR backfill timed out".to_string());
     }
-    let _ = watcher.await;
+    watcher.abort();
     if *cancel.borrow() {
         return Err(CANCELLED.into());
     }
@@ -457,7 +480,10 @@ async fn merge_recording(
         .arg(output);
 
     let cancel_guard = never_cancelled();
-    let (mut child, _job) = start_child(&mut command, "FFmpeg-merge", &cancel_guard)?;
+    let (mut child, _job) = start_child(&mut command, "FFmpeg-merge", &cancel_guard.1)?;
+    // The sender must outlive the child: a dropped sender means "channel
+    // closed", which start_child reports as a cancellation.
+    let _cancel_sender = cancel_guard.0;
     let result = timeout(MERGE_TIMEOUT, child.wait()).await;
     let _ = child.kill().await;
     match result {
@@ -474,8 +500,10 @@ async fn merge_recording(
 }
 
 /// A cancel channel that never fires: the merge pass finishes in seconds.
-fn never_cancelled() -> watch::Receiver<bool> {
-    watch::channel(false).1
+/// The sender is returned with the receiver — dropping it alone would close
+/// the channel, which [`start_child`] reads as a cancellation.
+fn never_cancelled() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+    watch::channel(false)
 }
 
 async fn resolve_stream(
