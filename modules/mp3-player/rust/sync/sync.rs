@@ -273,11 +273,13 @@ impl SyncManager {
         let playlists = self.db.list_playlists()?;
         let mut ids = Vec::new();
         for playlist in playlists {
+            let id = playlist.id.clone();
+            let name = playlist.name.clone();
             let Ok(url) = parse_source(&playlist.source_url) else {
                 continue;
             };
             if (is_youtube(&url) && url.path().starts_with("/live/"))
-                || self.db.playlist_is_recording(&playlist.id)?
+                || self.db.playlist_is_recording(&id)?
             {
                 continue;
             }
@@ -288,11 +290,20 @@ impl SyncManager {
             if max_age_secs > 0 && !stale {
                 continue;
             }
-            ids.push(self.start_playlist(playlist, true)?);
+            // One failing card must not block the rest of the pass: the old
+            // `?` here aborted the whole scan, silently skipping every
+            // playlist after the first failure.
+            match self.start_playlist(playlist, true) {
+                Ok(task_id) => ids.push(task_id),
+                Err(error) => {
+                    unidtk_api::log(format!(
+                        "mp3-player: auto-sync: queuing {name} failed: {error}"
+                    ));
+                }
+            }
         }
         Ok(ids)
     }
-
     pub fn tasks(&self) -> Vec<SyncTask> {
         let queue = self.queue.lock().expect("sync task lock poisoned");
         let mut entries: Vec<_> = queue.entries.values().collect();
