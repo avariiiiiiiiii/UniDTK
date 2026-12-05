@@ -7,10 +7,10 @@ use unidtk_shell::widget::{Act, Theme, View};
 
 use crate::Player;
 
-const ROW_H: f32 = 83.0;
-const ACTION_H: f32 = 30.0;
-const DETAIL_H: f32 = 82.0;
-const GAP: f32 = 6.0;
+const ROW_H: f32 = 58.0;
+const ACTION_H: f32 = 28.0;
+const DETAIL_H: f32 = 64.0;
+const GAP: f32 = 5.0;
 const NOTICE_H: f32 = 57.0;
 const DEFAULT_DURATION: u64 = 30 * 60;
 const STEP_DURATION: u64 = 5 * 60;
@@ -546,6 +546,13 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         _ => v.theme.accent,
     };
     let pending = queue.actions.contains(id);
+    let failed = matches!(task.status, Status::Error | Status::Partial);
+    let failure_reason = failed.then(|| {
+        task.message
+            .as_deref()
+            .and_then(error_summary)
+            .unwrap_or_else(|| task.message.as_deref().unwrap_or("Причина неизвестна"))
+    });
     let summary = queue
         .action_errors
         .get(id)
@@ -561,8 +568,28 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         .unwrap_or_default();
     let show_details = queue.details.as_deref() == Some(id.as_str());
     let task_id = id.clone();
+    // One info line carries everything: the status summary (or the failure
+    // reason, so a failed row explains itself without unfolding details), the
+    // percent, and the track currently being downloaded.
+    let running = task
+        .current
+        .as_deref()
+        .filter(|title| Some(*title) != task.title.as_deref());
+    let mut info_text = String::new();
+    match failure_reason {
+        Some(reason) => {
+            info_text.push_str(reason);
+            if task.status == Status::Partial && task.downloaded > 0 {
+                info_text.push_str(&format!(" · {} треков скачано", task.downloaded));
+            }
+        }
+        None => info_text.push_str(&summary),
+    }
+    if let Some(track) = running {
+        info_text.push_str(&format!(" · {track}"));
+    }
     let mut info_row = row().w_full().items_center().gap(6.0).child(
-        text(summary)
+        text(info_text)
             .grow(1.0)
             .min_w(0.0)
             .font(font(v, 10.0, 400.0))
@@ -598,8 +625,8 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         .w_full()
         .h(queue.row_height(task))
         .px(9.0)
-        .py(7.0)
-        .gap(4.0)
+        .py(5.0)
+        .gap(3.0)
         .radius(8.0)
         .fill(v.ink.alpha(0.04))
         .border(1.0, status_color.alpha(0.24))
@@ -702,30 +729,11 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         body = body.child(actions);
     }
 
-    // The small running line: the track being downloaded, or the sync log
-    // message (what yt-dlp is doing right now).
-    let current = task
-        .current
-        .as_deref()
-        .filter(|title| Some(*title) != task.title.as_deref())
-        .or_else(|| match task.status {
-            Status::Done => None,
-            _ => task.message.as_deref(),
-        });
     body = body.child(
         row()
             .w_full()
             .items_center()
-            .gap(4.0)
-            .child(
-                text(current.unwrap_or_default().to_string())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .font(font(v, 9.0, 400.0))
-                    .color(v.ink)
-                    .single_line()
-                    .truncate(),
-            )
+            .justify_between()
             .child(detail_button),
     );
 
@@ -957,5 +965,55 @@ mod tests {
         assert_eq!(task.progress, Some(99.0));
         assert_eq!(task.summary(), "Источник или формат недоступен");
         assert!(!task.message.unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn the_download_log_is_kept_for_every_status() {
+        let task = Task::read(&json!({
+            "id": "x",
+            "status": "done",
+            "message": "Downloaded 5 track(s)",
+        }))
+        .unwrap();
+        assert_eq!(task.log_line(), Some("Downloaded 5 track(s)"));
+        // Live progress messages ride along too.
+        let task = Task::read(&json!({
+            "id": "y",
+            "status": "downloading",
+            "message": "Already in archive",
+        }))
+        .unwrap();
+        assert_eq!(task.log_line(), Some("Already in archive"));
+    }
+
+    #[test]
+    fn a_failed_task_exposes_a_short_reason() {
+        // A mapped reason: short, human, no raw tool output.
+        let task = Task::read(&json!({
+            "id": "x",
+            "status": "partial",
+            "message": "Partial sync: 2 track(s) downloaded; the rest failed and will be retried: Could not start FFmpeg",
+            "downloaded": 2,
+        }))
+        .unwrap();
+        let mapped = task
+            .message
+            .as_deref()
+            .and_then(error_summary)
+            .unwrap();
+        assert!(mapped.chars().count() < 60, "{mapped}");
+        // An unmapped reason falls back to the sanitized raw message.
+        let task = Task::read(&json!({
+            "id": "y",
+            "status": "error",
+            "message": "yt-dlp exited with status 1: some failure detail",
+        }))
+        .unwrap();
+        let fallback = task
+            .message
+            .as_deref()
+            .and_then(error_summary)
+            .unwrap_or_else(|| task.message.as_deref().unwrap_or("Причина неизвестна"));
+        assert!(!fallback.is_empty());
     }
 }
