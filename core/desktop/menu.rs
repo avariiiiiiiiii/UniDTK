@@ -586,12 +586,14 @@ fn panel_inner_paint<S: MenuHost>(state: &S, panel: El, theme: &Theme, look: &Lo
     }
     if theme.glass_grain > 0.0 {
         let (grain, grain_size) = state.grain();
-        panel = panel.child(
-            el().absolute(0.0, 0.0)
-                .size(w, h)
-                .clip_rounded(theme.radius_surface)
-                .child(el().size(grain_size.0, grain_size.1).pixels(grain)),
+        let grain_layer = crate::card::tile_grain(
+            el().absolute(0.0, 0.0).size(w, h).clip_rounded(theme.radius_surface),
+            grain,
+            grain_size,
+            (0.0, 0.0),
+            (w, h),
         );
+        panel = panel.child(grain_layer);
     }
     if theme.glass_rim > 0.0 {
         panel = panel.box_shadow(Shadow { y: 1.5, color: hi.alpha(theme.glass_rim * 0.9), inset: true, ..Shadow::default() });

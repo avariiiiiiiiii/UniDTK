@@ -100,16 +100,16 @@ impl Input {
         match self {
             Input::Encoded(bytes) => decode(&bytes),
             Input::Rgba(w, h, bytes) => mip_chain(w, h, &bytes),
-            Input::Svg(bytes, px) => svg_rgba(&bytes, px).and_then(|(w, h, bytes)| mip_chain(w, h, &bytes)),
+            Input::Svg(bytes, px) => svg_rgba(&bytes, px).and_then(|(w, h, bytes)| single_mip(w, h, &bytes)),
             #[cfg(not(target_arch = "wasm32"))]
-            Input::Icon(path, px) => app_icon_rgba(&path, px).and_then(|(w, h, bytes)| mip_chain(w, h, &bytes)),
+            Input::Icon(path, px) => app_icon_rgba(&path, px).and_then(|(w, h, bytes)| single_mip(w, h, &bytes)),
             #[cfg(not(target_arch = "wasm32"))]
             Input::File(path, px) => {
                 let bytes = std::fs::read(&path).map_err(|e| ImageError(format!("{}: {e}", path.display())))?;
                 if has_svg_extension(&path) || is_svg_markup(&bytes) {
-                    svg_rgba(&bytes, px).and_then(|(w, h, bytes)| mip_chain(w, h, &bytes))
+                    svg_rgba(&bytes, px).and_then(|(w, h, bytes)| single_mip(w, h, &bytes))
                 } else {
-                    decode(&bytes)
+                    decode_sized(&bytes, px)
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -211,13 +211,14 @@ impl ImageCache {
     }
 
     /// An image file, read and decoded on the worker. `.svg` and `.svgz` files (or SVG content)
-    /// rasterize like [`ImageCache::svg`]; other formats decode like [`ImageCache::load`], ignoring
-    /// the size. Handles are shared by path, size and scale, so an edited file needs a new handle
-    /// once the old ones drop. On web the path is a URL relative to the page, fetched as
-    /// [`ImageCache::url`] does, so `cache.file("assets/logo.webp", ..)` works in both builds.
+    /// rasterize like [`ImageCache::svg`]; raster formats downscale (preserving aspect ratio, never
+    /// upscaling) to fit `size_pt` at `scale` (capped at `2.0x`). Handles are shared by path, size
+    /// and scale, so an edited file needs a new handle once the old ones drop. On web the path is
+    /// a URL relative to the page, fetched as [`ImageCache::url`] does, so
+    /// `cache.file("assets/logo.webp", ..)` works in both builds.
     pub fn file(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
         let path = path.as_ref().to_path_buf();
-        let px = icon_pixels(size_pt, scale);
+        let px = icon_pixels(size_pt, scale.clamp(1.0, 2.0));
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-file\0");
         hash.update(path.as_os_str().as_encoded_bytes());
@@ -265,6 +266,26 @@ impl ImageCache {
         hash.update(&size_pt.to_bits().to_le_bytes());
         hash.update(&scale.to_bits().to_le_bytes());
         self.request(*hash.finalize().as_bytes(), Input::Icon(path, px))
+    }
+
+    /// Drops dead weak cache entries and shrinks the map at idle.
+    pub fn trim_idle(&self) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, value| value.strong_count() > 0);
+        entries.shrink_to_fit();
+    }
+
+    /// Approximate CPU bytes currently retained by live cached images.
+    pub fn cached_bytes(&self) -> usize {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, value| value.strong_count() > 0);
+        entries.values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|state| {
+                let decoded = state.decoded.get()?.as_ref().ok()?;
+                Some(decoded.mips.iter().map(|m| m.pixels.len()).sum::<usize>())
+            })
+            .sum()
     }
 
     fn request(&self, id: ImageId, input: Input) -> Image {
@@ -623,13 +644,25 @@ unsafe fn macos_bitmap(
 }
 
 fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
+    decode_with(bytes, None)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn decode_sized(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
+    decode_with(bytes, Some(max_px))
+}
+
+fn decode_with(bytes: &[u8], max_px: Option<u32>) -> Result<Decoded, ImageError> {
+    let finish = |w: u32, h: u32, rgba: &[u8]| {
+        if max_px.is_some() { single_mip(w, h, rgba) } else { mip_chain(w, h, rgba) }
+    };
     if is_svg(bytes) {
-        let (w, h, rgba) = svg_rgba(bytes, 0)?;
-        return mip_chain(w, h, &rgba);
+        let (w, h, rgba) = svg_rgba(bytes, max_px.unwrap_or(0))?;
+        return finish(w, h, &rgba);
     }
     if avif::is_avif(bytes) {
         let (w, h, rgba) = avif::rgba(bytes)?;
-        return mip_chain(w, h, &rgba);
+        return finish(w, h, &rgba);
     }
     let bytes = if bytes.starts_with(b"icns") { icns_png(bytes)? } else { bytes };
     if let Some(animation) = animated::decode(bytes) { return animation; }
@@ -650,8 +683,19 @@ fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     image.apply_orientation(orientation);
+    if let Some(px) = max_px.filter(|&px| px > 0) {
+        let (w, h) = (image.width(), image.height());
+        if w > px || h > px {
+            let k = (px as f32 / w.min(h) as f32).min((px.saturating_mul(2)) as f32 / w.max(h) as f32);
+            if k < 1.0 {
+                let nw = ((w as f32 * k).round() as u32).max(1);
+                let nh = ((h as f32 * k).round() as u32).max(1);
+                image = image.resize_exact(nw, nh, image::imageops::FilterType::Triangle);
+            }
+        }
+    }
     let image = image.into_rgba8();
-    mip_chain(image.width(), image.height(), image.as_raw())
+    finish(image.width(), image.height(), image.as_raw())
 }
 
 fn icns_png(bytes: &[u8]) -> Result<&[u8], ImageError> {
@@ -683,7 +727,7 @@ mod avif;
 mod from_url;
 mod mips;
 pub(crate) mod pixels;
-use mips::mip_chain;
+use mips::{mip_chain, single_mip};
 #[cfg(test)]
 use mips::byte;
 #[cfg(not(target_arch = "wasm32"))]

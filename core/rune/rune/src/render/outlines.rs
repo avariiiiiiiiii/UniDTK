@@ -29,6 +29,17 @@ impl Renderer {
         }
     }
 
+    /// Shrinks the GPU outline texture back to `MIN_ROWS` once the CPU store has trimmed to idle.
+    pub(super) fn shrink_outlines_idle(&mut self, device: &wgpu::Device, store: &mut crate::text::outline::OutlineStore) -> bool {
+        if store.rows() > MIN_ROWS { return false; }
+        let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return false };
+        if outlines.height() <= MIN_ROWS { return false; }
+        *outlines = Self::outline_texture(device, MIN_ROWS);
+        store.invalidate();
+        self.rebind_all(device);
+        true
+    }
+
     /// Every bind group again, for a new shader or outline texture.
     pub(super) fn rebind_all(&mut self, device: &wgpu::Device) {
         let outlines = self.uber.outlines();

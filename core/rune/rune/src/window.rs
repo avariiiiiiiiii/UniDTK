@@ -658,6 +658,11 @@ fn drain_frame(launcher: bool, visible: bool, was_shown: bool, changed: bool, qu
     !quiet && if launcher { changed || was_shown && visible } else { visible }
 }
 
+/// Maximum queued swapchain frames (`desired_maximum_frame_latency`); `1` yields a double-buffered
+/// DXGI flip chain (`BufferCount = 2`), saving one full-screen framebuffer (`~7.91 MiB` at 1080p)
+/// compared to triple buffering.
+const DEFAULT_FRAME_LATENCY: u32 = 1;
+
 /// A vsynced sRGB (or non-sRGB when `srgb_blend` is set) configuration for the surface, and the
 /// first alpha mode it supports that composites translucent pixels.
 pub(crate) fn surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, (width, height): (u32, u32), srgb_blend: bool)
@@ -681,7 +686,7 @@ pub(crate) fn surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, (
     // quietly fall back.
     config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
     config.present_mode = wgpu::PresentMode::AutoVsync;
-    config.desired_maximum_frame_latency = 2;
+    config.desired_maximum_frame_latency = DEFAULT_FRAME_LATENCY;
     Some((config, crate::render::translucency::mode(surface, adapter)))
 }
 
@@ -817,5 +822,13 @@ impl<S: 'static> Host<S> {
     fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();
         self.shared.visible.store(visible, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    #[test]
+    fn swapchain_latency_targets_double_buffering() {
+        assert_eq!(super::DEFAULT_FRAME_LATENCY, 1);
     }
 }

@@ -480,25 +480,13 @@ impl Host {
         })
     }
 
-    /// The size the grain image covers: every tile and every surface on the desk, rounded up
-    /// to 64 pt, so a card clips it and never stretches it while it grows.
+    /// The size of the seamless grain tile in points: a whole multiple of 64 pt capped so the
+    /// device-pixel tile stays within 512×512 (`IMAGE_ATLAS_SIZE`) instead of opening a standalone
+    /// page.
     pub(crate) fn grain_size(&self) -> (f32, f32) {
-        let mut size = (0.0f32, 0.0f32);
-        if let Some(desk) = self.desk() {
-            for tile in self.card_tiles(&desk) {
-                size = (size.0.max(tile.w), size.1.max(tile.h));
-            }
-            if !desk.cards.is_empty() {
-                size = (size.0.max(OPEN_WIDTH), size.1.max(OPEN_MAX));
-            }
-        }
-        // Include any active overlay morph's dimensions so Sea Glass grain never cuts short.
-        for morph in &self.morphs {
-            size = (size.0.max(morph.frame.w), size.1.max(morph.frame.h));
-        }
-        // The menu panel wears the same grain, as tall as the window less its margins.
-        size = (size.0.max((self.canvas.0 - 24.0).min(420.0)), size.1.max(self.canvas.1 - 24.0));
-        ((size.0 / 64.0).ceil() * 64.0, (size.1 / 64.0).ceil() * 64.0)
+        let max_pt = ((512.0 / self.scale.max(1.0)) / 64.0).floor().max(1.0) * 64.0;
+        let side = 256.0f32.min(max_pt);
+        (side, side)
     }
 
     /// The grain is made again only when its size or the theme's grain strength changes.
@@ -508,8 +496,8 @@ impl Host {
         }
         let strength = self.theme().glass_grain;
         if strength <= 0.0 {
-            if self.grain_made_for.take().is_some() {
-                self.grain.set(1, 1, vec![0, 0, 0, 0]);
+            if self.grain_made_for.take().is_some() || self.grain.size() != (0, 0) {
+                self.grain.set(0, 0, Vec::new());
             }
             return;
         }
@@ -526,12 +514,18 @@ impl Host {
     }
 
     /// The backdrop of both materials: made again on a worker when the wallpaper, its placement
-    /// or the theme's blur changes.
+    /// or the theme's blur changes, and released immediately when `blur <= 0.0`.
     pub(crate) fn refresh_backdrop(&mut self) {
         let theme = self.theme();
         // Both materials wear `backdrop-filter` (`.widget-card` in `styles.css`); one being
         // made is checked again when it is done, so a blur changed meanwhile is not lost.
-        if theme.blur <= 0.0 || self.backdrop_making {
+        if theme.blur <= 0.0 {
+            if self.backdrop_for.take().is_some() || self.backdrop.size() != (0, 0) {
+                self.backdrop.set(0, 0, Vec::new());
+            }
+            return;
+        }
+        if self.backdrop_making {
             return;
         }
         let source = crate::wallpaper::current();
@@ -547,13 +541,18 @@ impl Host {
             let made = crate::wallpaper::make(&source, (w.max(1) as u32, h.max(1) as u32), sigma);
             ui.update(move |host: &mut Host, _tx: &mut Tx| {
                 host.backdrop_making = false;
+                if host.theme().blur <= 0.0 {
+                    host.backdrop_for = None;
+                    host.backdrop.set(0, 0, Vec::new());
+                    return;
+                }
                 match made {
                     Some(image) => {
                         host.backdrop.set(image.width(), image.height(), image.into_raw());
                         host.backdrop_for = Some(key);
                     }
                     None => {
-                        host.backdrop.set(1, 1, vec![0, 0, 0, 0]);
+                        host.backdrop.set(0, 0, Vec::new());
                         host.backdrop_for = Some(key);
                     }
                 }
@@ -1241,7 +1240,7 @@ impl MenuHost for Host {
         let mut svgs = self.svgs.borrow_mut();
         // Every colour a theme preview passes through is a new entry: the cache is emptied
         // when it grows past what one desk draws, so dragging a slider cannot grow it forever.
-        if svgs.len() >= 512 && !svgs.contains_key(&key) {
+        if svgs.len() >= 128 && !svgs.contains_key(&key) {
             svgs.clear();
         }
         let image = svgs.entry(key).or_insert_with(|| images.svg(tinted.into_bytes(), size, self.scale));
@@ -1257,7 +1256,11 @@ impl MenuHost for Host {
         if let Some(cached) = self.icons.borrow().get(target) {
             return cached.clone();
         }
-        self.icons.borrow_mut().insert(target.to_string(), None);
+        let mut icons = self.icons.borrow_mut();
+        if icons.len() >= 128 && !icons.contains_key(target) {
+            icons.clear();
+        }
+        icons.insert(target.to_string(), None);
         self.wanted_icons.borrow_mut().push(target.to_string());
         None
     }
@@ -2068,6 +2071,9 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     } else if state.morphing || menu_dropped || state.morphs.len() != before {
         // The last frame: a closed surface leaves the tree or settles back on its tile.
+        if let Some(images) = &state.images {
+            images.trim_idle();
+        }
         tx.instant();
         changed = true;
     }
@@ -2397,5 +2403,51 @@ mod redraw_tests {
         assert!(!host.arrange.as_ref().unwrap().drafts.contains_key("micrographics"));
         host.finish_arrange(false, &mut tx);
         assert_eq!(*cancelled.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn backdrop_releases_pixels_when_theme_blur_drops_to_zero() {
+        static EMPTY_TYPES: &[&WidgetType] = &[];
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::from_event(&json!({ "rev": 1, "config": { "theme": { "id": "sea-glass", "schemaVersion": 4 } } })).unwrap()),
+            (1280.0, 720.0),
+            1.5,
+            Default::default(),
+            EMPTY_TYPES,
+        );
+        host.backdrop.set(8, 8, vec![42; 8 * 8 * 4]);
+        host.backdrop_for = Some((
+            crate::wallpaper::Source {
+                path: String::new(),
+                placement: crate::wallpaper::Placement::Center,
+                colour: [0, 0, 0],
+            },
+            8.0f32.to_bits(),
+        ));
+        assert!(host.theme().blur <= 0.0);
+        host.refresh_backdrop();
+        assert_eq!(host.backdrop.size(), (0, 0));
+        assert!(host.backdrop_for.is_none());
+    }
+
+    #[test]
+    fn sea_glass_grain_stays_within_512_device_pixels_and_clears_when_off() {
+        static EMPTY_TYPES: &[&WidgetType] = &[];
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::from_event(&json!({ "rev": 1, "config": { "theme": { "id": "sea-glass", "schemaVersion": 4 } } })).unwrap()),
+            (1920.0, 1080.0),
+            1.5,
+            Default::default(),
+            EMPTY_TYPES,
+        );
+        host.refresh_grain();
+        let (gw, gh) = host.grain.size();
+        assert!(gw > 0 && gh > 0 && gw <= 512 && gh <= 512, "grain {gw}x{gh} must fit inside 512x512 atlas");
+
+        let flat = Layout::from_event(&json!({ "rev": 2, "config": { "theme": { "id": "nothing-dark", "schemaVersion": 4 } } })).unwrap();
+        let _ = host.accept_layout(flat);
+        assert_eq!(host.grain.size(), (0, 0));
     }
 }

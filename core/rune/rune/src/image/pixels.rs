@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const IMAGE_ATLAS_SIZE: u32 = 1024;
+pub const IMAGE_ATLAS_SIZE: u32 = 512;
 
 struct Frame {
     width: u32,
@@ -322,16 +322,12 @@ impl ImageAtlas {
     /// over, so an image shown again there (a view come back to) needs no copy or upload. A
     /// page left with nothing starts over so replaced sizes don't fill the atlas; a full atlas
     /// starts over a page that showed nothing last frame or yet this one before it adds one.
-    pub fn end_frame(&mut self) {
-        let pages = &self.pages;
-        let first_kept = pages.first().is_some_and(|p| p.width <= IMAGE_ATLAS_SIZE && p.height <= IMAGE_ATLAS_SIZE);
-        self.slots.retain(|_, s| pages[s.page].touched || (s.page == 0 && first_kept));
+    fn reset_empty_pages(&mut self) {
         if !self.starts.is_empty() {
             let slots = &self.slots;
             self.starts.retain(|id, _| slots.keys().any(|(slot, _)| slot == id));
         }
         for (i, page) in self.pages.iter_mut().enumerate() {
-            page.shown = std::mem::take(&mut page.touched);
             if !self.slots.values().any(|slot| slot.page == i) {
                 (page.shelf_x, page.shelf_y, page.shelf_h) = (0, 0, 0);
                 page.dirty = None;
@@ -342,6 +338,30 @@ impl ImageAtlas {
         }
         let keep = self.slots.values().map(|s| s.page + 1).max().unwrap_or(0);
         self.pages.truncate(keep);
+    }
+
+    pub fn end_frame(&mut self) {
+        let pages = &self.pages;
+        let first_kept = pages.first().is_some_and(|p| {
+            p.width <= IMAGE_ATLAS_SIZE && p.height <= IMAGE_ATLAS_SIZE && (p.shown || p.touched)
+        });
+        self.slots.retain(|_, s| pages[s.page].touched || (s.page == 0 && first_kept));
+        for page in &mut self.pages {
+            page.shown = std::mem::take(&mut page.touched);
+        }
+        self.reset_empty_pages();
+    }
+
+    /// Drops unshown slots and releases empty trailing pages (including Page 0) when settling at idle.
+    pub fn trim_idle(&mut self) {
+        let pages = &self.pages;
+        self.slots.retain(|_, s| pages[s.page].shown || pages[s.page].touched);
+        self.reset_empty_pages();
+        if self.pages.is_empty() {
+            self.pages.shrink_to_fit();
+            self.slots.shrink_to_fit();
+            self.starts.shrink_to_fit();
+        }
     }
 
     /// Marks every row for upload (a new texture).
@@ -745,14 +765,15 @@ mod tests {
     #[test]
     fn a_full_atlas_starts_over_pages_that_show_nothing_before_it_grows() {
         let mut atlas = ImageAtlas::default();
-        let old: Vec<Pixels> = (0..4).map(|_| { let p = Pixels::new(); p.set(512, 512, vec![1; 512 * 512 * 4]); p }).collect();
-        for p in &old { atlas.place(p, [512.0; 2]); }
+        let half = IMAGE_ATLAS_SIZE / 2;
+        let old: Vec<Pixels> = (0..4).map(|_| { let p = Pixels::new(); p.set(half, half, vec![1; (half * half * 4) as usize]); p }).collect();
+        for p in &old { atlas.place(p, [half as f32; 2]); }
         atlas.end_frame();
         atlas.end_frame();
         assert_eq!(atlas.pages.len(), 1);
         let new = Pixels::new();
-        new.set(512, 512, vec![2; 512 * 512 * 4]);
-        assert_eq!(atlas.place(&new, [512.0; 2]).unwrap().rect, [0, 0, 512, 512]);
+        new.set(half, half, vec![2; (half * half * 4) as usize]);
+        assert_eq!(atlas.place(&new, [half as f32; 2]).unwrap().rect, [0, 0, half, half]);
         assert_eq!(atlas.pages.len(), 1);
         assert!(!atlas.slots.contains_key(&(old[0].id, 0)), "the page's old images are forgotten");
     }
@@ -762,14 +783,15 @@ mod tests {
     #[test]
     fn a_full_page_shown_last_frame_is_not_started_over_before_its_images_are_drawn() {
         let mut atlas = ImageAtlas::default();
-        let body: Vec<Pixels> = (0..4).map(|i| { let p = Pixels::new(); p.set(512, 512, vec![i; 512 * 512 * 4]); p }).collect();
-        let placed: Vec<_> = body.iter().map(|p| atlas.place(p, [512.0; 2]).unwrap()).collect();
+        let half = IMAGE_ATLAS_SIZE / 2;
+        let body: Vec<Pixels> = (0..4).map(|i| { let p = Pixels::new(); p.set(half, half, vec![i; (half * half * 4) as usize]); p }).collect();
+        let placed: Vec<_> = body.iter().map(|p| atlas.place(p, [half as f32; 2]).unwrap()).collect();
         atlas.end_frame();
         atlas.pages[0].dirty = None;
         let new = Pixels::new();
         new.set(64, 64, vec![9; 64 * 64 * 4]);
         assert_eq!(atlas.place(&new, [64.0; 2]).unwrap().page, 1);
-        assert_eq!(body.iter().map(|p| atlas.place(p, [512.0; 2]).unwrap()).collect::<Vec<_>>(), placed);
+        assert_eq!(body.iter().map(|p| atlas.place(p, [half as f32; 2]).unwrap()).collect::<Vec<_>>(), placed);
         assert_eq!(atlas.pages[0].dirty, None, "the body copies in nothing");
     }
 
@@ -778,15 +800,17 @@ mod tests {
     #[test]
     fn an_image_resized_between_two_draws_keeps_the_first_draws_pixels() {
         let mut atlas = ImageAtlas::default();
+        let half = IMAGE_ATLAS_SIZE / 2;
         let px = Pixels::new();
-        px.set(512, 512, vec![1; 512 * 512 * 4]);
-        let fill: Vec<Pixels> = (0..3).map(|_| { let p = Pixels::new(); p.set(512, 512, vec![2; 512 * 512 * 4]); p }).collect();
-        atlas.place(&px, [512.0; 2]);
-        for p in &fill { atlas.place(p, [512.0; 2]); }
+        px.set(half, half, vec![1; (half * half * 4) as usize]);
+        let fill: Vec<Pixels> = (0..3).map(|_| { let p = Pixels::new(); p.set(half, half, vec![2; (half * half * 4) as usize]); p }).collect();
+        atlas.place(&px, [half as f32; 2]);
+        for p in &fill { atlas.place(p, [half as f32; 2]); }
         atlas.end_frame();
-        let first = atlas.place(&px, [512.0; 2]).unwrap();
-        px.set(600, 600, vec![3; 600 * 600 * 4]);
-        let second = atlas.place(&px, [600.0; 2]).unwrap();
+        let first = atlas.place(&px, [half as f32; 2]).unwrap();
+        let over = IMAGE_ATLAS_SIZE + 88;
+        px.set(over, over, vec![3; (over * over * 4) as usize]);
+        let second = atlas.place(&px, [over as f32; 2]).unwrap();
         assert_ne!(second.page, first.page);
         let [x, y, ..] = first.rect;
         assert_eq!(atlas.pages[first.page].data[((y * IMAGE_ATLAS_SIZE + x) * 4) as usize], 1);
@@ -805,13 +829,13 @@ mod tests {
         assert_ne!(first.page, second.page);
         assert_eq!((atlas.pages[second.page].width, atlas.pages[second.page].height), (2048, 1));
         let full = Pixels::new();
-        full.set(1024, 1024, vec![3; 1024 * 1024 * 4]);
-        let third = atlas.place(&full, [1024.0; 2]).unwrap();
+        full.set(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, vec![3; (IMAGE_ATLAS_SIZE * IMAGE_ATLAS_SIZE * 4) as usize]);
+        let third = atlas.place(&full, [IMAGE_ATLAS_SIZE as f32; 2]).unwrap();
         assert_eq!(third.page, 2);
         atlas.end_frame();
         stream.set(224, 128, vec![4; 224 * 128 * 4]);
         assert_eq!(atlas.place(&stream, [112.0, 64.0]).unwrap(), first);
-        atlas.place(&full, [1024.0; 2]);
+        atlas.place(&full, [IMAGE_ATLAS_SIZE as f32; 2]);
         atlas.end_frame();
         assert_eq!(atlas.pages.len(), 3);
         assert!(atlas.pages[second.page].data.is_empty(), "unused middle standalone page releases storage");
@@ -819,6 +843,23 @@ mod tests {
         atlas.end_frame();
         assert_eq!(atlas.pages.len(), 1, "unused trailing pages release their storage");
         atlas.end_frame();
-        assert_eq!(atlas.pages.len(), 1, "the first page keeps its images");
+        assert_eq!(atlas.pages.len(), 1, "the first page keeps its images for one idle frame");
+        atlas.end_frame();
+        assert_eq!(atlas.pages.len(), 0, "the first page frees storage once untouched across frames");
+    }
+
+    #[test]
+    fn first_page_allocates_lazily_and_compacts_at_idle() {
+        let mut atlas = ImageAtlas::default();
+        assert_eq!(atlas.pages.len(), 0, "no page allocated before first upload");
+        let px = Pixels::new();
+        px.set(32, 32, vec![7; 32 * 32 * 4]);
+        assert!(atlas.place(&px, [32.0; 2]).is_some());
+        assert_eq!(atlas.pages.len(), 1);
+        assert_eq!((atlas.pages[0].width, atlas.pages[0].height), (512, 512));
+        atlas.end_frame();
+        atlas.end_frame();
+        atlas.trim_idle();
+        assert_eq!(atlas.pages.len(), 0);
     }
 }

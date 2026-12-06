@@ -4,12 +4,13 @@ use super::*;
 use std::ops::Range;
 
 // Linear premultiplied intermediates preserve HDR colours and avoid accumulating 8-bit
-// quantization through nested layers. The destination format is applied only at composition.
+// quantization through nested layers (`layer_blur`, `backdrop_blur`, `PlusLighter` >1.0 sums,
+// and `srgb_blend(false)` linear rendering). The destination format is applied only at composition.
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (64 MiB).
-pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
-/// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
-const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (16 MiB).
+pub const DEFAULT_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
+/// What spare layer targets may hold (`Layers::spare`) between animated frames (8 MiB).
+const SPARE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 const MAX_CACHE_DIM: u32 = 4096;
 
@@ -645,6 +646,16 @@ impl Renderer {
 
     pub(super) fn images_changed(&mut self) { self.layers.image_generation += 1; }
 
+    /// Clears cached atlas bind-group arrays on active and retained layer targets so truncated or
+    /// emptied image/glyph pages release their GPU textures immediately instead of being pinned.
+    pub(super) fn invalidate_layer_atlas_bindings(&mut self) {
+        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
+            t.images.clear();
+            t.glyphs.clear();
+            t.image_generation = u64::MAX;
+        }
+    }
+
     /// Makes every target's bind groups again (a new outline texture): the base one here, its
     /// composite and image and glyph pages at the next `prepare_layers`.
     pub(super) fn rebind_layers(&mut self, device: &wgpu::Device) {
@@ -806,5 +817,17 @@ impl Renderer {
             }
         }
         self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn layer_budgets_and_hdr_format_match_contract() {
+        assert_eq!(FORMAT, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(DEFAULT_CACHE_BUDGET, 16 * 1024 * 1024);
+        assert_eq!(SPARE_BYTES, 8 * 1024 * 1024);
     }
 }

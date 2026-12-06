@@ -9,6 +9,10 @@ use super::*;
 /// Backdrop-blurred elements per frame. Elements past this many draw only their fill.
 pub const MAX_BACKDROP_BLURS: usize = 4;
 
+/// Consecutive drawn frames without any backdrop effect or blur before releasing pooled
+/// viewport backdrop textures and the blur pyramid.
+pub(super) const BACKDROP_IDLE_FRAMES: u32 = 4;
+
 /// Pyramid levels below the backdrop, the first at half resolution.
 const MIPS: u32 = 7;
 /// Uniform slot stride: the largest `min_uniform_buffer_offset_alignment` WebGPU allows.
@@ -288,6 +292,16 @@ impl BackdropBlur {
         self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result });
     }
 
+    pub(super) fn has_pyramid(&self) -> bool {
+        self.pyramid.is_some() || !self.first.is_empty()
+    }
+
+    pub(super) fn release_pyramid(&mut self) {
+        self.pyramid = None;
+        self.first.clear();
+        self.records.clear();
+    }
+
     /// Records the pyramid passes for `record`, reading the backdrop of `format`.
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, record: &Record) {
         let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
@@ -335,7 +349,50 @@ impl BackdropBlur {
     }
 }
 
+pub(super) fn any_backdrop_effect(effects: &[(u32, Instance)]) -> bool {
+    effects.iter().any(|(_, i)| i.params[0] != 0.0 || i.params[1] == KIND_BACKDROP_BLUR)
+}
+
 impl Renderer {
+    pub(super) fn has_backdrop_effects(&self) -> bool {
+        any_backdrop_effect(&self.effects)
+    }
+
+    pub(super) fn has_backdrop_resources(&self) -> bool {
+        !self.backdrops.is_empty() || self.backdrop_blur.as_ref().is_some_and(BackdropBlur::has_pyramid)
+    }
+
+    pub(super) fn tick_backdrop_idle(&mut self) {
+        if !self.has_backdrop_resources() {
+            self.backdrop_idle_frames = 0;
+            return;
+        }
+        self.backdrop_idle_frames = self.backdrop_idle_frames.saturating_add(1);
+        if self.backdrop_idle_frames >= BACKDROP_IDLE_FRAMES {
+            self.release_backdrop_resources();
+        }
+    }
+
+    /// Drops pooled viewport backdrop copies and the blur pyramid while keeping compiled pipelines
+    /// so closing a blurred overlay reclaims all GPU texture memory immediately.
+    pub(crate) fn release_backdrop_resources(&mut self) {
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.release_pyramid();
+        }
+        self.backdrops.clear();
+        self.backdrop_idle_frames = 0;
+    }
+
+    /// Releases transient GPU pools when the window settles at rest: spare layer targets, idle
+    /// backdrop/blur textures (when no backdrop effect is active), and free staging chunks.
+    pub(crate) fn release_idle_resources(&mut self) {
+        self.release_spare_layers();
+        if !self.has_backdrop_effects() {
+            self.release_backdrop_resources();
+        }
+        self.trim_idle_uploads();
+    }
+
     pub(super) fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
@@ -439,6 +496,22 @@ impl Renderer {
             pass.draw(0..4, at..at + 1);
         }
         pass.set_scissor(scope, size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_effect_detection_matches_blur_and_effect_backdrop_only() {
+        assert_eq!(BACKDROP_IDLE_FRAMES, 4);
+        let plain = Instance { params: [0.0, KIND_EFFECT, 0.0, 1.0], ..Instance::zeroed() };
+        let effect_bd = Instance { params: [1.0, KIND_EFFECT, 0.0, 1.0], ..Instance::zeroed() };
+        let blur = Instance { params: [12.0, KIND_BACKDROP_BLUR, 0.0, 1.0], ..Instance::zeroed() };
+        assert!(!any_backdrop_effect(&[(0, plain)]));
+        assert!(any_backdrop_effect(&[(0, effect_bd)]));
+        assert!(any_backdrop_effect(&[(0, blur)]));
     }
 }
 

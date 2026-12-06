@@ -14,11 +14,11 @@ use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, place};
 use super::*;
 
 /// Bytes all entries may hold before the least recently painted go.
-const MAX_BYTES: usize = 8 << 20;
+const MAX_BYTES: usize = 2 << 20;
 /// Entries kept at most.
 const MAX_ENTRIES: usize = 4096;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
-const ENTRY_BYTES: usize = 2 << 20;
+const ENTRY_BYTES: usize = 1 << 20;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
@@ -176,6 +176,21 @@ impl GlyphCache {
             }
             if let Some(e) = self.entries.remove(&key) {
                 self.bytes -= e.size();
+            }
+        }
+    }
+
+    /// Drops entries whose layout is gone or unused recently when settling at idle.
+    pub(crate) fn trim_idle(&mut self) {
+        self.spare = None;
+        let before = self.entries.len();
+        self.entries.retain(|_, e| {
+            e.layout.strong_count() > 0 && self.frame.saturating_sub(e.used) <= 1
+        });
+        if self.entries.len() != before {
+            self.bytes = self.entries.values().map(Entry::size).sum();
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
             }
         }
     }

@@ -270,9 +270,8 @@ impl LocalTime {
 }
 
 /// The grain the page tiles over a jelly card, `assets/textures/grain.png`: a 96 px tile drawn
-/// 64 CSS px wide, at the theme's grain strength, as an image in device pixels (Rune has no
-/// tiled backgrounds). It is made once at the size of the largest surface and clipped by each
-/// card, so it never stretches while a card grows.
+/// 64 CSS px wide, at the theme's grain strength, as a compact 64-pt-multiple tile in device pixels
+/// (cards and panels tile it across their clipped surface so it fits inside the image atlas).
 pub fn grain_rgba(width: u32, height: u32, scale: f32, strength: f32) -> Vec<u8> {
     static TILE: OnceLock<(usize, Vec<u8>)> = OnceLock::new();
     let (side, tile) = TILE.get_or_init(|| {

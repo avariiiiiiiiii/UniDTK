@@ -334,9 +334,10 @@ impl<S: 'static> Host<S> {
         #[cfg(feature = "frame-profile")]
         let fp_encoded = fp_start.map(|_| crate::frame::live_log::Stamp::now());
         renderer.submit(&gpu.queue, enc);
-        // The last frame of a motion: nothing will reuse a spare layer target soon. `wgpu`
-        // keeps a texture the submitted frame reads until the GPU is done with it.
-        if !animating { renderer.release_spare_layers(); }
+        // The last frame of a motion: nothing will reuse a spare layer target or transient
+        // staging/backdrop resources soon. `wgpu` keeps resources the submitted frame reads until
+        // the GPU is done with them.
+        if !animating { renderer.release_idle_resources(); }
         #[cfg(feature = "frame-profile")]
         let fp_submitted = fp_start.map(|_| crate::frame::live_log::Stamp::now());
         crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
@@ -346,6 +347,12 @@ impl<S: 'static> Host<S> {
         l.native.materials.present(&rt.materials, rt.env.scale, || gpu.queue.present(frame));
         #[cfg(not(target_os = "macos"))]
         gpu.queue.present(frame);
+        if !animating {
+            rt.text.trim_idle();
+            rt.images.trim_idle();
+            renderer.sync_trimmed_atlases(&gpu.device, &mut rt.text.atlas, &rt.images);
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+        }
         crate::marks::presented();
         crate::render::gpu_events::presented();
         #[cfg(feature = "frame-profile")]

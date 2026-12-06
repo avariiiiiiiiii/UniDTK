@@ -8,6 +8,10 @@ pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded
     Ok(steps.finish())
 }
 
+pub(super) fn single_mip(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
+    Ok(MipSteps::new(width, height, bytes)?.finish())
+}
+
 /// A mip chain under construction: mip 0 at once, then the smaller levels a slice of rows
 /// at a time.
 pub(super) struct MipSteps<'a> {

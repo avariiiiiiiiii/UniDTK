@@ -208,6 +208,24 @@ pub struct Frame<'a> {
     pub head: Box<dyn FnOnce(El) -> El + 'a>,
 }
 
+/// Tiles the shell's 64-pt-aligned grain image across `area` starting at `(ox, oy)` inside a clipped parent.
+pub(crate) fn tile_grain(mut parent: El, grain: &Pixels, grain_size: (f32, f32), (ox, oy): (f32, f32), area: (f32, f32)) -> El {
+    let (gw, gh) = grain_size;
+    if gw <= 0.0 || gh <= 0.0 || area.0 <= 0.0 || area.1 <= 0.0 {
+        return parent;
+    }
+    let mut gy = 0.0;
+    while gy < area.1 {
+        let mut gx = 0.0;
+        while gx < area.0 {
+            parent = parent.child(el().absolute(ox + gx, oy + gy).size(gw, gh).pixels(grain));
+            gx += gw;
+        }
+        gy += gh;
+    }
+    parent
+}
+
 /// The card: an element the size of its box at the box's place, holding the visible window.
 pub fn view(host: &Host, f: Frame<'_>) -> El {
     let theme = f.theme;
@@ -252,7 +270,7 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
             inside = inside.child(wash);
         }
         if theme.glass_grain > 0.0 {
-            inside = inside.child(shift(el().size(f.grain_size.0, f.grain_size.1).pixels(f.grain), 0.0, 0.0));
+            inside = tile_grain(inside, f.grain, f.grain_size, (-window.x, -window.y), (f.frame.w, f.frame.h));
         }
     }
     if let Some(content) = f.content {

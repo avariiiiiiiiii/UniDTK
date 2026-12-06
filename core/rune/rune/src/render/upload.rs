@@ -256,7 +256,8 @@ impl Renderer {
         let has_layers = self.uploads.has_layers;
         self.prepare_layers(device, queue, if has_layers { instances } else { &[] }, viewport);
         self.sync_resident_caches(&mut atlas.resident_caches);
-        if self.effects.iter().any(|(_, i)| i.params[0] != 0.0 || i.params[1] == KIND_BACKDROP_BLUR) {
+        if self.has_backdrop_effects() {
+            self.backdrop_idle_frames = 0;
             self.ensure_backdrop(device, self.format, viewport);
             for index in 0..self.extra.len() {
                 self.ensure_backdrop(device, self.extra[index].0, viewport);
@@ -264,6 +265,8 @@ impl Renderer {
             if self.layers.targets.iter().any(Option::is_some) {
                 self.ensure_backdrop(device, layers::FORMAT, viewport);
             }
+        } else {
+            self.tick_backdrop_idle();
         }
         self.prepare_backdrop_blur(device, queue, viewport);
     }
@@ -391,6 +394,42 @@ impl Renderer {
         let offset = (span.start * std::mem::size_of::<Instance>()) as u64;
         staging.write_buffer(buffer, offset, bytemuck::cast_slice(&instances[span]));
         rebatch
+    }
+
+    pub(super) fn trim_idle_uploads(&mut self) {
+        if let Some(s) = &self.uploads.staging { s.trim_idle(); }
+        if let Some(s) = &self.uploads.frame_writes { s.trim_idle(); }
+    }
+
+    /// Drops GPU textures and layer bind-group references whose CPU atlas pages or outline rows
+    /// were freed by `trim_idle()` so `device.poll(Poll)` reclaims D3D12 committed memory at rest.
+    pub(crate) fn sync_trimmed_atlases(&mut self, device: &wgpu::Device, atlas: &mut Atlas, images: &ImageAtlas) {
+        let mut changed = false;
+        if self.atlas_pages.len() > atlas.pages.len() {
+            self.atlas_pages.truncate(atlas.pages.len());
+            self.atlas_pages.shrink_to_fit();
+            changed = true;
+        }
+        if self.images.len() > images.pages.len() {
+            self.images.truncate(images.pages.len());
+            if self.images.is_empty() {
+                self.images.shrink_to_fit();
+            }
+            changed = true;
+        }
+        for (index, page) in images.pages.iter().enumerate() {
+            if page.data.is_empty() && self.images[index].take().is_some() {
+                changed = true;
+            }
+        }
+        if self.shrink_outlines_idle(device, &mut atlas.outlines) {
+            changed = true;
+        }
+        if changed {
+            self.uploads.batched = false;
+            self.images_changed();
+            self.invalidate_layer_atlas_bindings();
+        }
     }
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what

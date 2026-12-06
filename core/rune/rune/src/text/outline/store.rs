@@ -148,6 +148,17 @@ impl OutlineStore {
     /// Whether any glyph has been drawn from its outline.
     pub(crate) fn has_records(&self) -> bool { self.used > 1 }
 
+    /// Shrinks an idle outline buffer back to the initial 16 KiB slice when no records live.
+    pub(crate) fn trim_idle(&mut self) {
+        if !self.has_records() && self.texels.len() > 1024 {
+            self.texels.truncate(1024);
+            self.texels.shrink_to(1024);
+            self.glyphs.clear();
+            self.hints.clear();
+            self.dirty = None;
+        }
+    }
+
     pub(crate) fn support(&self) -> Support { self.support }
 
     pub(crate) fn set_support(&mut self, support: Support) {

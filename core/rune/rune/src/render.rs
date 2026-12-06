@@ -827,6 +827,8 @@ pub struct Renderer {
     backdrops: Vec<Backdrop>,
     /// Pipelines and pyramid for backdrop blur records, built on the first one.
     backdrop_blur: Option<backdrop_blur::BackdropBlur>,
+    /// Drawn frames since the last backdrop-effect or `KIND_BACKDROP_BLUR` frame.
+    backdrop_idle_frames: u32,
     /// Which lazily built pipelines the device took (`breaker`).
     breakers: breaker::Breakers,
     uploads: upload::Uploads,

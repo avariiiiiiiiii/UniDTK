@@ -4,7 +4,7 @@
 use super::*;
 use super::atlas_fill::Residency;
 
-pub const ATLAS_SIZE: u32 = 2048;
+pub const ATLAS_SIZE: u32 = 1024;
 
 /// Looked up for every glyph of every frame, so hashed with Fx rather than SipHash.
 pub(super) type GlyphMap<V> = HashMap<GlyphKey, V, std::hash::BuildHasherDefault<rune_motion::Fx>>;
@@ -44,12 +44,12 @@ pub(super) struct AtlasGlyph {
     pub(super) lcd: bool,
 }
 
-/// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
-pub(super) const MAX_STEADY_PAGES: usize = 2;
+/// Steady-state shelf page (single 1 MiB page when live texels fit).
+pub(super) const MAX_STEADY_PAGES: usize = 1;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
 pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
-pub(super) const COLOR_GLYPH_BUDGET: usize = 16 * 1024 * 1024;
+pub(super) const COLOR_GLYPH_BUDGET: usize = 4 * 1024 * 1024;
 
 /// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
 /// and has not been asked for anything since.
@@ -227,7 +227,7 @@ impl Atlas {
         self.outlines.invalidate();
     }
 
-    /// Number of allocated 2048×2048 shelf pages (at least 1).
+    /// Number of allocated 1024×1024 shelf pages (at least 1).
     pub fn page_count(&self) -> usize {
         1 + self.pages.len()
     }
@@ -342,6 +342,20 @@ impl Atlas {
         }
     }
 
+    /// Drops trailing overflow pages left untouched once the window settles.
+    pub(super) fn trim_idle(&mut self) {
+        while self.page_count() > MAX_STEADY_PAGES {
+            let last = self.page_count() - 1;
+            if self.shelf(last).used != Use::Idle {
+                break;
+            }
+            self.evict_page(last);
+            self.pages.pop();
+        }
+        self.fills.truncate(self.page_count());
+        self.fills.shrink_to_fit();
+    }
+
     pub(super) fn alloc(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         if w == 0 || h == 0 || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
             return None;
@@ -405,7 +419,7 @@ impl Atlas {
             (&mut p.data, &mut p.dirty)
         };
         // Zero the 1px border around `[ax..ax+w, ay..ay+h]` so bilinear filtering never samples
-        // stale texels from a previous generation without zeroing the whole 4 MB page on reset.
+        // stale texels from a previous generation without zeroing the whole 1 MB page on reset.
         let x0 = (ax - 1) as usize;
         let x1 = (ax + w + 1) as usize;
         let top_row = (ay - 1) as usize * ATLAS_SIZE as usize;

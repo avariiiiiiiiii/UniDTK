@@ -30,8 +30,8 @@ pub fn set_direct(direct: Direct) {
 /// The size of a new chunk; a larger write gets a chunk sized to its next power of two.
 const CHUNK: u64 = 128 * 1024;
 /// Returned chunks kept for reuse, by count and in bytes; larger chunks are freed on return.
-const KEEP_CHUNKS: usize = 8;
-const KEEP_BYTES: u64 = 4 << 20;
+const KEEP_CHUNKS: usize = 2;
+const KEEP_BYTES: u64 = 1 << 20;
 const KEEP_CHUNK_MAX: u64 = 1 << 20;
 /// Staged bytes past which a write first submits what is pending, so a caller that never
 /// flushes can't grow the chunks without bound.
@@ -216,6 +216,13 @@ impl Staging {
     pub fn stats(&self) -> Stats {
         self.lock().stats
     }
+
+    /// Drops returned free chunks kept for reuse when the caller settles at rest.
+    pub fn trim_idle(&self) {
+        let mut s = self.lock();
+        s.receive();
+        s.free.clear();
+    }
 }
 
 impl Inner {
@@ -305,5 +312,17 @@ impl Inner {
         self.encode(&mut encoder, staging);
         self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_staging_retention_and_burst_limits_are_bounded() {
+        assert_eq!(KEEP_CHUNKS, 2);
+        assert_eq!(KEEP_BYTES, 1 << 20);
+        assert_eq!(MAX_PENDING, 16 << 20);
     }
 }

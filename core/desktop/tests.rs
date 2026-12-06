@@ -769,3 +769,84 @@ fn a_host_field_draws_its_text_in_the_ink_it_is_given() {
     let field = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).expect("the field is in the tree");
     assert_eq!(field.text_color, Some(ink), "the field's text is drawn in its ink, not white");
 }
+
+#[test]
+fn text_atlas_is_1024_and_trims_idle_without_growing_steady_pages() {
+    assert_eq!(rune::text::ATLAS_SIZE, 1024);
+    let mut rt = rune::Runtime::new(
+        (),
+        |_, _| rune::el().size(300.0, 80.0).child(rune::el::text("UniDTK atlas steady check")),
+        (300.0, 80.0),
+        rune::Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.text.atlas.page_count(), 1);
+    rt.text.trim_idle();
+    assert_eq!(rt.text.atlas.page_count(), 1);
+}
+
+#[test]
+fn image_atlas_allocates_lazily_and_frees_page_zero_when_idle() {
+    let px = rune::Pixels::new();
+    px.set(32, 32, vec![9; 32 * 32 * 4]);
+    let mut rt = rune::Runtime::new(
+        Some(px),
+        |state: &Option<rune::Pixels>, _| {
+            if let Some(p) = state {
+                rune::el().size(64.0, 64.0).child(rune::el().size(32.0, 32.0).pixels(p))
+            } else {
+                rune::el().size(64.0, 64.0)
+            }
+        },
+        (64.0, 64.0),
+        rune::Env::default(),
+    );
+    assert_eq!(rt.images.pages.len(), 0, "Page 0 must allocate lazily");
+    rt.frame(0.0);
+    assert_eq!(rt.images.pages.len(), 1);
+    assert_eq!((rt.images.pages[0].width, rt.images.pages[0].height), (512, 512));
+    rt.update(|state, tx| {
+        *state = None;
+        tx.instant();
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.elements().len(), 1, "child pixels element must be unmounted");
+    rt.frame(0.032);
+    rt.images.trim_idle();
+    assert_eq!(rt.images.pages.len(), 0, "Page 0 must free when all slots expire");
+}
+
+#[test]
+fn image_cache_file_downscales_rasters_without_upscaling_and_trims_idle() {
+    let dir = std::env::temp_dir().join(format!("unidtk-img-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_png = |name: &str, w: u32, h: u32| {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut enc = png::Encoder::new(file, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&vec![128; (w * h * 4) as usize]).unwrap();
+        path
+    };
+    let large = write_png("large.png", 120, 60);
+    let small = write_png("small.png", 16, 8);
+
+    let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+    let down = cache.file(&large, 20.0, 1.5);
+    let same = cache.file(&small, 64.0, 1.5);
+    assert_eq!(down.wait(), Ok([60, 30]));
+    assert_eq!(same.wait(), Ok([16, 8]));
+    assert!(cache.cached_bytes() > 0);
+    drop((down, same));
+    for _ in 0..200 {
+        cache.trim_idle();
+        if cache.cached_bytes() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(cache.cached_bytes(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

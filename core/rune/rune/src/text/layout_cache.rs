@@ -42,7 +42,7 @@ const LAYOUT_BASE: usize = 2048;
 /// Heap bytes of layouts kept after the commits that used them, so a view shown again after a
 /// while (a list returned to from a grid someone browsed) doesn't reshape: about 1,100 short
 /// labels or 48 KB of paragraphs.
-pub(super) const STALE_BYTES: usize = 3 << 20;
+pub(super) const STALE_BYTES: usize = 1 << 20;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows [`STALE_BYTES`],
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -95,6 +95,17 @@ impl TextSystem {
         evict(&mut self.elisions, g);
         evict(&mut self.runs, g);
         self.generation = g.wrapping_add(1);
+    }
+
+    /// Drops stale cached layouts/elisions/runs not used in the latest commit or paint.
+    pub(crate) fn trim_layouts_idle(&mut self) {
+        let g = self.generation;
+        self.superseded.clear();
+        self.layouts.retain(|_, e| g.wrapping_sub(e.used) <= 1);
+        let layouts = &self.layouts;
+        self.shapes.retain(|_, key| layouts.contains_key(key));
+        self.elisions.retain(|_, e| g.wrapping_sub(e.used) <= 1);
+        self.runs.retain(|_, e| g.wrapping_sub(e.used) <= 1);
     }
 
     #[inline]
