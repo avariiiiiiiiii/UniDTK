@@ -475,11 +475,16 @@ fn family(theme: &Theme) -> Family {
 fn strip(v: &View<'_>, model: &Rc<std::cell::RefCell<Model>>) -> El {
     let tile = v.tile;
     let model = model.borrow();
-    let mut bar = col().absolute(tile.x, tile.y).size(tile.w, tile.h).gap(8.0).padding(6.0).items_center();
-    let avatar = (tile.w - 12.0).min(46.0);
+    let pad = 6.0;
+    let gap = 8.0;
+    let avatar = (tile.w - pad * 2.0).clamp(20.0, 46.0);
+    let step = avatar + gap;
+    // As many avatars as the dock's height holds, not a fixed handful.
+    let fit = (((tile.h - pad * 2.0 + gap) / step).floor() as usize).max(1);
+    let mut bar = col().absolute(tile.x, tile.y).size(tile.w, tile.h).gap(gap).padding(pad).items_center();
     let mut shown = 0;
-    for chat in model.chats.iter().filter(|chat| !chat.muted || chat.unread > 0).take(6) {
-        bar = bar.child(avatar_el(v, chat, avatar));
+    for chat in model.chats.iter().take(fit) {
+        bar = bar.child(strip_avatar(v, chat, avatar));
         shown += 1;
     }
     if shown == 0 {
@@ -490,6 +495,29 @@ fn strip(v: &View<'_>, model: &Rc<std::cell::RefCell<Model>>) -> El {
         );
     }
     bar
+}
+
+/// A strip avatar with its unread badge: the count in the accent colour, a muted chat dimmed
+/// and its badge in the ink instead.
+fn strip_avatar(v: &View<'_>, chat: &Chat, side: f32) -> El {
+    let mut holder = el().size(side, side);
+    if chat.muted {
+        holder = holder.opacity(0.62);
+    }
+    holder = holder.child(avatar_el(v, chat, side));
+    if chat.unread > 0 {
+        let label = if chat.unread > 99 { "99+".to_string() } else { chat.unread.to_string() };
+        let ink = if chat.muted { v.ink } else { v.theme.on_accent };
+        holder = holder
+            .label(format!("{}, непрочитанных: {}", chat.title, chat.unread))
+            .child(
+                el().absolute(side - 13.0, 0.0).min_w(15.0).h(15.0).px(3.0).radius(7.5)
+                    .items_center().justify_center()
+                    .fill(if chat.muted { v.ink.alpha(0.8) } else { v.theme.accent })
+                    .child(text(label).font(TextStyle::new(9.5, 700.0).family(family(v.theme))).color(ink).single_line()),
+            );
+    }
+    holder
 }
 
 fn avatar_el(v: &View<'_>, chat: &Chat, side: f32) -> El {
