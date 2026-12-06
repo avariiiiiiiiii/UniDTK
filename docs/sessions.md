@@ -3,7 +3,7 @@ title: UniDTK Sessions Journal (Engineering Session Log)
 type: journal
 project: unidtk
 version: "0.1.0"
-updated_at: "2026-12-04"
+updated_at: "2026-12-06"
 status: active
 format: "Chronological MOC / GitHub Markdown"
 ---
@@ -20,6 +20,7 @@ format: "Chronological MOC / GitHub Markdown"
 
 | Session | Date | Git Commit | Key task / Subsystem | Main affected files |
 | :---: | :---: | :---: | :--- | :--- |
+| **165** | 2026-12-06 | `84cd18e`, `610185c`, `6f3dcc7`, `77ba8d3`, `374dfb5`, `1b57405`, `3808e47` | MP3 live recordings fill any past interval from the YouTube DVR window (offset stepper), compact queue cards with the failure reason and the download log on every status, green Done, auto-sync no longer aborts on one broken card or on non-UTF-8 yt-dlp output | [sync](../modules/mp3-player/rust/sync/sync.rs), [live capture](../modules/mp3-player/rust/sync/live_capture.rs), [queue](../modules/mp3-player/native/sync_queue.rs), [commands](../modules/mp3-player/rust/commands.rs), [guide](modules/mp3-player.md) |
 | **164** | 2026-12-06 | `2f755fa`, `c552b27` | Native Telegram Stage 1: real chat list from `telegram_chats` (avatars/initials, unread, muted), thread from `telegram_messages` with stick-to-bottom and live `telegram-message-*` events, composer with Enter-to-send, in-card status/settings view, connection banner, TDLib entities → Rune spans/links/strikes, wheel/escape/outside; `telegram_messages` array-or-wrapped parsing fix | [native telegram](../modules/telegram/native/lib.rs), [model](../modules/telegram/native/model.rs), [rich text](../modules/telegram/native/rich.rs) |
 | **163** | 2026-12-04 | `0469aee` | Native Telegram half, Stage 0 foundations: `unidtk-native-telegram` dock strip registered; sideways `SurfaceAnchor` panel geometry; wheel into an open container surface (`Widget::surface_wheel`); `LongWork` per-instance tokens + panic guard + `CommandSpec::parallel`; Telegram long/parallel reads; `ensure_started` load guard; managed-proxy start under one lock; `save_config` writes redb; `pick_file`/`open_path`; `.tgs` no longer sniffed as SVGZ | [native telegram](../modules/telegram/native/lib.rs), [widget contract](../core/desktop/widget.rs), [card](../core/desktop/card.rs), [shell](../core/desktop/shell.rs), [commands](../core/api/src/commands.rs), [ws](../core/kernel/ws.rs), [ipc](../core/kernel/ipc.rs), [command inventory](../core/kernel/command_inventory.rs), [kernel main](../core/kernel/main.rs), [telegram backend](../modules/telegram/rust/telegram.rs), [rune image](../core/rune/rune/src/image.rs), [metadata](../modules/telegram/metadata.json), [installer](../toolchain/windows/installer.nsi), [ipc reference](reference/ipc.md), [modules reference](reference/modules.md), [shell reference](reference/shell.md) |
 | **162** | 2026-12-04 | `40deca8` | Complete Tauri v2 & legacy WebView2 removal (retaining only `modules/{telegram,explorer}/ui/`) + cold-boot startup & GPU acceleration: pure Win32 kernel (`kernel_app.rs`, native tray, COM file dialog, Win32 geo consent), standalone `makensis` installer (`toolchain/windows/installer.nsi`), async t=0 `unidtk-desktop` prewarm & async `unidtk_logs.redb`, flush-first shutdown + graceful `WM_CLOSE` stop, vendored `wgpu-hal` 30.0.1 (direct DXGI `expose_adapter` + lazy FXC), DX12-only Windows `wgpu`, `rune::warm_gpu_default()`, fast `host-inspector.<pid>.json` + stale-PID cleanup, Wave-1 `UniDTK` logon task + `UniDTKPrewarm` boot cache warmer (`udtk prewarm`), Defender exclusion, and 15 s cold-boot VPN TUN wait | [kernel_app](../core/kernel/kernel_app.rs), [kernel main](../core/kernel/main.rs), [host_supervisor](../core/kernel/host_supervisor.rs), [async_runtime](../core/api/src/async_runtime.rs), [wgpu-hal](../core/rune/vendor/wgpu-hal/src/dx12/instance.rs), [desktop host](../core/desktop/host.rs), [inspector](../core/desktop/inspector.rs), [VPN](../modules/vpn/rust/vpn.rs), [installer](../toolchain/windows/installer.nsi), [CLI](../opt/cli/main.rs), [tasks](../scheduler-tasks/UniDTKPrewarmTask.xml) |
@@ -6199,3 +6200,29 @@ Kept `r[shell.widget-contract]` (the widget owns its model in `Rc<RefCell<..>>`,
 ### 164.5 Verification and metrics
 
 `udtk doctor -check` clean for the crate; `cargo test --release -p unidtk-native-telegram` **3 passed** (UTF-16→UTF-8 offsets, entity spans/links/strikes, bare-URL and script-scheme rules). Live on the installed build: `udtk doctor -ping` `ALL CHECKS PASSED` (IPC **3 ms**, host attached+ready); `udtk gui click:widget:telegram --force` opened the 560 x 590 panel; `udtk gui tree` shows `telegram-header`, `telegram-chat-scroll`, real chat rows (`telegram-chat:-1004443449806`, `telegram-chat:7089331075`) with `qbc` and `Авари @`, and a click on `telegram-chat:-1004443449806` opened `telegram-thread-scroll` + `telegram-composer-row`; `udtk logs --source frontend` `[]`. The workspace build was blocked at commit time by an unrelated, in-progress edit to `core/kernel/logging.rs` (`dropped_count` missing) from another workstream; the Telegram crate itself compiles and its tests pass. Code commits `2f755fa` (Stage 1) and `c552b27` (array-shape fix + tests).
+
+
+---
+
+## 165. Session 2026-12-06 - MP3 live recordings of any past interval, honest queue cards
+
+### 165.1 Context and symptoms
+
+The player recorded a live broadcast only from the moment the button was pressed: a ten-hour-old stream needed ten hours of wall time to capture an hour of it, and the user asked why the player "downloads broadcasts literally in real time". The queue also showed download logs only for failures, painted a finished playlist with the accent colour (which reads as a failure in both presets), and the auto-sync pass had silently skipped two playlists for a day.
+
+### 165.2 Root cause
+
+Four separate defects. (1) `record_live` captured only the live edge; the DVR manifest's `/sq/<number>` addressing was never used, although the server keeps the past (measured: segments 19 hours old are served and decoded, 20 hours back fail). (2) `start_stale` propagated the first `start_playlist` failure with `?`, aborting the whole pass and skipping every later playlist. (3) `BufReader::lines()` aborts a yt-dlp stream on one byte that is not valid UTF-8, and the console-codepage titles of some playlists carry such bytes: the run ended `partial` with `downloaded=0` and the playlist was never marked synced. (4) The queue kept `message` only for partial/error, and a `Done` status fell into the accent branch.
+
+### 165.3 Architecture decision
+
+The recording window is a `RecordInterval { length, ends_ago }`. Phase 1 fills the window from DVR history (bounded by `DVR_MAX_SEGMENTS`, parallel downloads behind a semaphore with per-fetch and overall timeouts), phase 2 captures the live edge only when the window ends now, phase 3 concatenates both parts with one copy remux. `dvr_window_end` moves the newest sequence back by the offset and clamps it so a deep offset keeps the plan inside the stored history. The queue exposes a **назад** stepper (30-minute steps) beside the length stepper; `record_ends_ago` travels in the task snapshot, clamped to 24 h. The queue reads the sync message for every status, shows the mapped failure reason in the card, paints `Done` with `status_ok`, and keeps the running track and the log on one info line in a 58 px card. `start_stale` logs and continues past a broken card. yt-dlp's stdout and stderr are read as raw byte lines (`ByteLines`) and decoded lossily, so the cost of a bad byte is one title's spelling, not the playlist. Rules kept: `r[ipc.socket-read-only]`, `r[storage.redb-only]`, `r[storage.no-raw-db]`, `r[modules.vertical-slice]`, `r[shell.redraw-on-change]`, `r[theme.contrast]`, `r[theme.module-contracts]`, `r[kernel.no-blocking-main-thread]`.
+
+### 165.4 Changed files
+
+[sync](../modules/mp3-player/rust/sync/sync.rs), [live capture](../modules/mp3-player/rust/sync/live_capture.rs), [commands](../modules/mp3-player/rust/commands.rs), [native queue](../modules/mp3-player/native/sync_queue.rs), [MP3 guide](modules/mp3-player.md), and [this journal](sessions.md).
+
+### 165.5 Verification and metrics
+
+`cargo test --release`: `unidtk-mod-mp3-player` **91 passed / 1 ignored**, `unidtk-native-mp3-player` **32 passed**. The opt-in live test recorded the real broadcast twice: 12 s of the live edge (46 s wall time) and 65 s shaped entirely from DVR history (13 segments fetched in 2 s, 44 s wall time end to end, faster than real time). Live sync after the fix: both previously stuck playlists ended `done, synced=true` (`4ПП` downloaded 2, `пжк` downloaded 5) and the library grew from 652 to 658 tracks; the shared track of the two cards (`LHUk35ITs-8`, "An alle Krieger!") is present on disk (3.6 MB). The remaining five missing entries answer `UNPLAYABLE / Video unavailable` to every yt-dlp client and are skipped as unavailable at the source, not failed locally. Installed build: `udtk build -j 4`, `doctor -quick` `ALL CHECKS PASSED`, `udtk logs --level ERROR` empty.
+
