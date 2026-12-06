@@ -500,7 +500,15 @@ fn strip(v: &View<'_>, model: &Rc<std::cell::RefCell<Model>>) -> El {
 /// A strip avatar with its unread badge: the count in the accent colour, a muted chat dimmed
 /// and its badge in the ink instead.
 fn strip_avatar(v: &View<'_>, chat: &Chat, side: f32) -> El {
-    let mut holder = el().size(side, side);
+    // The strip is the collapsed panel: a press on an avatar opens that chat, not the last one.
+    let id = chat.id.clone();
+    let title = chat.title.clone();
+    let mut holder = el().key(format!("telegram-strip:{}", chat.id)).size(side, side).radius(side / 2.0)
+        .hover_fill(v.ink.alpha(0.10)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .on_press_tx(v.on::<Telegram>(move |t, act| {
+            t.open_chat(id.clone(), title.clone(), act);
+            act.open();
+        }));
     if chat.muted {
         holder = holder.opacity(0.62);
     }
