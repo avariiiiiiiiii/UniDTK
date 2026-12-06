@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+pub const MAX_MESSAGES: usize = 500;
+
 /// One reaction on a message: the emoji (or a custom emoji's id path) and its count.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reaction {
@@ -93,21 +95,11 @@ pub struct Model {
     pub menu_for: Option<String>,
     /// The pinned message of the open chat.
     pub pinned: Option<Message>,
-    /// The visible search query of the chat list.
-    pub query: String,
     /// Bumped by every fetch answer, so the rows re-key and the view redraws.
     pub revision: u64,
 }
 
 impl Model {
-    pub fn chat(&self, id: &str) -> Option<&Chat> {
-        self.chats.iter().find(|chat| chat.id == id)
-    }
-
-    pub fn open_chat(&self) -> Option<&Chat> {
-        self.open_chat.as_deref().and_then(|id| self.chat(id))
-    }
-
     pub fn take_chats(&mut self, value: &Value) {
         self.chats = value
             .as_array()
@@ -125,6 +117,10 @@ impl Model {
         self.messages = list
             .map(|list| list.iter().filter_map(message_of).collect())
             .unwrap_or_default();
+        if self.messages.len() > MAX_MESSAGES {
+            let excess = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..excess);
+        }
         self.revision += 1;
         self.loading_messages = false;
         self.error = None;
@@ -143,14 +139,41 @@ impl Model {
         self.revision += 1;
     }
 
-    /// Appends one message to the open thread, ignoring a duplicate id.
+    /// Appends one message to the open thread, updating an existing id in place and
+    /// retaining at most [`MAX_MESSAGES`] newest messages (thread order is oldest-first).
     pub fn push_message(&mut self, value: &Value) {
         let Some(message) = message_of(value) else { return };
-        if message.id.is_empty() || self.messages.iter().any(|m| m.id == message.id) {
+        if message.id.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.messages.iter_mut().find(|m| m.id == message.id) {
+            *slot = message;
+            self.revision += 1;
             return;
         }
         self.messages.push(message);
+        if self.messages.len() > MAX_MESSAGES {
+            let excess = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..excess);
+        }
         self.revision += 1;
+    }
+
+    /// Clears the active thread and returns freed heap capacity to the allocator.
+    pub fn clear_chat(&mut self) {
+        self.open_chat = None;
+        self.open_title.clear();
+        self.open_title.shrink_to_fit();
+        self.messages.clear();
+        self.messages.shrink_to_fit();
+        self.draft.clear();
+        self.draft.shrink_to_fit();
+        self.loading_messages = false;
+        self.show_settings = false;
+        self.reply_to = None;
+        self.editing = None;
+        self.menu_for = None;
+        self.pinned = None;
     }
 
     /// Removes one message by id from the open thread.
@@ -289,5 +312,54 @@ mod tests {
         let chat = chat_of(&json!({ "id": "1", "title": "A", "initials": "A", "unread": 2, "muted": true })).unwrap();
         assert_eq!(chat.unread, 2);
         assert!(chat.muted);
+    }
+
+    #[test]
+    fn push_message_caps_at_max_messages_retaining_newest_and_updates_in_place() {
+        let mut model = Model::default();
+        for i in 1..=(MAX_MESSAGES + 12) {
+            model.push_message(&json!({ "id": i.to_string(), "from": "me", "text": format!("msg {i}") }));
+        }
+        assert_eq!(model.messages.len(), MAX_MESSAGES);
+        assert_eq!(model.messages.first().map(|m| m.id.as_str()), Some("13"));
+        assert_eq!(model.messages.last().map(|m| m.id.as_str()), Some("512"));
+
+        // Pushing an existing id updates in place without evicting the oldest or duplicating.
+        let rev_before = model.revision;
+        model.push_message(&json!({ "id": "20", "from": "me", "text": "edited 20" }));
+        assert_eq!(model.messages.len(), MAX_MESSAGES);
+        assert_eq!(model.messages.first().map(|m| m.id.as_str()), Some("13"));
+        assert_eq!(model.message("20").map(|m| m.text.as_str()), Some("edited 20"));
+        assert_eq!(model.revision, rev_before + 1);
+    }
+
+    #[test]
+    fn clear_chat_frees_thread_and_drops_vec_capacity() {
+        let mut model = Model::default();
+        model.open_chat = Some("chat-1".into());
+        model.open_title = "Chat One".into();
+        for i in 0..50 {
+            model.push_message(&json!({ "id": i.to_string(), "from": "other", "text": "hello" }));
+        }
+        model.pinned = message_of(&json!({ "id": "99", "from": "other", "text": "pin" }));
+        model.reply_to = Some("1".into());
+        model.editing = Some("2".into());
+        model.menu_for = Some("3".into());
+        model.show_settings = true;
+        model.draft = "unsent".into();
+
+        model.clear_chat();
+        assert!(model.open_chat.is_none());
+        assert!(model.open_title.is_empty());
+        assert_eq!(model.open_title.capacity(), 0);
+        assert!(model.messages.is_empty());
+        assert_eq!(model.messages.capacity(), 0);
+        assert!(model.draft.is_empty());
+        assert_eq!(model.draft.capacity(), 0);
+        assert!(model.pinned.is_none());
+        assert!(model.reply_to.is_none());
+        assert!(model.editing.is_none());
+        assert!(model.menu_for.is_none());
+        assert!(!model.show_settings);
     }
 }

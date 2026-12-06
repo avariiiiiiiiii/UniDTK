@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use unidtk_shell::theme::Theme;
 use unidtk_shell::widget::{Act, Init, Surface, SurfaceAnchor, SurfaceSize, View, Widget, WidgetType};
 
-use model::{Chat, Message, Model, Reaction};
+use model::{Chat, Message, Model, Reaction, MAX_MESSAGES};
 
 pub static WIDGET: WidgetType = WidgetType {
     id: "telegram",
@@ -45,7 +45,6 @@ fn make(_: &Init<'_>) -> Box<dyn Widget> {
 const READ_WAIT: Duration = Duration::from_secs(12);
 const SEND_WAIT: Duration = Duration::from_secs(15);
 const MAX_CHATS: usize = 120;
-const MAX_MESSAGES: usize = 500;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "🔥", "😂", "😮", "🙏"];
 
 #[derive(Default)]
@@ -61,6 +60,12 @@ struct Telegram {
     sending: bool,
     /// A message action is in flight; the menu hides until it answers.
     busy: bool,
+    /// True while the panel body is visible (`v.open || v.progress > 0.0`).
+    panel_rendered: Cell<bool>,
+    /// Deferred thread clear while the exit morph shrinks the panel down to its strip.
+    pending_close: Cell<bool>,
+    /// Deferred composer clear once `pending_close` flushes inside `content(&self)`.
+    clear_draft_pending: Cell<bool>,
 }
 
 impl Telegram {
@@ -100,11 +105,18 @@ impl Telegram {
 
     fn open_chat(&mut self, id: String, title: String, act: &mut Act<'_>) {
         let request = self.next_request();
+        self.pending_close.set(false);
+        let switched_chat = self.model.borrow().open_chat.as_deref() != Some(id.as_str());
+        if self.clear_draft_pending.replace(false) || switched_chat {
+            self.draft.replace_text("");
+        }
+        self.thread_offset.set(0.0);
         {
             let mut model = self.model.borrow_mut();
             model.open_chat = Some(id.clone());
             model.open_title = title;
             model.messages.clear();
+            model.draft.clear();
             model.loading_messages = true;
             model.show_settings = false;
             model.error = None;
@@ -195,15 +207,42 @@ impl Telegram {
 
     fn close_chat(&mut self) {
         self.view_request += 1;
-        let mut model = self.model.borrow_mut();
-        model.open_chat = None;
-        model.open_title.clear();
-        model.messages.clear();
-        model.loading_messages = false;
-        model.reply_to = None;
-        model.editing = None;
-        model.menu_for = None;
-        model.pinned = None;
+        self.pending_close.set(false);
+        self.clear_draft_pending.set(false);
+        self.draft.replace_text("");
+        self.thread_offset.set(0.0);
+        self.model.borrow_mut().clear_chat();
+    }
+
+    /// Flushes a deferred panel close once the closing morph has settled (`!open && progress == 0`),
+    /// avoiding a snap back to the chat list while the card shrinks.
+    fn flush_close_if_settled(&self, open: bool, progress: f32) -> bool {
+        let showing = open || progress > 0.0;
+        self.panel_rendered.set(showing);
+        if !showing && self.pending_close.replace(false) {
+            self.thread_offset.set(0.0);
+            self.model.borrow_mut().clear_chat();
+        }
+        showing
+    }
+
+    fn set_shown(&mut self, visible: bool) {
+        if visible {
+            self.pending_close.set(false);
+            if self.clear_draft_pending.replace(false) {
+                self.draft.replace_text("");
+            }
+            return;
+        }
+        if self.panel_rendered.get() {
+            // Defer clearing until the exit morph finishes so the closing frame keeps the
+            // open thread instead of flashing the chat list.
+            self.view_request += 1;
+            self.pending_close.set(true);
+            self.clear_draft_pending.set(!self.draft.text.is_empty());
+        } else {
+            self.close_chat();
+        }
     }
 
     fn show_settings(&mut self) {
@@ -301,12 +340,16 @@ impl Widget for Telegram {
     fn content(&self, v: &View<'_>) -> Option<El> {
         let tile = v.tile;
         let mut out = el().absolute(0.0, 0.0).size(v.frame.w, v.frame.h);
-        if v.open || v.progress > 0.0 {
+        if self.flush_close_if_settled(v.open, v.progress) {
             out = out.child(panel(v, self));
         }
         out = out.child(strip(v, &self.model));
         let _ = tile;
         Some(out)
+    }
+
+    fn shown(&mut self, visible: bool, _act: &mut Act<'_>) {
+        self.set_shown(visible);
     }
 
     fn surface(&self, _v: &View<'_>) -> Option<Surface> {
@@ -344,7 +387,7 @@ impl Widget for Telegram {
             }
             "telegram-message-new" => {
                 let chat_id = payload["chatId"].as_str().unwrap_or_default();
-                if self.model.borrow().open_chat.as_deref() == Some(chat_id) {
+                if !self.pending_close.get() && self.model.borrow().open_chat.as_deref() == Some(chat_id) {
                     self.model.borrow_mut().push_message(&payload["message"]);
                     act.tx.scroll_to_bottom_instant("telegram-thread-scroll");
                     act.redraw();
@@ -414,10 +457,19 @@ impl Widget for Telegram {
     }
 
     fn wake(&self, _now: &unidtk_shell::widget::LocalTime) -> Option<f64> {
-        self.chats_dirty.then_some(0.4)
+        if self.chats_dirty {
+            return Some(0.4);
+        }
+        if !self.panel_rendered.get() && self.clear_draft_pending.get() {
+            return Some(0.05);
+        }
+        None
     }
 
     fn tick(&mut self, _now: &unidtk_shell::widget::LocalTime, act: &mut Act<'_>) -> bool {
+        if !self.panel_rendered.get() && self.clear_draft_pending.replace(false) {
+            self.draft.replace_text("");
+        }
         if self.chats_dirty {
             self.chats_dirty = false;
             self.load_chats(act);
@@ -573,14 +625,14 @@ fn panel(v: &View<'_>, widget: &Telegram) -> El {
         if let Some(pinned) = &model.pinned {
             panel = panel.child(pin_bar(v, pinned, body, ink));
         }
-        panel = panel.child(thread(v, &model, &widget.thread_offset, body, ink));
+        panel = panel.child(thread(&model, &widget.thread_offset, body, ink));
         panel = panel.child(composer(v, widget, &model, body, ink));
         if let Some(id) = &model.menu_for {
             panel = panel.child(message_menu(v, id, &model, body, ink));
         }
     } else {
         panel = panel.child(search_bar(v, widget, body, ink));
-        panel = panel.child(chat_list(v, &model, &widget.chat_offset, &widget.search, body, ink));
+        panel = panel.child(chat_list(&model, &widget.chat_offset, &widget.search, body, ink));
     }
     panel
 }
@@ -655,9 +707,9 @@ fn search_bar(v: &View<'_>, widget: &Telegram, body: Family, ink: Color) -> El {
             .border(1.0, ink.alpha(0.14)).border_layout().fill(ink.alpha(0.05)).items_center().child(field))
 }
 
-fn chat_list(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, search: &TextEdit, body: Family, ink: Color) -> El {
+fn chat_list(model: &Model, offset: &Rc<Cell<f32>>, search: &TextEdit, body: Family, ink: Color) -> El {
     let offset = offset.clone();
-    let mut viewport = col().key("telegram-chat-scroll").w_full().grow(1.0).min_h(0.0)
+    let viewport = col().key("telegram-chat-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: false })
         .on_scroll_offset(move |at| offset.set(at.offset[1]));
     let query = search.text.trim().to_lowercase();
@@ -672,16 +724,15 @@ fn chat_list(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, search: &TextE
                     .font(TextStyle::new(13.0, 400.0).family(body)).color(ink.alpha(0.55))),
         );
     }
-    let count = chats.len();
-    let rows_data: Vec<Chat> = chats.into_iter().cloned().collect();
-    let key_ids: Vec<String> = rows_data.iter().map(|chat| chat.id.clone()).collect();
-    let build_data = rows_data.clone();
+    let rows_data: Rc<[Chat]> = chats.into_iter().cloned().collect();
+    let count = rows_data.len();
+    let key_data = Rc::clone(&rows_data);
     let rows = col().key("telegram-chat-rows").w_full().growth(rune::GrowthSpec::default())
         .virtual_rows(count, 60.0,
-            move |_host: &unidtk_shell::Host, i| key_ids.get(i).cloned().unwrap_or_default().into(),
+            move |_host: &unidtk_shell::Host, i| key_data.get(i).map_or_else(String::new, |chat| chat.id.clone()).into(),
             move |host: &unidtk_shell::Host, i| {
                 let Some(view) = host.widget_view("telegram") else { return el() };
-                let Some(chat) = build_data.get(i) else { return el() };
+                let Some(chat) = rows_data.get(i) else { return el() };
                 chat_row(&view, chat, family(&view.theme), view.ink)
             })
         .virtual_rows_version((model.revision, query.clone()));
@@ -722,9 +773,9 @@ fn pin_bar(v: &View<'_>, pinned: &Message, body: Family, ink: Color) -> El {
                 .font(TextStyle::new(11.5, 400.0).family(body)).color(ink.alpha(0.75)).single_line().truncate()))
 }
 
-fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink: Color) -> El {
+fn thread(model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink: Color) -> El {
     let offset = offset.clone();
-    let mut viewport = col().key("telegram-thread-scroll").w_full().grow(1.0).min_h(0.0)
+    let viewport = col().key("telegram-thread-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: true })
         .on_scroll_offset(move |at| offset.set(at.offset[1]));
     if model.messages.is_empty() {
@@ -735,14 +786,16 @@ fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink
         );
     }
     // Groups: one row per message, or one row per album (its members collapse into it).
+    let start = model.messages.len().saturating_sub(MAX_MESSAGES);
+    let visible = &model.messages[start..];
     let mut groups: Vec<Vec<Message>> = Vec::new();
     let mut index = 0;
-    while index < model.messages.len().min(MAX_MESSAGES) {
-        let message = &model.messages[index];
-        if let Some(album) = message.album.clone() {
+    while index < visible.len() {
+        let message = &visible[index];
+        if let Some(album) = message.album.as_deref() {
             let mut group = Vec::new();
-            while index < model.messages.len() && model.messages[index].album.as_deref() == Some(album.as_str()) {
-                group.push(model.messages[index].clone());
+            while index < visible.len() && visible[index].album.as_deref() == Some(album) {
+                group.push(visible[index].clone());
                 index += 1;
             }
             groups.push(group);
@@ -751,17 +804,17 @@ fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink
         groups.push(vec![message.clone()]);
         index += 1;
     }
+    let groups: Rc<[Vec<Message>]> = groups.into();
     let count = groups.len();
-    let keys: Vec<String> = groups.iter().map(|group| group[0].id.clone()).collect();
-    let build_groups = groups.clone();
+    let key_groups = Rc::clone(&groups);
     let rows = col().key("telegram-thread-rows").w_full().growth(rune::GrowthSpec::default())
         .virtual_rows(count, 56.0,
-            move |_host: &unidtk_shell::Host, i| keys.get(i).cloned().unwrap_or_default().into(),
+            move |_host: &unidtk_shell::Host, i| key_groups.get(i).and_then(|group| group.first()).map_or_else(String::new, |m| m.id.clone()).into(),
             move |host: &unidtk_shell::Host, i| {
                 let Some(view) = host.widget_view("telegram") else { return el() };
-                let Some(group) = build_groups.get(i) else { return el() };
+                let Some(group) = groups.get(i) else { return el() };
                 if group.len() > 1 {
-                    album_row(&view, group, family(&view.theme), view.ink)
+                    album_row(&view, group, view.ink)
                 } else {
                     message_row(&view, &group[0], family(&view.theme), view.ink)
                 }
@@ -770,7 +823,7 @@ fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink
     viewport.child(rows)
 }
 
-fn album_row(v: &View<'_>, messages: &[Message], body: Family, ink: Color) -> El {
+fn album_row(v: &View<'_>, messages: &[Message], ink: Color) -> El {
     let mut grid = col().w_full().px(10.0).py(2.0).gap(2.0);
     let mut line = row().gap(2.0);
     let mut count = 0;
@@ -867,13 +920,7 @@ fn message_row(v: &View<'_>, message: &Message, body: Family, ink: Color) -> El 
 }
 
 fn reaction_chip(v: &View<'_>, reaction: &Reaction, body: Family, ink: Color) -> El {
-    let label = if let Some(path) = &reaction.path {
-        // A custom emoji is an image; fall back to a dot until it loads.
-        if let Some(image) = v.image_file(path, 15.0) {
-            if image.error().is_none() {
-                let _ = image;
-            }
-        }
+    let label = if reaction.custom || reaction.path.is_some() {
         format!("✳{}", reaction.count)
     } else {
         format!("{} {}", reaction.emoji.clone().unwrap_or_default(), reaction.count)
@@ -901,7 +948,7 @@ fn message_menu(v: &View<'_>, id: &str, model: &Model, body: Family, ink: Color)
                 .on_press_tx(on),
         );
     }
-    menu = menu.child(reactions).child(rule_line(v, ink));
+    menu = menu.child(reactions).child(rule_line(ink));
     let reply = {
         let id = id.to_string();
         v.on::<Telegram>(move |t, act| {
@@ -938,7 +985,7 @@ fn message_menu(v: &View<'_>, id: &str, model: &Model, body: Family, ink: Color)
     menu
 }
 
-fn rule_line(v: &View<'_>, ink: Color) -> El {
+fn rule_line(ink: Color) -> El {
     el().w_full().h(1.0).my(4.0).fill(ink.alpha(0.08))
 }
 
@@ -1026,4 +1073,79 @@ fn section(body: Family, ink: Color, label: &str, value: &str) -> El {
     col().w_full().gap(3.0)
         .child(text(label.to_string()).font(TextStyle::new(11.0, 600.0).family(body)).color(ink.alpha(0.55)).single_line())
         .child(text(value.to_string()).font(TextStyle::new(13.0, 500.0).family(body)).color(ink).single_line().truncate())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_open_thread(tg: &mut Telegram, chat_id: &str) {
+        tg.draft.replace_text("unsent draft");
+        let mut model = tg.model.borrow_mut();
+        model.open_chat = Some(chat_id.into());
+        model.open_title = "Test Chat".into();
+        for i in 0..32 {
+            model.push_message(&json!({ "id": i.to_string(), "from": "other", "text": format!("msg {i}") }));
+        }
+        model.take_pinned(&json!({ "id": "99", "from": "other", "text": "pinned" }));
+        model.reply_to = Some("1".into());
+        model.editing = Some("2".into());
+        model.menu_for = Some("3".into());
+    }
+
+    #[test]
+    fn shown_false_clears_thread_and_drops_capacity_when_settled() {
+        let mut tg = Telegram::default();
+        seed_open_thread(&mut tg, "chat-1");
+        assert!(!tg.panel_rendered.get());
+
+        // When no panel morph is active, `shown(false)` clears immediately.
+        tg.set_shown(false);
+        assert!(tg.draft.text.is_empty());
+        let model = tg.model.borrow();
+        assert!(model.open_chat.is_none());
+        assert!(model.messages.is_empty());
+        assert_eq!(model.messages.capacity(), 0);
+        assert!(model.open_title.is_empty());
+        assert_eq!(model.open_title.capacity(), 0);
+        assert!(model.pinned.is_none());
+        assert!(model.reply_to.is_none());
+        assert!(model.editing.is_none());
+        assert!(model.menu_for.is_none());
+    }
+
+    #[test]
+    fn shown_false_waits_for_exit_morph_before_clearing_and_preserves_strip_reopen() {
+        let mut tg = Telegram::default();
+        seed_open_thread(&mut tg, "chat-1");
+        assert!(tg.flush_close_if_settled(true, 1.0));
+
+        // Closing while the panel is visible keeps the thread during the exit morph.
+        tg.set_shown(false);
+        assert!(tg.pending_close.get());
+        assert!(tg.flush_close_if_settled(false, 0.45));
+        assert_eq!(tg.model.borrow().open_chat.as_deref(), Some("chat-1"));
+        assert_eq!(tg.model.borrow().messages.len(), 32);
+
+        // Once the exit morph reaches 0.0, the thread is freed and capacity returned.
+        assert!(!tg.flush_close_if_settled(false, 0.0));
+        assert!(!tg.pending_close.get());
+        {
+            let model = tg.model.borrow();
+            assert!(model.open_chat.is_none());
+            assert!(model.messages.is_empty());
+            assert_eq!(model.messages.capacity(), 0);
+            assert!(model.pinned.is_none());
+        }
+
+        // Pressing a strip avatar mid-close opens the new chat and `shown(true)` preserves it.
+        seed_open_thread(&mut tg, "chat-2");
+        assert!(tg.flush_close_if_settled(false, 0.4));
+        tg.set_shown(false);
+        assert!(tg.pending_close.get());
+        tg.model.borrow_mut().open_chat = Some("chat-3".into());
+        tg.set_shown(true);
+        assert!(!tg.pending_close.get());
+        assert_eq!(tg.model.borrow().open_chat.as_deref(), Some("chat-3"));
+    }
 }
