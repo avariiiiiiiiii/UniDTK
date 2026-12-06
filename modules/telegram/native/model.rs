@@ -3,6 +3,17 @@
 
 use serde_json::Value;
 
+/// One reaction on a message: the emoji (or a custom emoji's id path) and its count.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reaction {
+    pub emoji: Option<String>,
+    pub path: Option<String>,
+    pub count: u32,
+    pub chosen: bool,
+    pub custom: bool,
+    pub custom_id: Option<String>,
+}
+
 /// One chat row of the list.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
@@ -15,6 +26,7 @@ pub struct Chat {
     pub preview: String,
     pub time: String,
     pub is_forum: bool,
+    pub pinned_id: Option<String>,
 }
 
 /// One message row of the thread.
@@ -27,10 +39,26 @@ pub struct Message {
     pub outgoing: bool,
     /// TDLib text entities, as `telegram_messages` returns them.
     pub entities: Option<Vec<Value>>,
+    /// TDLib's `interaction_info` reaction items.
+    pub reactions: Vec<Reaction>,
+    /// A message this one replies to.
+    pub reply_to_id: Option<String>,
+    pub reply_to_sender: Option<String>,
+    pub reply_to_text: Option<String>,
+    /// The album this message belongs to, if any.
+    pub album: Option<String>,
+    /// The attachment label, when the message carries a file or a media type.
+    pub attachment: Option<String>,
+    pub attachment_kind: Option<String>,
+    /// The downloaded media file, when TDLib has it.
+    pub attachment_path: Option<String>,
+    pub attachment_width: Option<i32>,
+    pub attachment_height: Option<i32>,
+    pub pinned: bool,
 }
 
 /// The panel's reactive state. The widget owns it in an `Rc<RefCell<..>>`, so the layout's
-/// `virtual_rows` closures can read it while the widget's handlers write it.
+/// closures can read it while the widget's handlers write it.
 #[derive(Default)]
 pub struct Model {
     /// The connection banner's word, as `telegram-connection-state` reports it.
@@ -57,7 +85,17 @@ pub struct Model {
     pub error: Option<String>,
     /// The in-card settings view is open instead of the conversation.
     pub show_settings: bool,
-    /// Bumped by every fetch answer, so `virtual_rows_version` re-keys the rows.
+    /// The message the composer replies to, if any.
+    pub reply_to: Option<String>,
+    /// The message being edited, if any: its id and the draft taken from it.
+    pub editing: Option<String>,
+    /// The message whose context menu is open.
+    pub menu_for: Option<String>,
+    /// The pinned message of the open chat.
+    pub pinned: Option<Message>,
+    /// The visible search query of the chat list.
+    pub query: String,
+    /// Bumped by every fetch answer, so the rows re-key and the view redraws.
     pub revision: u64,
 }
 
@@ -132,6 +170,41 @@ impl Model {
             self.revision += 1;
         }
     }
+
+    /// Takes the reaction items of one message, from `telegram-message-reactions`.
+    pub fn take_reactions(&mut self, id: &str, value: &Value) {
+        let items: Vec<Reaction> = value["reactionItems"]
+            .as_array()
+            .map(|list| list.iter().filter_map(reaction_of).collect())
+            .unwrap_or_default();
+        if let Some(slot) = self.messages.iter_mut().find(|m| m.id == id) {
+            slot.reactions = items;
+            self.revision += 1;
+        }
+    }
+
+    /// Takes the pinned message, from `telegram_get_chat_pinned_message`.
+    pub fn take_pinned(&mut self, value: &Value) {
+        let message = value.get("message").unwrap_or(value);
+        self.pinned = message_of(message);
+    }
+
+    pub fn message(&self, id: &str) -> Option<&Message> {
+        self.messages.iter().find(|m| m.id == id)
+    }
+}
+
+fn reaction_of(value: &Value) -> Option<Reaction> {
+    let count = value["count"].as_u64().unwrap_or(0) as u32;
+    let custom = value["reactionType"].as_str() == Some("custom_emoji");
+    Some(Reaction {
+        emoji: value["emoji"].as_str().map(str::to_string),
+        path: value["customEmojiPath"].as_str().map(str::to_string),
+        count,
+        chosen: value["isChosen"].as_bool().unwrap_or(false),
+        custom,
+        custom_id: value["customEmojiId"].as_str().map(str::to_string),
+    })
 }
 
 fn chat_of(value: &Value) -> Option<Chat> {
@@ -146,6 +219,7 @@ fn chat_of(value: &Value) -> Option<Chat> {
         preview: value["preview"].as_str().unwrap_or_default().to_string(),
         time: value["time"].as_str().unwrap_or_default().to_string(),
         is_forum: value["isForum"].as_bool().unwrap_or(false),
+        pinned_id: value["pinnedMessageId"].as_str().map(str::to_string),
     })
 }
 
@@ -155,9 +229,65 @@ fn message_of(value: &Value) -> Option<Message> {
     Some(Message {
         outgoing: from == "me",
         entities: value["entities"].as_array().cloned(),
+        reactions: value["reactionItems"]
+            .as_array()
+            .map(|list| list.iter().filter_map(reaction_of).collect())
+            .unwrap_or_default(),
+        reply_to_id: value["replyToMessageId"].as_str().map(str::to_string),
+        reply_to_sender: value["replyToSender"].as_str().map(str::to_string),
+        reply_to_text: value["replyToText"].as_str().map(str::to_string),
+        album: value["mediaAlbumId"].as_str().map(str::to_string),
+        attachment: value["attachment"].as_str().map(str::to_string),
+        attachment_kind: value["attachmentKind"].as_str().map(str::to_string),
+        attachment_path: value["attachmentLocalPath"].as_str().map(str::to_string),
+        attachment_width: value["attachmentWidth"].as_i64().map(|v| v as i32),
+        attachment_height: value["attachmentHeight"].as_i64().map(|v| v as i32),
+        pinned: value["isPinned"].as_bool().unwrap_or(false),
         id,
         from,
         text: value["text"].as_str().unwrap_or_default().to_string(),
         time: value["time"].as_str().unwrap_or_default().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_message_carries_reactions_reply_and_album() {
+        let value = json!({
+            "id": "42",
+            "from": "Авари",
+            "text": "hi",
+            "time": "12:00",
+            "replyToMessageId": "40",
+            "replyToSender": "Авари",
+            "replyToText": "earlier",
+            "mediaAlbumId": "album-1",
+            "isPinned": true,
+            "reactionItems": [
+                { "reactionType": "emoji", "emoji": "👍", "count": 3, "isChosen": true },
+                { "reactionType": "custom_emoji", "customEmojiId": "5", "count": 1, "isChosen": false }
+            ]
+        });
+        let message = message_of(&value).unwrap();
+        assert_eq!(message.reply_to_id.as_deref(), Some("40"));
+        assert_eq!(message.album.as_deref(), Some("album-1"));
+        assert!(message.pinned);
+        assert_eq!(message.reactions.len(), 2);
+        assert_eq!(message.reactions[0].emoji.as_deref(), Some("👍"));
+        assert!(message.reactions[0].chosen);
+        assert!(message.reactions[1].custom);
+    }
+
+    #[test]
+    fn outgoing_is_the_sender_me_and_ids_survive() {
+        let message = message_of(&json!({ "id": "7", "from": "me", "text": "x" })).unwrap();
+        assert!(message.outgoing);
+        let chat = chat_of(&json!({ "id": "1", "title": "A", "initials": "A", "unread": 2, "muted": true })).unwrap();
+        assert_eq!(chat.unread, 2);
+        assert!(chat.muted);
+    }
 }
