@@ -410,6 +410,25 @@ impl Host {
             .collect()
     }
 
+    /// A view for widget `id` at its current tile and surface box, as the shell would pass it.
+    /// A widget's `virtual_rows` closures get `&Host` (Rune ties them to the window's state),
+    /// so this is how a row builder recovers the theme, ink and tile it draws with.
+    pub fn widget_view<'a>(&'a self, id: &'a str) -> Option<View<'a>> {
+        // The stored theme outlives this call; the draft theme (while the menu edits it) does not,
+        // so a row builder sees the stored one. Rows do not read the docks.
+        let theme = self.layout.as_ref().map(|layout| &layout.theme)?;
+        let desk = self.desk()?;
+        let card = desk.card(id)?;
+        let index = desk.cards.iter().position(|c| c.id == id)?;
+        let tile = *self.card_tiles(&desk).get(index)?;
+        let frame = self.tile_and_frame(id).map(|(_, frame)| frame).unwrap_or(tile);
+        let tint = card.tint(theme);
+        let ink = theme.ink_on(tint);
+        let frame_box = Placement { x: 0.0, y: 0.0, w: frame.w, h: frame.h };
+        let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
+        Some(self.view_of(id, theme, tint, ink, frame_box, tile_in_box, None, &[]))
+    }
+
     /// The view a widget draws with.
     fn view_of<'a>(&'a self, id: &'a str, theme: &'a Theme, tint: Color, ink: Color, frame: Placement, tile: Placement, pose: Option<Pose>, docks: &'a [Dock]) -> View<'a> {
         View {

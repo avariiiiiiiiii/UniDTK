@@ -636,10 +636,19 @@ fn chat_list(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, search: &TextE
                     .font(TextStyle::new(13.0, 400.0).family(body)).color(ink.alpha(0.55))),
         );
     }
-    let mut rows = col().w_full();
-    for chat in chats {
-        rows = rows.child(chat_row(v, chat, body, ink));
-    }
+    let count = chats.len();
+    let rows_data: Vec<Chat> = chats.into_iter().cloned().collect();
+    let key_ids: Vec<String> = rows_data.iter().map(|chat| chat.id.clone()).collect();
+    let build_data = rows_data.clone();
+    let rows = col().key("telegram-chat-rows").w_full().growth(rune::GrowthSpec::default())
+        .virtual_rows(count, 60.0,
+            move |_host: &unidtk_shell::Host, i| key_ids.get(i).cloned().unwrap_or_default().into(),
+            move |host: &unidtk_shell::Host, i| {
+                let Some(view) = host.widget_view("telegram") else { return el() };
+                let Some(chat) = build_data.get(i) else { return el() };
+                chat_row(&view, chat, family(&view.theme), view.ink)
+            })
+        .virtual_rows_version((model.revision, query.clone()));
     viewport.child(rows)
 }
 
@@ -689,7 +698,8 @@ fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink
                     .font(TextStyle::new(13.0, 400.0).family(body)).color(ink.alpha(0.55))),
         );
     }
-    let mut rows = col().w_full();
+    // Groups: one row per message, or one row per album (its members collapse into it).
+    let mut groups: Vec<Vec<Message>> = Vec::new();
     let mut index = 0;
     while index < model.messages.len().min(MAX_MESSAGES) {
         let message = &model.messages[index];
@@ -699,12 +709,28 @@ fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink
                 group.push(model.messages[index].clone());
                 index += 1;
             }
-            rows = rows.child(album_row(v, &group, body, ink));
+            groups.push(group);
             continue;
         }
-        rows = rows.child(message_row(v, message, body, ink));
+        groups.push(vec![message.clone()]);
         index += 1;
     }
+    let count = groups.len();
+    let keys: Vec<String> = groups.iter().map(|group| group[0].id.clone()).collect();
+    let build_groups = groups.clone();
+    let rows = col().key("telegram-thread-rows").w_full().growth(rune::GrowthSpec::default())
+        .virtual_rows(count, 56.0,
+            move |_host: &unidtk_shell::Host, i| keys.get(i).cloned().unwrap_or_default().into(),
+            move |host: &unidtk_shell::Host, i| {
+                let Some(view) = host.widget_view("telegram") else { return el() };
+                let Some(group) = build_groups.get(i) else { return el() };
+                if group.len() > 1 {
+                    album_row(&view, group, family(&view.theme), view.ink)
+                } else {
+                    message_row(&view, &group[0], family(&view.theme), view.ink)
+                }
+            })
+        .virtual_rows_version((model.revision, model.menu_for.clone()));
     viewport.child(rows)
 }
 
