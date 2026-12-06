@@ -54,6 +54,7 @@ pub(super) struct Subscription {
 }
 
 /// One subscription revision and the settings used to choose and start a server.
+#[derive(Clone)]
 pub(super) struct Snapshot {
     pub revision: u64,
     pub settings: VpnSettings,
@@ -204,7 +205,7 @@ impl SettingsStore {
         self.db.kv_set(&format!("{CACHE_PREFIX}{id}"), &bytes)
     }
 
-    /// One subscription's servers as last fetched; for a transport failure only.
+    /// One subscription's servers as last fetched; used for stale-while-revalidate startup and transport failures.
     pub(super) fn load_servers_cache(&self, id: &str) -> Vec<VpnServer> {
         self.db
             .kv_get(&format!("{CACHE_PREFIX}{id}"))

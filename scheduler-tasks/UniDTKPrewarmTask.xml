@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Boot-time OS Page Cache warmer. Runs as SYSTEM at system startup (before user logon)
-  so UniDTK binaries, DX12/Intel GPU driver DLLs, and redb databases are already resident
-  in RAM by the time the interactive desktop session launches unidtk.exe.
+  Boot-time OS Page Cache warmer. Runs as SYSTEM at system startup (`<BootTrigger>`)
+  and on Windows Fast Startup resume (`BootType=1`, Kernel-Boot EventID 27) before
+  user logon so UniDTK binaries, DX12/Intel GPU driver DLLs, and redb databases are
+  already resident in RAM by the time the interactive desktop session launches unidtk.exe.
   @INSTALL_DIR@ and @DATA_DIR@ are substituted at registration time by `udtk tasks register`.
 -->
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -14,6 +15,10 @@
       <Enabled>true</Enabled>
       <Delay>PT0S</Delay>
     </BootTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27] and EventData[Data[@Name='BootType']='1']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">

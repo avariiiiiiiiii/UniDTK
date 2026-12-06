@@ -38,10 +38,10 @@ Every task runs a native binary directly, with its arguments. `powershell.exe`, 
 
 | Task | Runs | Principal |
 | :--- | :--- | :--- |
-| `UniDTK` | `unidtk.exe` at logon (Wave 1 `InteractiveToken`) | installing user, `LeastPrivilege` |
-| `UniDTKPrewarm` | `udtk.exe prewarm --data "<LocalAppData>\UniDTK"` at system boot (`<BootTrigger>`) | `NT AUTHORITY\SYSTEM` (`S-1-5-18`), `HighestAvailable` |
-| `UniDTKSingbox` | `vpn-helper.exe start`, which starts sing-box with the TUN adapter | installing user, `HighestAvailable` |
-| `UniDTKVpnStop` | `vpn-helper.exe stop`, which stops the VPN processes | installing user, `HighestAvailable` |
+| `UniDTK` | `unidtk.exe` at logon (Wave 1 `InteractiveToken`, `<Priority>2</Priority>`) | installing user, `LeastPrivilege` |
+| `UniDTKPrewarm` | `udtk.exe prewarm --data "<LocalAppData>\UniDTK"` at system boot (`<BootTrigger>`) and Windows Fast Startup (`Microsoft-Windows-Kernel-Boot` EventID `27`, `BootType=1` `<EventTrigger>`, `<Priority>4</Priority>`) | `NT AUTHORITY\SYSTEM` (`S-1-5-18`), `HighestAvailable` |
+| `UniDTKSingbox` | `vpn-helper.exe start`, which starts sing-box with the TUN adapter (`<Priority>2</Priority>`) | installing user, `HighestAvailable` |
+| `UniDTKVpnStop` | `vpn-helper.exe stop`, which stops the VPN processes (`<Priority>2</Priority>`) | installing user, `HighestAvailable` |
 
 ## Outside binaries
 

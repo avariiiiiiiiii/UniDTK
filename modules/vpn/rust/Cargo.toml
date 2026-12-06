@@ -36,8 +36,10 @@ features = [
   # The server check's sing-box closes with the kernel (`dies_with_kernel`), and
   # bring_up checks whether a prior core is running before firing UniDTKVpnStop.
   "Win32_Security",
+  "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_TaskScheduler",
   "Win32_System_Threading",
   # The machine's id, the Windows version and the model for the device headers.
   "Win32_System_Registry"

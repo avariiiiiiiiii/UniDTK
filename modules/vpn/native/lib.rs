@@ -26,10 +26,10 @@ fn make(_: &Init<'_>) -> Box<dyn Widget> {
 const POLL: Duration = Duration::from_secs(3);
 
 /// How long the panel waits for its `long` commands (`r[ipc.long-commands-off-thread]`).
-/// A check gives every server 5 s at once; a connect has a 30 s bring-up and may first
-/// wait for a check; a list may fetch the subscription (15 s).
+/// A check gives every server 5 s at once; a connect has up to a 65 s cold-boot
+/// bring-up + transport probe and may first wait for a check; a list may fetch the subscription (15 s).
 const CHECK_WAIT: Duration = Duration::from_secs(60);
-const CONNECT_WAIT: Duration = Duration::from_secs(45);
+const CONNECT_WAIT: Duration = Duration::from_secs(75);
 const LIST_WAIT: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Copy, Debug, PartialEq)]

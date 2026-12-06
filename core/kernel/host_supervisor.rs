@@ -493,6 +493,7 @@ struct Supervisor {
     state: Mutex<SupervisorState>,
     runtime: Mutex<HostRuntimeTracker>,
     exit_cv: Condvar,
+    ready_cv: Condvar,
 }
 
 fn supervisor() -> &'static Arc<Supervisor> {
@@ -502,6 +503,7 @@ fn supervisor() -> &'static Arc<Supervisor> {
             state: Mutex::new(SupervisorState::default()),
             runtime: Mutex::new(HostRuntimeTracker::default()),
             exit_cv: Condvar::new(),
+            ready_cv: Condvar::new(),
         })
     })
 }
@@ -772,7 +774,14 @@ pub fn shutdown(wait: bool) {
 
 fn stop_internal(wait: bool, permanent: bool) {
     let sup = supervisor();
-    STOPPING.store(true, Ordering::Release);
+    {
+        // Hold `sup.runtime` across store+notify so `wait_until_ready` cannot
+        // observe `STOPPING == false` and miss the notification before sleeping.
+        // Dropped before `sup.state.lock()` so lock ordering stays acyclic.
+        let _rt = sup.runtime.lock();
+        STOPPING.store(true, Ordering::Release);
+        sup.ready_cv.notify_all();
+    }
     let mut guard = match sup.state.lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -851,8 +860,41 @@ pub fn register_host(
     ready: bool,
 ) -> Result<(), String> {
     let sup = supervisor();
-    let mut rt = sup.runtime.lock().map_err(|e| e.to_string())?;
-    rt.register(pid, generation, instance_nonce, inspector_port, attached, ready)
+    let res = {
+        let mut rt = sup.runtime.lock().map_err(|e| e.to_string())?;
+        rt.register(pid, generation, instance_nonce, inspector_port, attached, ready)
+    };
+    if res.is_ok() && ready {
+        sup.ready_cv.notify_all();
+    }
+    res
+}
+
+/// Wait until the native desktop host reports `ready == true`, shutdown begins,
+/// or `timeout` elapses. Returns `true` if the host is ready.
+pub fn wait_until_ready(timeout: Duration) -> bool {
+    let sup = supervisor();
+    let deadline = Instant::now() + timeout;
+    let Ok(mut rt) = sup.runtime.lock() else {
+        return false;
+    };
+    loop {
+        if rt.snapshot().ready {
+            return true;
+        }
+        if STOPPING.load(Ordering::Acquire) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        rt = sup
+            .ready_cv
+            .wait_timeout(rt, rem)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
 }
 
 pub fn runtime_snapshot() -> HostRuntimeSnapshot {
@@ -1003,5 +1045,33 @@ mod tests {
         assert!(!after.attached);
         assert!(!after.ready);
         assert_eq!(after.generation, 7);
+    }
+
+    #[test]
+    fn wait_until_ready_wakes_on_ready_registration() {
+        let _guard = test_lock();
+        STOPPING.store(false, Ordering::Release);
+        let sup = supervisor();
+        let gen = 9999;
+        {
+            let mut rt = sup.runtime.lock().unwrap();
+            rt.begin_generation(98765, gen, "ready-nonce".into());
+        }
+        assert!(!wait_until_ready(Duration::from_millis(20)));
+
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            register_host(98765, gen, "ready-nonce", 50001, true, false).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            register_host(98765, gen, "ready-nonce", 50001, true, true).unwrap();
+        });
+        let started = Instant::now();
+        assert!(wait_until_ready(Duration::from_secs(2)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        notifier.join().unwrap();
+
+        if let Ok(mut rt) = sup.runtime.lock() {
+            rt.clear_generation(gen);
+        }
     }
 }

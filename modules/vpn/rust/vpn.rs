@@ -115,9 +115,9 @@ fn publish_vpn_state() {
 // unidtk.exe itself must stay unelevated (see build.rs for why —
 // an elevated wallpaper window can't be reparented under explorer.exe's
 // WorkerW due to UIPI). TUN creation needs admin, so sing-box runs via a
-// pre-registered elevated scheduled task; this process just starts/stops it
-// with `schtasks`, which doesn't itself require elevation once the task
-// exists.
+// pre-registered elevated scheduled task; this process starts/stops it
+// directly through the Windows Task Scheduler 2.0 COM API, which doesn't
+// itself require elevation once the task exists.
 const SINGBOX_TASK: &str = "UniDTKSingbox";
 const VPN_STOP_TASK: &str = "UniDTKVpnStop";
 
@@ -138,6 +138,10 @@ fn singbox_config_path() -> std::path::PathBuf {
 
 fn singbox_log_path() -> std::path::PathBuf {
     data_dir().join("singbox.log")
+}
+
+fn vpn_core_pid_path() -> std::path::PathBuf {
+    data_dir().join("vpn_core.pid")
 }
 
 /// Written by `perform_stop()` before it fires the stop task, read by the
@@ -303,6 +307,9 @@ struct RuntimeInner {
     /// The provider answered for this revision, servers or not: a list of placeholders
     /// only is an answer, and fetching it again on every call would only repeat it.
     fetched: bool,
+    /// Revision for which a detached background stale-while-revalidate refresh was
+    /// already spawned, preventing redundant concurrent refreshes.
+    bg_refresh_revision: Option<u64>,
 }
 
 impl RuntimeInner {
@@ -313,6 +320,7 @@ impl RuntimeInner {
             self.skipped_servers = 0;
             self.groups.clear();
             self.fetched = false;
+            self.bg_refresh_revision = None;
         }
     }
 
@@ -804,14 +812,43 @@ fn pick_tun_address(occupied: &[V4Range]) -> (String, String) {
     (format!("{}/30", show_v4(fallback)), show_v4(fallback))
 }
 
+enum DialLookup {
+    Immediate(Result<String, String>),
+    Pending(std::thread::JoinHandle<Result<String, String>>),
+}
+
+fn resolve_ipv4_literal(host: &str) -> Option<String> {
+    host.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
+fn begin_dial_resolution(host: &str) -> DialLookup {
+    if let Some(ip) = resolve_ipv4_literal(host) {
+        return DialLookup::Immediate(Ok(ip));
+    }
+    let target = host.trim().to_string();
+    DialLookup::Pending(std::thread::spawn(move || resolve_ipv4(&target)))
+}
+
+fn finish_dial_resolution(lookup: DialLookup) -> Result<String, String> {
+    match lookup {
+        DialLookup::Immediate(result) => result,
+        DialLookup::Pending(handle) => handle
+            .join()
+            .unwrap_or_else(|_| Err("the resolver thread panicked".into())),
+    }
+}
+
 /// The IPv4 literal sing-box dials: the server's host when it already is one, else
 /// the system resolver's first IPv4 answer, bounded by [`RESOLVE_TIMEOUT`].
 /// `getaddrinfo` cannot be cancelled, so the lookup runs on a thread that is
 /// abandoned when the deadline passes; the result is read through a channel.
 fn resolve_ipv4(host: &str) -> Result<String, String> {
     let host = host.trim();
-    if parse_v4(host).is_some() {
-        return Ok(host.to_string());
+    if let Some(ip) = resolve_ipv4_literal(host) {
+        return Ok(ip);
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let target = host.to_string();
@@ -1080,41 +1117,103 @@ pub fn is_connected() -> bool {
     CONNECTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("schtasks")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-}
+#[cfg(windows)]
+fn with_registered_task<T>(
+    task_name: &str,
+    action: impl FnOnce(&windows::Win32::System::TaskScheduler::IRegisteredTask) -> Result<T, String>,
+) -> Result<T, String> {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
 
-fn task_start(task_name: &str) -> Result<(), String> {
-    unidtk_api::log(format!("vpn: schtasks /run /tn {task_name}"));
-    let output =
-        schtasks(&["/run", "/tn", task_name]).map_err(|e| format!("schtasks /run failed: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    unidtk_api::log(format!(
-        "vpn: schtasks {task_name} exit={} stdout={stdout:?} stderr={stderr:?}",
-        output.status
-    ));
-    if !output.status.success() {
-        return Err(format!("failed to start {task_name}: {stderr}"));
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
-    Ok(())
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let should_uninit = if hr == S_OK || hr == S_FALSE {
+        true
+    } else if hr == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return Err(format!("CoInitializeEx failed: {hr:?}"));
+    };
+    // Keep the guard above COM objects so interfaces release before CoUninitialize runs.
+    let _com = ComGuard(should_uninit);
+
+    let service: ITaskService =
+        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+    let empty = VARIANT::default();
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }
+        .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+    let root = BSTR::from("\\");
+    let folder = unsafe { service.GetFolder(&root) }
+        .map_err(|e| format!("ITaskService::GetFolder(\"\\\\\") failed: {e}"))?;
+    let name = BSTR::from(task_name);
+    let task = unsafe { folder.GetTask(&name) }
+        .map_err(|e| format!("ITaskFolder::GetTask({task_name}) failed: {e}"))?;
+    action(&task)
 }
 
+#[cfg(windows)]
+fn task_start(task_name: &str) -> Result<(), String> {
+    use windows::core::VARIANT;
+    unidtk_api::log(format!("vpn: task_start {task_name} (COM)"));
+    with_registered_task(task_name, |task| {
+        let empty = VARIANT::default();
+        match unsafe { task.Run(&empty) } {
+            Ok(_running) => Ok(()),
+            // Positive HRESULT with a null IRunningTask* (e.g. queued task) still maps to an ok code.
+            Err(err) if err.code().is_ok() => Ok(()),
+            Err(err) => Err(format!("failed to start {task_name}: {err}")),
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn task_start(_task_name: &str) -> Result<(), String> {
+    Err("scheduled tasks are only supported on Windows".into())
+}
+
+#[cfg(windows)]
 fn task_stop(task_name: &str) {
-    let _ = schtasks(&["/end", "/tn", task_name]);
+    if let Err(error) = with_registered_task(task_name, |task| {
+        unsafe { task.Stop(0) }.map_err(|e| format!("failed to stop {task_name}: {e}"))
+    }) {
+        unidtk_api::log(format!("vpn: task_stop {task_name} (COM): {error}"));
+    }
 }
 
-#[derive(Debug, Clone)]
+#[cfg(not(windows))]
+fn task_stop(_task_name: &str) {}
+
+#[derive(Debug, Clone, Default)]
 struct AdapterSnapshot {
     friendly_name: String,
+    description: String,
     oper_up: bool,
     ipv4_addrs: Vec<std::net::Ipv4Addr>,
+    if_index: u32,
+    if_type: u32,
+    is_loopback: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DefaultRouteCandidate {
+    if_index: u32,
+    prefix_len: u8,
+    loopback: bool,
+    metric: u32,
 }
 
 #[cfg(windows)]
@@ -1122,7 +1221,7 @@ fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
     use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
@@ -1151,7 +1250,15 @@ fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
             } else {
                 unsafe { entry.FriendlyName.to_string().unwrap_or_default() }
             };
+            let description = if entry.Description.is_null() {
+                String::new()
+            } else {
+                unsafe { entry.Description.to_string().unwrap_or_default() }
+            };
             let oper_up = entry.OperStatus == IfOperStatusUp;
+            let if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
+            let if_type = entry.IfType;
+            let is_loopback = if_type == IF_TYPE_SOFTWARE_LOOPBACK;
             let mut ipv4_addrs = Vec::new();
             let mut unicast = entry.FirstUnicastAddress;
             while !unicast.is_null() {
@@ -1169,8 +1276,12 @@ fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
             }
             out.push(AdapterSnapshot {
                 friendly_name,
+                description,
                 oper_up,
                 ipv4_addrs,
+                if_index,
+                if_type,
+                is_loopback,
             });
             current = entry.Next;
         }
@@ -1182,6 +1293,95 @@ fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
 #[cfg(not(windows))]
 fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
     Ok(Vec::new())
+}
+
+// IANA interface types excluded from physical WAN readiness gating:
+// `IF_TYPE_PROP_VIRTUAL` (53, Wintun/Tailscale/Happ) and `IF_TYPE_TUNNEL` (131).
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+const IF_TYPE_TUNNEL: u32 = 131;
+// Overlay adapters such as ZeroTier publish a dummy `0.0.0.0/0` route with
+// metric >= 9000 (e.g. 9999) even before a physical uplink exists.
+const DUMMY_ROUTE_METRIC_THRESHOLD: u32 = 9000;
+
+fn is_virtual_or_tunnel_adapter(adapter: &AdapterSnapshot) -> bool {
+    if adapter.is_loopback
+        || adapter.if_type == IF_TYPE_PROP_VIRTUAL
+        || adapter.if_type == IF_TYPE_TUNNEL
+        || adapter.friendly_name.eq_ignore_ascii_case(TUN_NAME)
+    {
+        return true;
+    }
+    let name = adapter.friendly_name.to_ascii_lowercase();
+    let desc = adapter.description.to_ascii_lowercase();
+    name.contains("zerotier")
+        || desc.contains("zerotier")
+        || name.contains("tailscale")
+        || desc.contains("tailscale")
+        || name.contains("happ-")
+        || name.contains("happ tunnel")
+        || desc.contains("happ tunnel")
+        || desc.contains("wintun")
+        || desc.contains("wireguard")
+}
+
+fn has_usable_ipv4_default_route(
+    adapters: &[AdapterSnapshot],
+    routes: &[DefaultRouteCandidate],
+) -> bool {
+    let up_ifindices: std::collections::HashSet<u32> = adapters
+        .iter()
+        .filter(|a| a.oper_up && !a.ipv4_addrs.is_empty() && !is_virtual_or_tunnel_adapter(a))
+        .map(|a| a.if_index)
+        .collect();
+    if up_ifindices.is_empty() {
+        return false;
+    }
+    routes.iter().any(|r| {
+        r.prefix_len == 0
+            && !r.loopback
+            && r.metric < DUMMY_ROUTE_METRIC_THRESHOLD
+            && up_ifindices.contains(&r.if_index)
+    })
+}
+
+#[cfg(windows)]
+fn has_ipv4_default_route() -> bool {
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+
+    let Ok(adapters) = query_adapters() else {
+        return true;
+    };
+    let mut routes = Vec::new();
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != NO_ERROR || table.is_null() {
+            return true;
+        }
+        let count = (*table).NumEntries as usize;
+        let rows = (*table).Table.as_ptr();
+        for index in 0..count {
+            let row = &*rows.add(index);
+            if row.DestinationPrefix.Prefix.si_family == AF_INET {
+                routes.push(DefaultRouteCandidate {
+                    if_index: row.InterfaceIndex,
+                    prefix_len: row.DestinationPrefix.PrefixLength,
+                    loopback: row.Loopback.0 != 0,
+                    metric: row.Metric,
+                });
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    has_usable_ipv4_default_route(&adapters, &routes)
+}
+
+#[cfg(not(windows))]
+fn has_ipv4_default_route() -> bool {
+    true
 }
 
 fn adapter_matches_connected(adapters: &[AdapterSnapshot], name: &str) -> bool {
@@ -1224,6 +1424,74 @@ fn interface_has_address(name: &str, address: &str) -> bool {
         return false;
     };
     adapter_matches_address(&adapters, name, address)
+}
+
+#[derive(Clone, Debug, Default)]
+struct PidFileSnapshot {
+    content: Option<String>,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn snapshot_pid_file(path: &std::path::Path) -> PidFileSnapshot {
+    let content = std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let modified = std::fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
+    PidFileSnapshot { content, modified }
+}
+
+fn read_fresh_pid(path: &std::path::Path, prev: &PidFileSnapshot) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pid = trimmed.parse::<u32>().ok().filter(|&pid| pid > 0)?;
+    let modified = std::fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
+    let changed = prev.content.as_deref() != Some(trimmed) || prev.modified != modified;
+    changed.then_some(pid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessState {
+    Running,
+    Exited(Option<u32>),
+    Unknown,
+}
+
+#[cfg(windows)]
+fn process_state(pid: u32) -> ProcessState {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let mut code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+                let _ = CloseHandle(handle);
+                if !ok {
+                    ProcessState::Unknown
+                } else if code == STILL_ACTIVE.0 as u32 {
+                    ProcessState::Running
+                } else {
+                    ProcessState::Exited(Some(code))
+                }
+            }
+            Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                ProcessState::Exited(None)
+            }
+            Err(_) => ProcessState::Unknown,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_state(_pid: u32) -> ProcessState {
+    ProcessState::Unknown
 }
 
 /// True if any running process has the bundled VPN core's executable name.
@@ -1308,29 +1576,112 @@ fn log_network_snapshot(label: &str) {
     unidtk_api::log(format!("vpn: network snapshot [{label}] end"));
 }
 
-// Pull the last few lines of a core's own log file (singbox.log) into the main
-// log. The core logs are otherwise easy to
-// forget about — this puts the actually useful diagnostic content (why the
-// SOCKS port or TUN never came up) right next to everything else instead of
-// requiring a manual trip into the data dir.
-fn log_tail_file(label: &str, path: &std::path::Path, max_lines: usize) {
-    match read_tail(path, TAIL_BYTES) {
-        Ok(content) => {
-            let lines: Vec<&str> = content.lines().collect();
+static SNAPSHOT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_network_snapshot(label: &'static str) {
+    if SNAPSHOT_IN_PROGRESS
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        unidtk_api::log(format!("vpn: network snapshot [{label}] skipped (already running)"));
+        return;
+    }
+    std::thread::spawn(move || {
+        struct SnapshotGuard;
+        impl Drop for SnapshotGuard {
+            fn drop(&mut self) {
+                SNAPSHOT_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = SnapshotGuard;
+        log_network_snapshot(label);
+    });
+}
+
+fn snapshot_log_offset(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Reads only bytes appended after `saved_offset` (or from byte 0 if the file was
+/// rotated/truncated below `saved_offset`). Returns `Ok(None)` when the file is
+/// missing, empty, or unchanged so stale errors from previous days are never dumped.
+fn read_log_delta(path: &std::path::Path, saved_offset: u64) -> std::io::Result<Option<String>> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let len = file.metadata()?.len();
+    if len == 0 || len == saved_offset {
+        return Ok(None);
+    }
+    let start = if len < saved_offset { 0 } else { saved_offset };
+    let text = if len.saturating_sub(start) > TAIL_BYTES {
+        drop(file);
+        read_tail(path, TAIL_BYTES)?
+    } else {
+        file.seek(SeekFrom::Start(start))?;
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)?;
+        String::from_utf8_lossy(&buffer).into_owned()
+    };
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+/// Logs only new `singbox.log` lines written since `saved_offset`. Returns `true`
+/// if at least one non-empty line was written by this attempt.
+fn log_singbox_delta(
+    label: &str,
+    path: &std::path::Path,
+    saved_offset: u64,
+    max_lines: usize,
+) -> bool {
+    match read_log_delta(path, saved_offset) {
+        Ok(Some(content)) => {
+            let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.is_empty() {
+                unidtk_api::log(format!(
+                    "vpn: no new {label}.log output from this attempt [{}]",
+                    path.display()
+                ));
+                return false;
+            }
             let start = lines.len().saturating_sub(max_lines);
             unidtk_api::log(format!(
-                "vpn: {label} log tail ({} lines) [{}]",
+                "vpn: {label} log new output ({} lines) [{}]",
                 lines.len() - start,
                 path.display()
             ));
             for line in &lines[start..] {
                 unidtk_api::log(format!("vpn: {label} log: {line}"));
             }
+            true
         }
-        Err(error) => unidtk_api::log(format!(
-            "vpn: {label} log read failed at {}: {error}",
-            path.display()
-        )),
+        Ok(None) => {
+            unidtk_api::log(format!(
+                "vpn: no new {label}.log output from this attempt [{}]",
+                path.display()
+            ));
+            false
+        }
+        Err(error) => {
+            unidtk_api::log(format!(
+                "vpn: {label} log read failed at {}: {error}",
+                path.display()
+            ));
+            false
+        }
     }
 }
 
@@ -1379,60 +1730,128 @@ fn socks_agent(timeout: Duration) -> Result<ureq::Agent, String> {
 
 /// How long a fresh tunnel gets to carry one request before connect gives up on it.
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
+/// Minimum window guaranteed to the transport probe once SOCKS is already open,
+/// so a slow stop/spawn sequence never starves Wave 1 down to zero.
+const PROBE_MIN_WINDOW: Duration = Duration::from_secs(4);
 
-/// One connect's whole bring-up: the old core's stop, the TUN, the SOCKS port and the
-/// probe share it, so a connect answers within it however its steps go. The host waits
-/// longer than this for `vpn_connect` (a server check may hold the lifecycle first).
-const CONNECT_BUDGET: Duration = Duration::from_secs(30);
+/// One connect's whole bring-up: old core stop (up to 10 s), up to 25 s waiting for
+/// the elevated helper to spawn `sing-box`, up to 15 s for the TUN, up to 5 s for
+/// SOCKS, plus up to 10 s for the transport probe (65 s total < 75 s `CONNECT_WAIT`).
+const CONNECT_BUDGET: Duration = Duration::from_secs(65);
 
-/// Whether the tunnel carries traffic, retried until `deadline`. Any HTTP response
-/// (even 4xx) proves the transport works. One pass over two IP literals used to decide
-/// it, and a cold tunnel fails exactly those (a TLS reset from 1.1.1.1 and 8.8.8.8 while
-/// a hostname's plain 204 answers), so the endpoints mix IP literals with hostnames
-/// (DNS-over-tunnel may not be warm yet) and plain HTTP with TLS, and the rounds repeat.
-fn probe_vpn_transport(deadline: Instant) -> Result<u32, String> {
-    let agent = socks_agent(Duration::from_secs(4))?;
-    let endpoints = [
-        "https://1.1.1.1/",
-        "http://cp.cloudflare.com/generate_204",
-        "http://1.1.1.1/cdn-cgi/trace",
-        "https://8.8.8.8/",
-        "http://www.gstatic.com/generate_204",
-    ];
+/// Races rounds of endpoints concurrently and returns on the first `Ok(latency_ms)`.
+fn probe_endpoints_parallel<F>(
+    rounds: &[&[&str]],
+    deadline: Instant,
+    per_request_cap: Duration,
+    between_rounds: Duration,
+    probe_one: F,
+) -> Result<u32, String>
+where
+    F: Fn(&str, Duration) -> Result<u32, String> + Send + Sync + 'static,
+{
+    if rounds.is_empty() {
+        return Err("proxy probe failed".into());
+    }
+    let probe_one = std::sync::Arc::new(probe_one);
     let mut last_error = None;
-    for url in endpoints.iter().cycle() {
-        let start = Instant::now();
-        let Some(timeout) = endpoint_timeout(deadline, start).map(|left| left.min(Duration::from_secs(4))) else {
+    for (round_idx, urls) in rounds.iter().cycle().enumerate() {
+        if round_idx > 0 && !between_rounds.is_zero() {
+            if endpoint_timeout(deadline, Instant::now() + between_rounds).is_none() {
+                break;
+            }
+            std::thread::sleep(between_rounds);
+        }
+        let Some(timeout) =
+            endpoint_timeout(deadline, Instant::now()).map(|left| left.min(per_request_cap))
+        else {
             break;
         };
-        unidtk_api::log(format!("vpn: probe http {url} start"));
-        match agent
-            .get(url)
-            .timeout(timeout)
-            .set("User-Agent", "shell-vpn-probe/1.0")
-            .call()
-        {
-            // Any HTTP status (including the 4xx/5xx Err(Status) arm) means
-            // bytes flowed end-to-end through the tunnel.
-            Ok(response) => {
-                let status = response.status();
-                unidtk_api::log(format!("vpn: probe http {url} OK status={status}"));
-                return Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
-            }
-            Err(ureq::Error::Status(status, _)) => {
-                unidtk_api::log(format!("vpn: probe http {url} reachable, status={status}"));
-                return Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
-            }
-            Err(error) => {
-                let error = error.to_string();
-                unidtk_api::log(format!("vpn: probe http {url} failed: {error}"));
-                last_error = Some(error);
-                // A refused or reset request returns at once; don't spin on it.
-                std::thread::sleep(Duration::from_millis(150));
+        if urls.is_empty() {
+            continue;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for &url in *urls {
+            let tx = tx.clone();
+            let probe_one = std::sync::Arc::clone(&probe_one);
+            let url = url.to_string();
+            std::thread::spawn(move || {
+                let res = probe_one(&url, timeout);
+                let _ = tx.send(res);
+            });
+        }
+        drop(tx);
+
+        let wave_deadline = (Instant::now() + timeout + Duration::from_millis(150)).min(deadline);
+        let mut remaining = urls.len();
+        while remaining > 0 {
+            let Some(wait) = wave_deadline.checked_duration_since(Instant::now()) else {
+                last_error.get_or_insert_with(|| "proxy probe timed out".into());
+                break;
+            };
+            match rx.recv_timeout(wait) {
+                Ok(Ok(latency_ms)) => return Ok(latency_ms),
+                Ok(Err(err)) => {
+                    last_error = Some(err);
+                    remaining -= 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    last_error.get_or_insert_with(|| "proxy probe timed out".into());
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
     Err(last_error.unwrap_or_else(|| "proxy probe failed".into()))
+}
+
+/// Whether the tunnel carries traffic, raced in parallel rounds until `deadline`.
+/// Any HTTP status response (2xx/3xx/4xx/5xx) proves bytes flowed through the tunnel.
+fn probe_vpn_transport(deadline: Instant) -> Result<u32, String> {
+    const WAVE_1: &[&str] = &[
+        "http://1.1.1.1/cdn-cgi/trace",
+        "http://cp.cloudflare.com/generate_204",
+        "https://1.1.1.1/",
+    ];
+    const WAVE_2: &[&str] = &[
+        "http://www.gstatic.com/generate_204",
+        "https://8.8.8.8/",
+    ];
+    probe_endpoints_parallel(
+        &[WAVE_1, WAVE_2],
+        deadline,
+        Duration::from_secs(3),
+        Duration::from_millis(150),
+        |url, timeout| {
+            let start = Instant::now();
+            let agent = socks_agent(timeout)?;
+            unidtk_api::log(format!("vpn: probe http {url} start"));
+            match agent
+                .get(url)
+                .timeout(timeout)
+                .set("User-Agent", "shell-vpn-probe/1.0")
+                .call()
+            {
+                // Any HTTP status (including the 4xx/5xx Err(Status) arm) means
+                // bytes flowed end-to-end through the tunnel.
+                Ok(response) => {
+                    let status = response.status();
+                    unidtk_api::log(format!("vpn: probe http {url} OK status={status}"));
+                    Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                }
+                Err(ureq::Error::Status(status, _)) => {
+                    unidtk_api::log(format!("vpn: probe http {url} reachable, status={status}"));
+                    Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    unidtk_api::log(format!("vpn: probe http {url} failed: {error}"));
+                    Err(error)
+                }
+            }
+        },
+    )
 }
 
 // Cloudflare's edge answers this path with `ip=<caller>` (plus timing/colo
@@ -1506,12 +1925,63 @@ fn validate_singbox_config(path: &std::path::Path) -> Result<(), String> {
     Err(format!("sing-box rejected the config: {reason}"))
 }
 
+#[cfg(windows)]
+fn tcp_port_listening_ipv4(port: u16) -> Option<bool> {
+    use std::net::Ipv4Addr;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetTcpTable, MIB_TCPROW_LH, MIB_TCPTABLE, MIB_TCP_STATE_LISTEN,
+    };
+
+    let mut size: u32 = 4096;
+    let mut buffer: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        buffer.resize((size as usize).div_ceil(8).max(1), 0);
+        let table = buffer.as_mut_ptr().cast::<MIB_TCPTABLE>();
+        let status = unsafe { GetTcpTable(Some(table), &mut size, false) };
+        if status == ERROR_INSUFFICIENT_BUFFER.0 {
+            continue;
+        }
+        if status != NO_ERROR.0 {
+            return None;
+        }
+        let table_ref = unsafe { &*table };
+        let count = table_ref.dwNumEntries as usize;
+        let needed = std::mem::size_of::<u32>()
+            .saturating_add(count.saturating_mul(std::mem::size_of::<MIB_TCPROW_LH>()));
+        if needed > buffer.len() * std::mem::size_of::<u64>() {
+            return None;
+        }
+        let rows = table_ref.table.as_ptr();
+        for index in 0..count {
+            let row = unsafe { &*rows.add(index) };
+            if unsafe { row.Anonymous.State } != MIB_TCP_STATE_LISTEN {
+                continue;
+            }
+            let row_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            if row_port != port {
+                continue;
+            }
+            let addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if addr == Ipv4Addr::LOCALHOST || addr == Ipv4Addr::UNSPECIFIED {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    None
+}
+
 fn port_is_open(port: u16) -> bool {
     use std::net::TcpStream;
-    // Loopback SYN/SYN-ACK is sub-millisecond when listening; 150 ms still covers
-    // heavy startup load without wasting 500 ms per closed-port probe.
+    // Fast-path closed ports in <0.1 ms via GetTcpTable instead of burning 150 ms
+    // per closed loopback connect_timeout during 75 ms polling.
+    #[cfg(windows)]
+    if matches!(tcp_port_listening_ipv4(port), Some(false)) {
+        return false;
+    }
     TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().unwrap(),
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(150),
     )
     .is_ok()
@@ -1641,7 +2111,7 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
             ));
             return false;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(75));
     }
 }
 
@@ -1651,7 +2121,7 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
 fn bring_up(
     server: &VpnServer,
     epoch: u64,
-    dial: Result<String, String>,
+    dial_lookup: DialLookup,
     deadline: Instant,
 ) -> Result<BringUpResult, String> {
     ensure_binaries_present()?;
@@ -1693,7 +2163,8 @@ fn bring_up(
     let core_running = any_vpn_core_running();
     let tun_up = interface_is_connected(TUN_NAME).unwrap_or(true);
     let socks_up = port_is_open(SOCKS_PORT);
-    if core_running || tun_up || socks_up {
+    let ran_stop = core_running || tun_up || socks_up;
+    if ran_stop {
         let stop_nonce = perform_stop();
         let stop_wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10));
         if !wait_until_stopped(stop_wait, stop_nonce.as_deref()) {
@@ -1715,12 +2186,12 @@ fn bring_up(
     }
 
     // The proxy's own hostname cannot be resolved through the proxy (`#538`):
-    // the literal was resolved by the caller, in parallel with the stop above.
+    // the lookup ran on a background thread in parallel with stop/Happ checks above.
     // A missed deadline here is a cancellation, not a failure to report.
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
         return Err("VPN was disconnected while connecting".into());
     }
-    let dial = dial?;
+    let dial = finish_dial_resolution(dial_lookup)?;
 
     // The TUN is chosen now, after the old adapter is gone (its address must not
     // block the candidate) and before the config is written.
@@ -1734,18 +2205,13 @@ fn bring_up(
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
     )
     .map_err(|e| format!("write sing-box config failed: {e}"))?;
-    // Schema validation (`sing-box check`) spawns a full cold copy of the core
-    // (~8 s under Defender on cold boot). Skip it on the happy path; run it only
-    // in the `!tun_ready` diagnostic branch below to surface schema rejections.
+    // Schema validation (`sing-box check`) spawns a full cold copy of the core.
+    // Skip it on the happy path; run it in `!tun_ready` only when the spawned core
+    // exited prematurely or wrote new log lines.
 
-    // Re-check Happ right before claiming the TUN, not just once at the top
-    // of bring_up(): the stop/start sequence above already took several
-    // seconds, which is plenty of time for the user to have connected Happ
-    // (or for Happ's own teardown to still be mid-flight) since the first
-    // check. Skipping this second check let a Happ tunnel that came up *after*
-    // the first check silently fight sing-box for the TUN/WFP resources
-    // instead of getting the clear "Happ is active" error.
-    if active_happ_tun_present()? {
+    // When `perform_stop()` ran (several seconds elapsed since the first check),
+    // re-check Happ right before claiming the TUN. Skip on a clean cold start.
+    if ran_stop && active_happ_tun_present()? {
         unidtk_api::log("vpn: happ-default-tun became active mid-connect; aborting");
         let _ = perform_stop();
         return Err(
@@ -1760,18 +2226,38 @@ fn bring_up(
         return Err("VPN was disconnected while connecting".into());
     }
 
+    let pid_path = vpn_core_pid_path();
+    let log_path = singbox_log_path();
+    let pid_snapshot = snapshot_pid_file(&pid_path);
+    let log_offset = snapshot_log_offset(&log_path);
+
     if let Err(e) = task_start(SINGBOX_TASK) {
         let _ = perform_stop();
         return Err(e);
     }
     unidtk_api::log("vpn: sing-box task started");
 
-    // Cold Windows boots can delay Task Scheduler + elevated helper launch by
-    // 8-12s while dozens of startup tasks compete for CPU/disk; allow up to
-    // 15s (60 × 250 ms) while honoring user disconnect cancellation every tick.
-    const TUN_WAIT_CHECKS: usize = 60;
+    // Two-phase PID-aware TUN wait (75 ms polling):
+    // 1. Wait up to 25 s for vpn-helper to spawn a fresh sing-box PID (while
+    //    checking TUN and SOCKS on every tick in case the PID file races).
+    // 2. Once a fresh PID is observed, give it a full 15 s TUN bring-up budget,
+    //    bailing immediately if that PID exits prematurely or connect is superseded.
+    const POLL_INTERVAL: Duration = Duration::from_millis(75);
+    const SPAWN_WAIT_BUDGET: Duration = Duration::from_secs(25);
+    const TUN_BRINGUP_BUDGET: Duration = Duration::from_secs(15);
+    const WAIT_LOG_INTERVAL: Duration = Duration::from_millis(2500);
+
+    let wait_start = Instant::now();
+    let spawn_deadline = wait_start + SPAWN_WAIT_BUDGET;
+    let mut observed_pid: Option<(u32, Instant)> = None;
+    let mut socks_seen_deadline: Option<Instant> = None;
+    let mut last_log_at = wait_start;
     let mut tun_ready = false;
-    for attempt in 1..=TUN_WAIT_CHECKS {
+    let mut spawned_exited_early = false;
+    let mut attempt = 0usize;
+
+    loop {
+        attempt += 1;
         if superseded() {
             return Err(abandon("VPN was disconnected while connecting"));
         }
@@ -1781,29 +2267,98 @@ fn bring_up(
         if interface_is_connected(TUN_NAME).unwrap_or(false)
             && interface_has_address(TUN_NAME, &tun_literal)
         {
-            unidtk_api::log(format!("vpn: {TUN_NAME} connected at {tun_literal} after {attempt} checks"));
+            unidtk_api::log(format!(
+                "vpn: {TUN_NAME} connected at {tun_literal} after {attempt} checks ({}ms)",
+                wait_start.elapsed().as_millis()
+            ));
             tun_ready = true;
             break;
         }
-        if matches!(attempt, 1 | 10 | 20 | 40 | 60) {
-            unidtk_api::log(format!("vpn: waiting for {TUN_NAME} at {tun_literal}, check {attempt}/{TUN_WAIT_CHECKS}"));
+        if observed_pid.is_none() {
+            if let Some(pid) = read_fresh_pid(&pid_path, &pid_snapshot) {
+                let tun_deadline = Instant::now() + TUN_BRINGUP_BUDGET;
+                observed_pid = Some((pid, tun_deadline));
+                unidtk_api::log(format!(
+                    "vpn: spawned sing-box pid {pid} detected after {}ms; waiting up to {}s for {TUN_NAME} at {tun_literal}",
+                    wait_start.elapsed().as_millis(),
+                    TUN_BRINGUP_BUDGET.as_secs()
+                ));
+                last_log_at = Instant::now();
+            } else if socks_seen_deadline.is_none() && port_is_open(SOCKS_PORT) {
+                socks_seen_deadline = Some(Instant::now() + TUN_BRINGUP_BUDGET);
+                unidtk_api::log(format!(
+                    "vpn: socks port {SOCKS_PORT} opened before vpn_core.pid; waiting up to {}s for {TUN_NAME}",
+                    TUN_BRINGUP_BUDGET.as_secs()
+                ));
+                last_log_at = Instant::now();
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if let Some((pid, tun_deadline)) = observed_pid {
+            if let ProcessState::Exited(code) = process_state(pid) {
+                unidtk_api::log(format!(
+                    "vpn: spawned sing-box pid {pid} exited prematurely (code={code:?})"
+                ));
+                spawned_exited_early = true;
+                break;
+            }
+            if Instant::now() >= tun_deadline {
+                unidtk_api::log(format!(
+                    "vpn: {TUN_NAME} did not come up within {}s after sing-box pid {pid} spawned",
+                    TUN_BRINGUP_BUDGET.as_secs()
+                ));
+                break;
+            }
+        } else if let Some(socks_tun_deadline) = socks_seen_deadline {
+            if Instant::now() >= socks_tun_deadline {
+                unidtk_api::log(format!(
+                    "vpn: {TUN_NAME} did not come up within {}s after SOCKS port opened",
+                    TUN_BRINGUP_BUDGET.as_secs()
+                ));
+                break;
+            }
+        } else if Instant::now() >= spawn_deadline {
+            unidtk_api::log(format!(
+                "vpn: vpn-helper did not spawn sing-box within {}s",
+                SPAWN_WAIT_BUDGET.as_secs()
+            ));
+            break;
+        }
+        if attempt == 1 || last_log_at.elapsed() >= WAIT_LOG_INTERVAL {
+            if let Some((pid, _)) = observed_pid {
+                unidtk_api::log(format!(
+                    "vpn: waiting for {TUN_NAME} at {tun_literal} (pid={pid}, check {attempt}, elapsed={}ms)",
+                    wait_start.elapsed().as_millis()
+                ));
+            } else {
+                unidtk_api::log(format!(
+                    "vpn: waiting for sing-box spawn / {TUN_NAME} at {tun_literal} (check {attempt}, elapsed={}ms)",
+                    wait_start.elapsed().as_millis()
+                ));
+            }
+            last_log_at = Instant::now();
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
     if !tun_ready {
         unidtk_api::log("vpn: wallpaper TUN interface never became connected");
-        log_tail_file("singbox", &singbox_log_path(), 40);
-        log_network_snapshot("singbox-failed");
-        let schema_err = validate_singbox_config(&singbox_config_path()).err();
-        if let Some(ref err) = schema_err {
-            unidtk_api::log(format!("vpn: config validation failed: {err}"));
-        }
+        let has_new_log = log_singbox_delta("singbox", &log_path, log_offset, 40);
+        spawn_network_snapshot("singbox-failed");
+        let schema_err = if spawned_exited_early || has_new_log {
+            let err = validate_singbox_config(&singbox_config_path()).err();
+            if let Some(ref e) = err {
+                unidtk_api::log(format!("vpn: config validation failed: {e}"));
+            }
+            err
+        } else {
+            None
+        };
         // Happ can come up in the ~5s it took sing-box to fail, i.e. after our
         // last check above — surface that as the likely cause instead of the
         // generic message, since users otherwise have no way to tell "server
         // is dead" apart from "Happ is fighting you for the TUN".
         let happ_suspect = active_happ_tun_present().unwrap_or(false);
-        let _ = perform_stop();
+        let stop_nonce = perform_stop();
+        let _ = wait_until_stopped(Duration::from_secs(3), stop_nonce.as_deref());
         if let Some(err) = schema_err {
             return Err(err);
         }
@@ -1817,31 +2372,57 @@ fn bring_up(
     }
     // SOCKS inbound readiness: the probe below (and the status watchdog) talk
     // to the tunnel through it, so make sure it is up before reporting success.
+    const SOCKS_WAIT_BUDGET: Duration = Duration::from_secs(5);
+    let socks_start = Instant::now();
+    let socks_deadline = socks_start + SOCKS_WAIT_BUDGET;
+    let mut socks_last_log = socks_start;
     let mut socks_ready = false;
-    for attempt in 1..=20 {
+    let mut socks_attempt = 0usize;
+    loop {
+        socks_attempt += 1;
         if superseded() {
             return Err(abandon("VPN was disconnected while connecting"));
         }
         if port_is_open(SOCKS_PORT) {
             unidtk_api::log(format!(
-                "vpn: socks port {SOCKS_PORT} opened after {attempt} checks"
+                "vpn: socks port {SOCKS_PORT} opened after {socks_attempt} checks ({}ms)",
+                socks_start.elapsed().as_millis()
             ));
             socks_ready = true;
             break;
         }
-        if attempt == 1 || attempt == 10 || attempt == 20 {
-            unidtk_api::log(format!("vpn: waiting for socks port {SOCKS_PORT}, check {attempt}/20"));
+        if let Some((pid, _)) = observed_pid {
+            if let ProcessState::Exited(code) = process_state(pid) {
+                unidtk_api::log(format!(
+                    "vpn: sing-box pid {pid} exited before opening SOCKS port (code={code:?})"
+                ));
+                break;
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if Instant::now() >= socks_deadline {
+            break;
+        }
+        if socks_attempt == 1 || socks_last_log.elapsed() >= WAIT_LOG_INTERVAL {
+            unidtk_api::log(format!(
+                "vpn: waiting for socks port {SOCKS_PORT} (check {socks_attempt}, elapsed={}ms)",
+                socks_start.elapsed().as_millis()
+            ));
+            socks_last_log = Instant::now();
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
     if !socks_ready {
         unidtk_api::log("vpn: sing-box socks port never opened");
-        log_tail_file("singbox", &singbox_log_path(), 40);
-        let _ = perform_stop();
+        let _ = log_singbox_delta("singbox", &log_path, log_offset, 40);
+        let stop_nonce = perform_stop();
+        let _ = wait_until_stopped(Duration::from_secs(3), stop_nonce.as_deref());
         return Err("sing-box did not open its local SOCKS port in time (see singbox.log)".into());
     }
 
-    let probe_deadline = deadline.min(Instant::now() + PROBE_BUDGET);
+    let now = Instant::now();
+    let probe_deadline = deadline
+        .max(now + PROBE_MIN_WINDOW)
+        .min(now + PROBE_BUDGET);
     let latency_ms = match probe_vpn_transport(probe_deadline) {
         Ok(latency_ms) => {
             unidtk_api::log(format!("vpn: proxy probe OK latency={latency_ms}ms"));
@@ -1849,7 +2430,7 @@ fn bring_up(
         }
         Err(error) => {
             unidtk_api::log(format!("vpn: proxy probe failed: {error}"));
-            log_tail_file("singbox", &singbox_log_path(), 20);
+            let _ = log_singbox_delta("singbox", &log_path, log_offset, 20);
             return Err(abandon(&format!("the server carries no traffic: {error}")));
         }
     };
@@ -1868,9 +2449,7 @@ fn bring_up(
     // `connected = true` has already been committed and returned to the
     // frontend, so it can never delay that commit. `pre_ip_handle` is handed
     // back via `BringUpResult` for that later thread to join.
-    std::thread::spawn(|| {
-        log_network_snapshot("connected");
-    });
+    spawn_network_snapshot("connected");
 
     unidtk_api::log("vpn: bring_up connected OK");
     Ok(BringUpResult {
@@ -2357,14 +2936,134 @@ fn groups_status(runtime: &VpnRuntime) -> serde_json::Value {
     json!({ "subscription_revision": snapshot.as_ref().map(|s| s.revision), "groups": groups })
 }
 
-fn ensure_servers(runtime: &VpnRuntime, settings_store: &SettingsStore, snapshot: &Snapshot) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheResolution {
+    Ready { spawn_bg_refresh: bool },
+    NeedBlockingFetch,
+}
+
+fn try_populate_from_cache(
+    runtime: &VpnRuntime,
+    settings_store: &SettingsStore,
+    snapshot: &Snapshot,
+    requested_tag: Option<&str>,
+) -> CacheResolution {
+    let requested = requested_tag.filter(|t| !t.is_empty());
+    let tag_covered = |servers: &[VpnServer]| requested.is_none_or(|t| servers.iter().any(|s| s.key == t));
+
+    {
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.use_subscription(snapshot.revision);
+        if inner.fetched {
+            return CacheResolution::Ready { spawn_bg_refresh: false };
+        }
+        if !inner.servers.is_empty() {
+            if tag_covered(&inner.servers) {
+                let spawn_bg_refresh = inner.bg_refresh_revision != Some(snapshot.revision);
+                if spawn_bg_refresh {
+                    inner.bg_refresh_revision = Some(snapshot.revision);
+                }
+                return CacheResolution::Ready { spawn_bg_refresh };
+            }
+            return CacheResolution::NeedBlockingFetch;
+        }
+    }
+
+    if snapshot.subscriptions.is_empty() {
+        return CacheResolution::NeedBlockingFetch;
+    }
+
+    let mut cached_servers = Vec::new();
+    let mut cached_groups = Vec::with_capacity(snapshot.subscriptions.len());
+    for sub in &snapshot.subscriptions {
+        let cached = settings_store.load_servers_cache(&sub.id);
+        if !cached.is_empty() {
+            cached_servers.extend(cached);
+            cached_groups.push(Group {
+                id: sub.id.clone(),
+                host: subscription::provider_host(&sub.url),
+                ..Group::default()
+            });
+        }
+    }
+    if cached_servers.is_empty() {
+        return CacheResolution::NeedBlockingFetch;
+    }
+
     let mut inner = runtime.inner.lock().unwrap();
     inner.use_subscription(snapshot.revision);
-    if inner.fetched || !inner.servers.is_empty() {
-        return Ok(());
+    if inner.fetched {
+        return CacheResolution::Ready { spawn_bg_refresh: false };
     }
-    drop(inner);
-    fetch_into(runtime, settings_store, snapshot, false)
+    if inner.servers.is_empty() {
+        inner.servers = cached_servers;
+        inner.groups = cached_groups;
+        inner.fetched = false;
+    }
+    if tag_covered(&inner.servers) {
+        let spawn_bg_refresh = inner.bg_refresh_revision != Some(snapshot.revision);
+        if spawn_bg_refresh {
+            inner.bg_refresh_revision = Some(snapshot.revision);
+        }
+        CacheResolution::Ready { spawn_bg_refresh }
+    } else {
+        CacheResolution::NeedBlockingFetch
+    }
+}
+
+fn ensure_servers_with(
+    runtime: &VpnRuntime,
+    settings_store: &SettingsStore,
+    snapshot: &Snapshot,
+    requested_tag: Option<&str>,
+    spawn_bg_refresh: impl FnOnce(),
+    blocking_fetch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match try_populate_from_cache(runtime, settings_store, snapshot, requested_tag) {
+        CacheResolution::Ready {
+            spawn_bg_refresh: true,
+        } => {
+            unidtk_api::log("vpn: using cached servers; refreshing subscription in background");
+            spawn_bg_refresh();
+            Ok(())
+        }
+        CacheResolution::Ready {
+            spawn_bg_refresh: false,
+        } => Ok(()),
+        CacheResolution::NeedBlockingFetch => blocking_fetch(),
+    }
+}
+
+fn ensure_servers_for(
+    runtime: &VpnRuntime,
+    settings_store: &'static SettingsStore,
+    snapshot: &Snapshot,
+    requested_tag: Option<&str>,
+) -> Result<(), String> {
+    ensure_servers_with(
+        runtime,
+        settings_store,
+        snapshot,
+        requested_tag,
+        || {
+            let bg_runtime = runtime.clone();
+            let bg_snapshot = snapshot.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = fetch_into(&bg_runtime, settings_store, &bg_snapshot, false) {
+                    unidtk_api::log(format!("vpn: background subscription refresh failed: {error}"));
+                }
+            });
+        },
+        || fetch_into(runtime, settings_store, snapshot, false),
+    )
+}
+
+fn ensure_servers(
+    runtime: &VpnRuntime,
+    settings_store: &'static SettingsStore,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    ensure_servers_for(runtime, settings_store, snapshot, None)
 }
 
 /// A subscription's servers with their keys (`<subscription id>/<tag>`): two providers
@@ -2393,7 +3092,7 @@ fn fetch_into(runtime: &VpnRuntime, settings_store: &SettingsStore, snapshot: &S
     let _fetch = FETCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !force {
         let inner = runtime.inner.lock().unwrap();
-        if inner.servers_revision == snapshot.revision && (inner.fetched || !inner.servers.is_empty()) {
+        if inner.servers_revision == snapshot.revision && inner.fetched {
             return Ok(());
         }
     }
@@ -2561,9 +3260,10 @@ pub fn connect(
     if runtime.inner.lock().unwrap().connecting {
         return already_connecting();
     }
-    // The subscription fetch, when the list is empty, runs without the runtime lock.
+    // Populate cached servers immediately when available (spawning background refresh)
+    // and only block on HTTP if cache is empty or explicit `tag` is absent from cache.
     let snapshot = settings_store.snapshot(subscription_revision)?;
-    ensure_servers(runtime, settings_store, &snapshot)?;
+    ensure_servers_for(runtime, settings_store, &snapshot, tag.as_deref())?;
     let (server, epoch) = {
         let mut inner = runtime.inner.lock().unwrap();
         if inner.connecting {
@@ -2576,19 +3276,15 @@ pub fn connect(
         (server, epoch)
     };
 
-    // The dial literal is resolved here, before bring_up's long stop/start: the
-    // lookup then overlaps the stop instead of extending the wait, and it runs
-    // unlocked (r[kernel.no-blocking-main-thread]). A failure is a real error:
-    // a config that cannot dial must never be written (`#538`).
-    let lookup_host = server.host.clone();
-    let dial = std::thread::spawn(move || resolve_ipv4(&lookup_host))
-        .join()
-        .unwrap_or_else(|_| Err("the resolver thread panicked".into()));
+    // Start dial resolution here and pass the JoinHandle into `bring_up()` so DNS
+    // lookup overlaps `any_vpn_core_running` / `perform_stop` / `active_happ_tun_present`;
+    // IPv4 literals fast-path without spawning a thread (`#538`).
+    let dial_lookup = begin_dial_resolution(&server.host);
 
     // Held to the end: a disconnect or a server check waits for this bring-up (and its
     // cleanup below) instead of running its stop in the middle of it.
     let _lifecycle = lifecycle();
-    let result = bring_up(&server, epoch, dial, Instant::now() + CONNECT_BUDGET);
+    let result = bring_up(&server, epoch, dial_lookup, Instant::now() + CONNECT_BUDGET);
 
     let mut inner = runtime.inner.lock().unwrap();
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
@@ -2859,21 +3555,67 @@ pub fn auto_connect_on_startup(runtime: VpnRuntime) {
             }
             false
         };
-        // At logon the network often comes up after the app: a connect then is refused
-        // for carrying no traffic, so wait until the subscription's host resolves.
-        let host = subscription_host(&waited_for.url);
+        // At logon the network often comes up after the app: prefer the cached target
+        // VPN server's host (avoiding unnecessary DNS wait if it is already an IP literal
+        // and checking for an UP non-loopback IPv4 default route instead), falling back
+        // to the subscription host only when the cache is empty.
+        let cached_servers: Vec<VpnServer> = store()
+            .map(|s| {
+                subscriptions
+                    .iter()
+                    .flat_map(|sub| s.load_servers_cache(&sub.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let host = auto_connect_wait_host(&cached_servers, &remembered, &waited_for.url);
+        let is_ip_literal = host.trim().parse::<std::net::IpAddr>().is_ok();
         let waited = Instant::now();
-        while let Err(error) = resolve_ipv4(&host) {
-            if waited.elapsed() >= AUTO_CONNECT_NETWORK_WAIT {
-                unidtk_api::log(format!("vpn: auto-connect: no network after {} s ({error}); trying anyway", waited.elapsed().as_secs()));
+        let mut wait_step = 0usize;
+        let mut logged_route_wait = false;
+        const NETWORK_WAIT_BACKOFF_MS: [u64; 4] = [300, 500, 1000, 2000];
+        loop {
+            let network_ready = if is_ip_literal {
+                Ok(has_ipv4_default_route())
+            } else {
+                resolve_ipv4(&host).map(|_| true)
+            };
+            match network_ready {
+                Ok(true) => break,
+                Ok(false) => {
+                    if !logged_route_wait {
+                        unidtk_api::log(format!(
+                            "vpn: auto-connect waiting for IPv4 default route before connecting to {host}"
+                        ));
+                        logged_route_wait = true;
+                    }
+                }
+                Err(error) => {
+                    if waited.elapsed() >= AUTO_CONNECT_NETWORK_WAIT {
+                        unidtk_api::log(format!(
+                            "vpn: auto-connect: no network after {} s ({error}); trying anyway",
+                            waited.elapsed().as_secs()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if is_ip_literal && waited.elapsed() >= AUTO_CONNECT_NETWORK_WAIT {
+                unidtk_api::log(format!(
+                    "vpn: auto-connect: no IPv4 default route after {} s; trying anyway",
+                    waited.elapsed().as_secs()
+                ));
                 break;
             }
             if cancelled("while waiting for the network") {
                 return;
             }
-            std::thread::sleep(Duration::from_secs(3));
+            let pause = Duration::from_millis(
+                NETWORK_WAIT_BACKOFF_MS[wait_step.min(NETWORK_WAIT_BACKOFF_MS.len() - 1)],
+            );
+            wait_step += 1;
+            std::thread::sleep(pause);
         }
-        let pauses = [2, 5, 10];
+        let pauses = [1, 3, 8];
         for attempt in 1..=pauses.len() + 1 {
             if cancelled("during attempts") {
                 return;
@@ -2899,6 +3641,20 @@ pub fn auto_connect_on_startup(runtime: VpnRuntime) {
 
 /// How long auto-connect at logon waits for the network before its first attempt.
 const AUTO_CONNECT_NETWORK_WAIT: Duration = Duration::from_secs(90);
+
+fn auto_connect_wait_host(
+    cached_servers: &[VpnServer],
+    remembered: &str,
+    fallback_sub_url: &str,
+) -> String {
+    let remembered_opt = (!remembered.is_empty()).then_some(remembered);
+    if let Ok((server, _)) = pick_server(cached_servers, None, remembered_opt) {
+        if !server.host.trim().is_empty() {
+            return server.host;
+        }
+    }
+    subscription_host(fallback_sub_url)
+}
 
 /// The host part of a subscription URL: what must resolve before a connect can work.
 fn subscription_host(url: &str) -> String {
@@ -3185,16 +3941,19 @@ mod subscription_tests {
                 friendly_name: "wallpaper-tun".into(),
                 oper_up: true,
                 ipv4_addrs: vec!["172.19.0.1".parse().unwrap()],
+                ..Default::default()
             },
             super::AdapterSnapshot {
                 friendly_name: "happ-default-tun".into(),
                 oper_up: false,
                 ipv4_addrs: vec!["172.19.0.5".parse().unwrap()],
+                ..Default::default()
             },
             super::AdapterSnapshot {
                 friendly_name: "Happ-TUN".into(),
                 oper_up: true,
                 ipv4_addrs: vec!["172.20.0.1".parse().unwrap()],
+                ..Default::default()
             },
         ];
         assert!(super::adapter_matches_connected(&adapters, "wallpaper-tun"));
@@ -3311,6 +4070,356 @@ mod subscription_tests {
         assert!(tail.starts_with("line "), "{tail:?}");
         assert!(tail.ends_with("line 1999\n"), "{tail:?}");
     }
+
+    #[test]
+    fn dial_resolution_fast_paths_ipv4_literals_without_spawning() {
+        assert_eq!(
+            super::resolve_ipv4_literal("158.160.199.68").as_deref(),
+            Some("158.160.199.68")
+        );
+        assert_eq!(
+            super::resolve_ipv4_literal(" 1.1.1.1 ").as_deref(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(super::resolve_ipv4_literal("vpn.example.com"), None);
+        assert_eq!(super::resolve_ipv4_literal("2001:db8::1"), None);
+        assert_eq!(super::resolve_ipv4_literal(""), None);
+
+        let lookup = super::begin_dial_resolution(" 10.20.30.40 ");
+        assert!(matches!(lookup, super::DialLookup::Immediate(Ok(_))));
+        assert_eq!(super::finish_dial_resolution(lookup).unwrap(), "10.20.30.40");
+    }
+
+    #[test]
+    fn auto_connect_route_matcher_requires_up_non_loopback_ipv4_default_route() {
+        let loopback = super::AdapterSnapshot {
+            friendly_name: "Loopback Pseudo-Interface 1".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["127.0.0.1".parse().unwrap()],
+            if_index: 1,
+            if_type: 24,
+            is_loopback: true,
+            ..Default::default()
+        };
+        let down_wifi = super::AdapterSnapshot {
+            friendly_name: "Wi-Fi".into(),
+            description: "Intel(R) Wi-Fi 6 AX201 160MHz".into(),
+            oper_up: false,
+            ipv4_addrs: vec!["192.168.1.50".parse().unwrap()],
+            if_index: 9,
+            if_type: 71,
+            is_loopback: false,
+        };
+        let tun = super::AdapterSnapshot {
+            friendly_name: "wallpaper-tun".into(),
+            description: "Wintun Userspace Tunnel".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["172.19.0.1".parse().unwrap()],
+            if_index: 42,
+            if_type: 53,
+            is_loopback: false,
+        };
+        let zerotier = super::AdapterSnapshot {
+            friendly_name: "ZeroTier One [154a350c86e8863b]".into(),
+            description: "ZeroTier Virtual Port".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["25.10.20.30".parse().unwrap()],
+            if_index: 27,
+            if_type: 6,
+            is_loopback: false,
+        };
+        let tailscale = super::AdapterSnapshot {
+            friendly_name: "Tailscale".into(),
+            description: "Tailscale Tunnel".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["100.64.0.1".parse().unwrap()],
+            if_index: 8,
+            if_type: 53,
+            is_loopback: false,
+        };
+        let happ = super::AdapterSnapshot {
+            friendly_name: "happ-xray".into(),
+            description: "Happ Tunnel".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["172.20.0.1".parse().unwrap()],
+            if_index: 71,
+            if_type: 53,
+            is_loopback: false,
+        };
+        let tunnel_iftype = super::AdapterSnapshot {
+            friendly_name: "Corporate VPN".into(),
+            description: "IKEv2 Tunnel".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["10.99.0.2".parse().unwrap()],
+            if_index: 77,
+            if_type: 131,
+            is_loopback: false,
+        };
+        let eth = super::AdapterSnapshot {
+            friendly_name: "Ethernet".into(),
+            description: "USB2.0 Ethernet Adapter".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["192.168.1.10".parse().unwrap()],
+            if_index: 11,
+            if_type: 6,
+            is_loopback: false,
+        };
+        let wifi = super::AdapterSnapshot {
+            friendly_name: "Беспроводная сеть".into(),
+            description: "Intel(R) Wi-Fi 6 AX201 160MHz".into(),
+            oper_up: true,
+            ipv4_addrs: vec!["192.168.1.50".parse().unwrap()],
+            if_index: 9,
+            if_type: 71,
+            is_loopback: false,
+        };
+        let default_on_eth = super::DefaultRouteCandidate {
+            if_index: 11,
+            prefix_len: 0,
+            loopback: false,
+            metric: 25,
+        };
+        let default_on_wifi = super::DefaultRouteCandidate {
+            if_index: 9,
+            prefix_len: 0,
+            loopback: false,
+            metric: 50,
+        };
+        let default_on_loopback = super::DefaultRouteCandidate {
+            if_index: 1,
+            prefix_len: 0,
+            loopback: true,
+            metric: 0,
+        };
+        let zerotier_dummy_default = super::DefaultRouteCandidate {
+            if_index: 27,
+            prefix_len: 0,
+            loopback: false,
+            metric: 9999,
+        };
+        let zerotier_low_metric_default = super::DefaultRouteCandidate {
+            if_index: 27,
+            prefix_len: 0,
+            loopback: false,
+            metric: 50,
+        };
+        let tailscale_default = super::DefaultRouteCandidate {
+            if_index: 8,
+            prefix_len: 0,
+            loopback: false,
+            metric: 5,
+        };
+        let happ_default = super::DefaultRouteCandidate {
+            if_index: 71,
+            prefix_len: 0,
+            loopback: false,
+            metric: 0,
+        };
+        let tunnel_default = super::DefaultRouteCandidate {
+            if_index: 77,
+            prefix_len: 0,
+            loopback: false,
+            metric: 10,
+        };
+        let high_metric_on_eth = super::DefaultRouteCandidate {
+            if_index: 11,
+            prefix_len: 0,
+            loopback: false,
+            metric: 9999,
+        };
+        let subnet_on_eth = super::DefaultRouteCandidate {
+            if_index: 11,
+            prefix_len: 24,
+            loopback: false,
+            metric: 10,
+        };
+
+        // Loopback, down Wi-Fi, wallpaper-tun, ZeroTier (both metric 9999 and 50),
+        // Tailscale, Happ, and IF_TYPE_TUNNEL adapters alone must not skip the wait.
+        assert!(!super::has_usable_ipv4_default_route(
+            &[
+                loopback.clone(),
+                down_wifi.clone(),
+                tun.clone(),
+                zerotier.clone(),
+                tailscale.clone(),
+                happ.clone(),
+                tunnel_iftype.clone(),
+            ],
+            &[
+                default_on_loopback,
+                zerotier_dummy_default,
+                zerotier_low_metric_default,
+                tailscale_default,
+                happ_default,
+                tunnel_default,
+                default_on_eth,
+            ]
+        ));
+        // Even a real NIC must not pass with only a subnet route or a dummy metric >= 9000 route.
+        assert!(!super::has_usable_ipv4_default_route(
+            &[eth.clone()],
+            &[subnet_on_eth, high_metric_on_eth, default_on_loopback]
+        ));
+        // Real Ethernet or Wi-Fi default route passes cleanly alongside overlay tunnels.
+        assert!(super::has_usable_ipv4_default_route(
+            &[loopback.clone(), down_wifi, tun, zerotier.clone(), tailscale, happ, eth],
+            &[subnet_on_eth, zerotier_dummy_default, default_on_eth]
+        ));
+        assert!(super::has_usable_ipv4_default_route(
+            &[loopback, zerotier, wifi],
+            &[zerotier_dummy_default, default_on_wifi]
+        ));
+    }
+
+    #[test]
+    fn singbox_log_delta_reads_only_new_bytes_and_handles_rotation() {
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = TempFile(
+            std::env::temp_dir().join(format!("unidtk-singbox-delta-{}.log", std::process::id())),
+        );
+        let _ = std::fs::remove_file(&path.0);
+
+        // Missing file -> None.
+        assert_eq!(super::read_log_delta(&path.0, 0).unwrap(), None);
+
+        // Unchanged file -> None (stale lines from yesterday are never re-logged).
+        let old = "yesterday error line\n";
+        std::fs::write(&path.0, old).unwrap();
+        let saved = super::snapshot_log_offset(&path.0);
+        assert_eq!(saved, old.len() as u64);
+        assert_eq!(super::read_log_delta(&path.0, saved).unwrap(), None);
+
+        // Appended lines -> only the newly added bytes.
+        let mut content = old.to_string();
+        content.push_str("fresh error 1\nfresh error 2\n");
+        std::fs::write(&path.0, &content).unwrap();
+        assert_eq!(
+            super::read_log_delta(&path.0, saved).unwrap().as_deref(),
+            Some("fresh error 1\nfresh error 2\n")
+        );
+
+        // Rotated/truncated file (smaller than saved offset) -> reads from byte 0.
+        let rotated = "rotated new attempt\n";
+        std::fs::write(&path.0, rotated).unwrap();
+        assert_eq!(
+            super::read_log_delta(&path.0, saved + 500).unwrap().as_deref(),
+            Some(rotated)
+        );
+    }
+
+    #[test]
+    fn parallel_probe_returns_first_winner_and_falls_back_to_second_wave() {
+        let wave1 = ["http://slow.local", "http://fail.local", "http://fast.local"];
+        let wave2 = ["http://wave2.local"];
+        let start = Instant::now();
+        let res = super::probe_endpoints_parallel(
+            &[&wave1, &wave2],
+            start + Duration::from_secs(3),
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            |url, _timeout| match url {
+                "http://slow.local" => {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    Ok(1200)
+                }
+                "http://fail.local" => Err("reset".into()),
+                "http://fast.local" => {
+                    std::thread::sleep(Duration::from_millis(15));
+                    Ok(15)
+                }
+                _ => Err("unexpected".into()),
+            },
+        );
+        assert_eq!(res.unwrap(), 15);
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "winner waited for slow sibling: {:?}",
+            start.elapsed()
+        );
+
+        // Wave 1 all fail -> pauses and falls back to Wave 2.
+        let seen_wave2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_wave2_probe = std::sync::Arc::clone(&seen_wave2);
+        let res2 = super::probe_endpoints_parallel(
+            &[&wave1, &wave2],
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(400),
+            Duration::from_millis(20),
+            move |url, _timeout| {
+                if url == "http://wave2.local" {
+                    seen_wave2_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(22)
+                } else {
+                    Err("wave1 down".into())
+                }
+            },
+        );
+        assert_eq!(res2.unwrap(), 22);
+        assert!(seen_wave2.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn parallel_probe_accepts_loopback_http_status_while_sibling_hangs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let hang_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_port = hang_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in hang_listener.incoming().flatten() {
+                held.push(stream);
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let hang_url = format!("http://127.0.0.1:{hang_port}/");
+        let ok_url = format!("http://127.0.0.1:{ok_port}/status");
+        let urls = [hang_url.as_str(), ok_url.as_str()];
+        let start = Instant::now();
+        let latency = super::probe_endpoints_parallel(
+            &[&urls],
+            start + Duration::from_secs(4),
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            |url, timeout| {
+                let req_start = Instant::now();
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(timeout)
+                    .timeout_read(timeout)
+                    .build();
+                match agent.get(url).timeout(timeout).call() {
+                    Ok(_) | Err(ureq::Error::Status(_, _)) => {
+                        Ok(req_start.elapsed().as_millis().min(u32::MAX as u128) as u32)
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            },
+        )
+        .unwrap();
+        assert!(latency < 1000, "unexpectedly slow loopback win: {latency}ms");
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "parallel loopback race waited on hanging socket: {:?}",
+            start.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3361,5 +4470,136 @@ mod settings_contract_tests {
         assert_eq!(checked, json!(["https://a.example/s", "https://b.example/s"]));
         assert!(module.check_setting("subscriptions", &json!([]), json!(["https://a.example/s", "https://a.example/s"])).unwrap_err().contains("уже есть"));
         assert!(module.check_setting("subscriptions", &json!([]), json!(["happ://crypt4/x"])).unwrap_err().starts_with("Подписка 1:"));
+    }
+
+    #[test]
+    fn ensure_servers_uses_cache_first_and_spawns_single_background_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = Arc::new(InMemoryModuleDb::new());
+        let store = SettingsStore::new(db, std::env::temp_dir().join("unidtk-vpn-cache-first-none"));
+        let declared = Arc::new(InMemorySettings::new(DECLARED_SETTINGS));
+        store.declare(declared.clone());
+        declared
+            .set("subscriptions", json!(["https://sub.example/token"]), None)
+            .unwrap();
+        let snapshot = store.snapshot(None).unwrap();
+        let sub_id = snapshot.subscriptions[0].id.clone();
+
+        // Empty cache -> must block on network fetch.
+        let runtime_empty = super::VpnRuntime::default();
+        let bg_spawns = AtomicUsize::new(0);
+        let blocking_fetches = AtomicUsize::new(0);
+        super::ensure_servers_with(
+            &runtime_empty,
+            &store,
+            &snapshot,
+            None,
+            || {
+                bg_spawns.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                blocking_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(bg_spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(blocking_fetches.load(Ordering::SeqCst), 1);
+
+        // Populate disk cache for the subscription.
+        let mut s1 = super::parse_vless_line("vless://id@de1.example:443#Germany").unwrap();
+        s1.key = format!("{sub_id}/Germany");
+        s1.group = sub_id.clone();
+        let mut s2 = super::parse_vless_line("vless://id@64.188.82.140:443#DirectIP").unwrap();
+        s2.key = format!("{sub_id}/DirectIP");
+        s2.group = sub_id.clone();
+        store.save_servers_cache(&sub_id, &[s1, s2]).unwrap();
+
+        // Cache hit -> returns immediately without blocking fetch, publishes with fetched=false,
+        // and spawns exactly one background refresh.
+        let runtime = super::VpnRuntime::default();
+        bg_spawns.store(0, Ordering::SeqCst);
+        blocking_fetches.store(0, Ordering::SeqCst);
+        super::ensure_servers_with(
+            &runtime,
+            &store,
+            &snapshot,
+            None,
+            || {
+                bg_spawns.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                blocking_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(bg_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(blocking_fetches.load(Ordering::SeqCst), 0);
+        {
+            let inner = runtime.inner.lock().unwrap();
+            assert!(!inner.fetched);
+            assert_eq!(inner.servers.len(), 2);
+            assert_eq!(inner.groups.len(), 1);
+        }
+
+        // Second call while still stale (`fetched=false`) -> covered by cache, no second bg spawn.
+        super::ensure_servers_with(
+            &runtime,
+            &store,
+            &snapshot,
+            Some(&format!("{sub_id}/Germany")),
+            || {
+                bg_spawns.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                blocking_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(bg_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(blocking_fetches.load(Ordering::SeqCst), 0);
+
+        // Explicit tag missing from stale cache -> blocks on network fetch so a newly added
+        // server can still be discovered.
+        super::ensure_servers_with(
+            &runtime,
+            &store,
+            &snapshot,
+            Some(&format!("{sub_id}/BrandNew")),
+            || {
+                bg_spawns.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                blocking_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(blocking_fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_connect_wait_host_prefers_cached_server_over_subscription() {
+        let mut s1 = super::parse_vless_line("vless://id@edge1.example:443#Edge1").unwrap();
+        s1.key = "sub1/Edge1".into();
+        let mut s2 = super::parse_vless_line("vless://id@64.188.82.140:443#Edge2").unwrap();
+        s2.key = "sub1/Edge2".into();
+        let cached = vec![s1, s2];
+
+        assert_eq!(
+            super::auto_connect_wait_host(&cached, "sub1/Edge2", "https://zestful.bond/sub"),
+            "64.188.82.140"
+        );
+        assert_eq!(
+            super::auto_connect_wait_host(&cached, "sub1/Gone", "https://zestful.bond/sub"),
+            "edge1.example"
+        );
+        assert_eq!(
+            super::auto_connect_wait_host(&[], "sub1/Edge2", "https://zestful.bond/sub"),
+            "zestful.bond"
+        );
     }
 }

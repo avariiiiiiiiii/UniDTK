@@ -27,6 +27,7 @@
     <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>2</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>

@@ -31,6 +31,7 @@ use std::process::{Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
 /// VPN state: sing-box config, PID, stop markers.
 fn data_dir() -> PathBuf {
@@ -160,7 +161,7 @@ fn start() -> i32 {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | NORMAL_PRIORITY_CLASS)
         .spawn()
     {
         Ok(child) => {

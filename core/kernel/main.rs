@@ -39,47 +39,60 @@ use crate::log_store::LogStore;
 use crate::unidtk_db::UniDtkDatabase;
 
 use std::{
-    fs::{File, OpenOptions},
-    io::Write,
     sync::{Arc, Mutex, OnceLock},
     thread,
     time::Duration,
 };
 
-/// Single shared append handle so concurrent `log_line` callers cannot splice
-/// partial writes mid-line (receiver thread + command threads).
-static LOG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
-
-fn append_log_file(message: &str) {
-    let slot = LOG_FILE.get_or_init(|| {
-        let dir = unidtk_api::paths::logs_dir();
-        let opened = if std::fs::create_dir_all(&dir).is_ok() {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("unidtk.log"))
-                .ok()
-        } else {
-            None
-        };
-        Mutex::new(opened)
-    });
-
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(file) = guard.as_mut() {
-            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-            let _ = writeln!(file, "[{timestamp}] {message}");
-            let _ = file.flush();
-        }
-    }
-}
+const WARM_DATA_OPEN_THRESHOLD_MS: u64 = 150;
+const COLD_LOGS_OPEN_FALLBACK: Duration = Duration::from_secs(5);
 
 pub(crate) fn log_line(message: impl AsRef<str>) {
-    let message = message.as_ref();
-    if !crate::logging::is_ready() {
-        append_log_file(message);
-    }
     crate::logging::log_backend("unidtk", message);
+}
+
+fn should_defer_logs_open(data_open_ms: u64) -> bool {
+    data_open_ms >= WARM_DATA_OPEN_THRESHOLD_MS
+}
+
+struct DataOpenSignal {
+    elapsed_ms: Mutex<Option<u64>>,
+    cv: std::sync::Condvar,
+}
+
+impl DataOpenSignal {
+    fn new() -> Self {
+        Self {
+            elapsed_ms: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn complete(&self, ms: u64) {
+        let mut guard = self
+            .elapsed_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(ms);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) -> u64 {
+        let mut guard = self
+            .elapsed_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.is_none() && !is_shutting_down() {
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, Duration::from_millis(250))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+        guard.unwrap_or(u64::MAX)
+    }
 }
 
 /// Native Rune is the sole desktop host.
@@ -452,6 +465,24 @@ mod shutdown_latch_tests {
             "a stuck first caller does not hold the second forever"
         );
     }
+
+    #[test]
+    fn logs_open_defers_only_on_cold_data_open() {
+        assert!(!super::should_defer_logs_open(17));
+        assert!(!super::should_defer_logs_open(149));
+        assert!(super::should_defer_logs_open(150));
+        assert!(super::should_defer_logs_open(6056));
+
+        let signal = std::sync::Arc::new(super::DataOpenSignal::new());
+        let tx = signal.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.complete(42);
+            tx.complete(999);
+        });
+        assert_eq!(signal.wait(), 42);
+        setter.join().unwrap();
+    }
 }
 
 fn main() {
@@ -464,12 +495,20 @@ fn main() {
         Ok(Some(guard)) => guard,
         Ok(None) => return,
         Err(err) => {
+            crate::logging::ensure_file(unidtk_api::paths::logs_dir().join("unidtk.log"));
             log_line(format!("startup: single-instance mutex failed: {err}"));
             return;
         }
     };
 
+    // Rotate `unidtk.log` once before opening it (and only in the single primary
+    // instance so a secondary forwarder never races the running process).
+    let log_rotated =
+        crate::logging::init_early_file(unidtk_api::paths::logs_dir().join("unidtk.log"));
     log_line("main: start");
+    if log_rotated {
+        log_line("startup: rotated unidtk.log -> unidtk.log.1 (> 5 MiB)");
+    }
     let startup_started = std::time::Instant::now();
 
     // Launch the native Rune desktop host immediately on a background thread
@@ -478,9 +517,11 @@ fn main() {
     host_supervisor::prewarm_host_async();
 
     let app = KernelHandle::new();
+    let data_signal = Arc::new(DataOpenSignal::new());
 
     // Open data store in background while registry/tray/session-end initialize.
-    let data_bootstrap = thread::spawn(|| {
+    let data_signal_tx = data_signal.clone();
+    let data_bootstrap = thread::spawn(move || {
         let started = std::time::Instant::now();
         let path = UniDtkDatabase::default_path();
         match library_migration::backup_before_migration(&path) {
@@ -508,19 +549,32 @@ fn main() {
                 Err(error) => log_line(format!("explorer: tabs migration failed: {error}")),
             }
         }
-        log_line(format!(
-            "startup: data open {} ms",
-            started.elapsed().as_millis()
-        ));
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        log_line(format!("startup: data open {} ms", elapsed_ms));
+        data_signal_tx.complete(if result.is_ok() { elapsed_ms } else { 0 });
         result
     });
 
-    // Open log store completely asynchronously so slow cold-boot redb open never
-    // sits on the critical path of WS bind or native desktop startup.
+    // Open log store off the cold-boot critical path: wait for `unidtk.redb` open
+    // first, and on cold boots (>= 150 ms data open) defer until the native desktop
+    // host reports ready or the fallback timeout expires.
     let logs_app = app.clone();
+    let logs_data_signal = data_signal.clone();
     thread::Builder::new()
         .name("unidtk-logs-open".into())
         .spawn(move || {
+            let data_open_ms = logs_data_signal.wait();
+            if is_shutting_down() {
+                crate::logging::discard_pre_init();
+                return;
+            }
+            if should_defer_logs_open(data_open_ms) {
+                let _ = host_supervisor::wait_until_ready(COLD_LOGS_OPEN_FALLBACK);
+            }
+            if is_shutting_down() {
+                crate::logging::discard_pre_init();
+                return;
+            }
             let started = std::time::Instant::now();
             match LogStore::open(LogStore::default_path()).map(Arc::new) {
                 Ok(store) => {
@@ -536,6 +590,7 @@ fn main() {
                     log_line("setup: log store ready (unidtk_logs.redb)");
                 }
                 Err(error) => {
+                    crate::logging::discard_pre_init();
                     log_line(format!("setup: log redb open failed (file log only): {error}"));
                 }
             }
@@ -582,10 +637,11 @@ fn main() {
     // Await data store before initializing modules and serving WS/IPC.
     {
         let db_path = UniDtkDatabase::default_path();
-        match data_bootstrap
+        let data_res = data_bootstrap
             .join()
-            .unwrap_or_else(|_| Err("data bootstrap panicked".into()))
-        {
+            .unwrap_or_else(|_| Err("data bootstrap panicked".into()));
+        data_signal.complete(0);
+        match data_res {
             Ok(arc) => {
                 let folders_to_migrate = unidtk_api::paths::data_dir().join("folders");
                 if let Ok(migrated) = arc.auto_migrate_disk_folders(&folders_to_migrate) {

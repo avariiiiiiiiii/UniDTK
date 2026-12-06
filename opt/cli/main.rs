@@ -2108,34 +2108,23 @@ fn run_makensis(root: &std::path::Path) -> Result<String, String> {
     }
 }
 
-/// `udtk prewarm [--data <dir>]` — sequentially reads UniDTK binaries, DX12/Intel
-/// GPU driver DLLs, and redb databases into the Windows OS Page Cache. Intended to
-/// run as a `SYSTEM` `<BootTrigger>` task so cold-boot logon hits warm RAM pages.
-fn prewarm_cmd(args: &[String]) -> Result<String, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let started = std::time::Instant::now();
-    let data_dir = args
-        .iter()
-        .position(|a| a == "--data")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from)
-        .unwrap_or_else(unidtk_api::paths::data_dir_view);
-
-    let install = install_dir();
+/// Builds the ordered list of files for `udtk prewarm`, strictly ordered by
+/// cold-boot critical path (`unidtk.exe` -> `unidtk-desktop.exe` -> `unidtk.redb`
+/// -> VPN binaries -> DX12/DComp DLLs -> Intel GPU driver DLLs -> `unidtk_logs.redb` last).
+fn build_prewarm_file_list(
+    install: &std::path::Path,
+    data_dir: &std::path::Path,
+    system_root: &std::path::Path,
+) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = vec![
         install.join("unidtk.exe"),
         install.join("unidtk-desktop.exe"),
-        install.join(unidtk_api::paths::VPN_CORE_EXE_NAME),
-        install.join("vpn-helper.exe"),
-        install.join("wintun.dll"),
         data_dir.join("unidtk.redb"),
-        data_dir.join("unidtk_logs.redb"),
+        install.join("vpn-helper.exe"),
+        install.join(unidtk_api::paths::VPN_CORE_EXE_NAME),
+        install.join("wintun.dll"),
     ];
 
-    let system_root = PathBuf::from(
-        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-    );
     let system32 = system_root.join("System32");
     for dll in ["dxgi.dll", "d3d12.dll", "D3D12Core.dll", "dcomp.dll", "D3DSCache.dll"] {
         files.push(system32.join(dll));
@@ -2180,17 +2169,45 @@ fn prewarm_cmd(args: &[String]) -> Result<String, String> {
         }
     }
 
-    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    // Defer the log database to the very end: it is opened lazily after desktop reveal.
+    files.push(data_dir.join("unidtk_logs.redb"));
+    files
+}
+
+/// `udtk prewarm [--data <dir>]` — reads UniDTK binaries, DX12/Intel GPU driver
+/// DLLs, and redb databases into the Windows OS Page Cache without
+/// `FILE_FLAG_SEQUENTIAL_SCAN` so cache pages stay resident across logon.
+/// Intended to run as a `SYSTEM` task on `<BootTrigger>` and Fast Startup
+/// (`BootType=1` `<EventTrigger>`), strictly read-only.
+fn prewarm_cmd(args: &[String]) -> Result<String, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let started = std::time::Instant::now();
+    let data_dir = args
+        .iter()
+        .position(|a| a == "--data")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(unidtk_api::paths::data_dir_view);
+
+    let install = install_dir();
+    let system_root = PathBuf::from(
+        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+    );
+    let files = build_prewarm_file_list(&install, &data_dir, &system_root);
+
     const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total_bytes: u64 = 0;
     let mut warmed_files: usize = 0;
 
     for path in files {
+        // Strictly read-only with default cache policy (`0`, no FILE_FLAG_SEQUENTIAL_SCAN)
+        // so Windows keeps the warmed pages in standby/working cache instead of evicting them.
         let Ok(mut file) = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_ALL)
-            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .custom_flags(0)
             .open(&path)
         else {
             continue;
@@ -4704,6 +4721,64 @@ mod tests {
             "host": { "mode": "web", "pid": null, "generation": 0, "inspectorPort": null, "attached": false, "ready": false }
         });
         assert!(!is_native_host_ping(&web_ping));
+    }
+
+    #[test]
+    fn prewarm_file_list_puts_hot_critical_path_first_and_logs_last() {
+        let root = std::env::temp_dir().join(format!("udtk_prewarm_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let data = root.join("data");
+        let sys_root = root.join("Windows");
+        let intel_dir = sys_root.join(r"System32\DriverStore\FileRepository\iigd_dch_test");
+        std::fs::create_dir_all(&intel_dir).unwrap();
+
+        let files = build_prewarm_file_list(&install, &data, &sys_root);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            &names[..6],
+            &[
+                "unidtk.exe",
+                "unidtk-desktop.exe",
+                "unidtk.redb",
+                "vpn-helper.exe",
+                unidtk_api::paths::VPN_CORE_EXE_NAME,
+                "wintun.dll",
+            ]
+        );
+        assert_eq!(names[6], "dxgi.dll");
+        assert_eq!(names[10], "D3DSCache.dll");
+        assert_eq!(names[11], "igd12umd64.dll");
+        assert_eq!(names.last().map(String::as_str), Some("unidtk_logs.redb"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prewarm_task_xml_includes_fast_startup_event_trigger() {
+        let raw = include_str!("../../scheduler-tasks/UniDTKPrewarmTask.xml");
+        let prepared = prepare_task_xml(raw, std::path::Path::new(r"C:\Program Files\UniDTK"));
+        assert!(!prepared.contains("@INSTALL_DIR@") && !prepared.contains("@DATA_DIR@"));
+        assert!(prepared.contains("<BootTrigger>"));
+        assert!(prepared.contains("<EventTrigger>"));
+
+        let ev_start = prepared.find("<EventTrigger>").unwrap();
+        let ev_end = prepared.find("</EventTrigger>").unwrap();
+        let ev_block = &prepared[ev_start..ev_end];
+        let enabled_pos = ev_block.find("<Enabled>true</Enabled>").unwrap();
+        let sub_open = ev_block.find("<Subscription>").unwrap();
+        let sub_close = ev_block.find("</Subscription>").unwrap();
+        assert!(enabled_pos < sub_open, "<Enabled> must precede <Subscription>");
+
+        let subscription = &ev_block[sub_open + "<Subscription>".len()..sub_close];
+        assert!(!subscription.contains('<') && !subscription.contains('>'), "Subscription XML must be escaped");
+        assert!(subscription.contains("&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"System\"&gt;"));
+        assert!(subscription.contains("Microsoft-Windows-Kernel-Boot"));
+        assert!(subscription.contains("EventID=27"));
+        assert!(subscription.contains("Data[@Name='BootType']='1'"));
     }
 }
 
