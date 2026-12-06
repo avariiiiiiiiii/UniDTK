@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{c_void, CStr, CString},
@@ -6122,6 +6123,58 @@ fn bundled_tdjson_path() -> Option<std::path::PathBuf> {
 
 /// Telegram module: the runtime is created in `init` (the AppHandle and the VPN
 /// subscription are also passed in there), and the commands read it from here.
+/// What Telegram shows in the menu's declared fields (`r[modules.settings-contract]`).
+const DECLARED_SETTINGS: &[SettingSpec] = &[
+    SettingSpec {
+        key: "api_id",
+        label: "API ID",
+        summary: "my.telegram.org: приложения → API development tools",
+        kind: SettingKind::Text { placeholder: "1234567", max_chars: 16 },
+        secret: false,
+    },
+    SettingSpec {
+        key: "api_hash",
+        label: "API hash",
+        summary: "Секрет приложения с my.telegram.org",
+        kind: SettingKind::Text { placeholder: "abcdef…", max_chars: 64 },
+        secret: true,
+    },
+    SettingSpec {
+        key: "tdjson_path",
+        label: "tdjson.dll",
+        summary: "Путь к библиотеке TDLib; пусто — из папки приложения",
+        kind: SettingKind::Text { placeholder: "C:\\…\\tdjson.dll", max_chars: 260 },
+        secret: false,
+    },
+    SettingSpec {
+        key: "proxy_type",
+        label: "Прокси",
+        summary: "Как Telegram ходит в сеть",
+        kind: SettingKind::Choice {
+            options: &[("byedpi", "ByeDPI (управляемый)"), ("none", "Без прокси"), ("socks5", "SOCKS5"), ("http", "HTTP")],
+            default: "byedpi",
+        },
+        secret: false,
+    },
+    SettingSpec {
+        key: "proxy_host",
+        label: "Хост прокси",
+        summary: "Для SOCKS5 и HTTP; пусто для ByeDPI",
+        kind: SettingKind::Text { placeholder: "127.0.0.1", max_chars: 255 },
+        secret: false,
+    },
+    SettingSpec {
+        key: "proxy_port",
+        label: "Порт прокси",
+        summary: "1–65535",
+        kind: SettingKind::Number { min: 1, max: 65535, default: 1080 },
+        secret: false,
+    },
+];
+
+/// The kernel's keeper of [`DECLARED_SETTINGS`], from the module's context.
+static DECLARED: OnceLock<Arc<dyn ModuleSettings>> = OnceLock::new();
+
 pub struct TelegramModule {
     runtime: std::sync::Mutex<Option<TelegramRuntime>>,
 }
@@ -6356,6 +6409,14 @@ impl unidtk_api::Module for TelegramModule {
         }
 
         let _ = TELEGRAM_DB.set(ctx.db());
+        // Before the switched-off gate, so a disabled module's setting moves too.
+        match ctx.settings() {
+            Ok(declared) => {
+                migrate_settings(declared.as_ref());
+                let _ = DECLARED.set(declared);
+            }
+            Err(error) => unidtk_api::log(format!("telegram: {error}")),
+        }
         let runtime = TelegramRuntime::default();
         if !ctx.enabled() {
             unidtk_api::log("telegram: disabled — TDLib runtime kept inert, vpn events not subscribed");
@@ -6403,6 +6464,109 @@ impl unidtk_api::Module for TelegramModule {
     /// The connection state, not a log of transitions.
     fn state_events(&self) -> &'static [&'static str] {
         &["telegram-connection-state"]
+    }
+
+    fn settings(&self) -> &'static [SettingSpec] {
+        DECLARED_SETTINGS
+    }
+
+    /// API id is a number, the hash no whitespace, the proxy choice one of the four, a port in
+    /// range, and a proxy host/port only for SOCKS5 and HTTP.
+    fn check_setting(&self, key: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<serde_json::Value, String> {
+        match key {
+            "api_id" => {
+                let text = new.as_str().unwrap_or_default().trim();
+                if text.is_empty() { return Ok(new); }
+                text.parse::<i32>().map_err(|_| "«API ID»: нужно число".to_string())?;
+                Ok(json!(text))
+            }
+            "api_hash" => {
+                let text = new.as_str().unwrap_or_default().trim();
+                if text.is_empty() { return Ok(new); }
+                if !text.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err("«API hash»: только буквы и цифры".into());
+                }
+                Ok(json!(text))
+            }
+            "proxy_type" => {
+                let choice = new.as_str().unwrap_or_default();
+                if !matches!(choice, "byedpi" | "none" | "socks5" | "http") {
+                    return Err("«Прокси»: нет такого варианта".into());
+                }
+                Ok(new)
+            }
+            "proxy_port" => {
+                let port = new.as_i64().ok_or_else(|| "«Порт прокси»: нужно число".to_string())?;
+                if !(1..=65535).contains(&port) { return Err("«Порт прокси»: 1–65535".into()); }
+                Ok(new)
+            }
+            "proxy_host" => {
+                let text = new.as_str().unwrap_or_default().trim();
+                if text.chars().any(|c| c.is_whitespace()) {
+                    return Err("«Хост прокси»: без пробелов".into());
+                }
+                Ok(json!(text))
+            }
+            _ => {
+                let _ = old;
+                Ok(new)
+            }
+        }
+    }
+
+    /// A stored setting is applied to the config at once; TDLib restarts on the next request.
+    fn setting_changed(&self, key: &str, _version: u64) {
+        let Some(declared) = DECLARED.get() else { return };
+        let Ok(stored) = declared.get(key) else { return };
+        let mut config = load_config();
+        match key {
+            "api_id" => config.api_id = stored.value.as_str().unwrap_or_default().to_string(),
+            "api_hash" => config.api_hash = stored.value.as_str().unwrap_or_default().to_string(),
+            "tdjson_path" => config.tdjson_path = stored.value.as_str().unwrap_or_default().to_string(),
+            "proxy_type" => config.proxy_type = Some(stored.value.as_str().unwrap_or_default().to_string()),
+            "proxy_host" => config.proxy_host = stored.value.as_str().map(str::to_string).filter(|s| !s.is_empty()),
+            "proxy_port" => config.proxy_port = stored.value.as_i64().and_then(|p| u16::try_from(p).ok()),
+            _ => return,
+        }
+        if let Err(error) = save_raw_config(&config) {
+            unidtk_api::log(format!("telegram: setting '{key}' not saved: {error}"));
+        }
+    }
+}
+
+/// Moves the legacy `telegram_config.json` values into the contract once each (a stored
+/// version means the field moved, or the person has set it since).
+fn migrate_settings(declared: &dyn ModuleSettings) {
+    let config = load_config();
+    let mut moved = Vec::new();
+    let mut move_value = |key: &str, value: serde_json::Value| match declared.get(key) {
+        Ok(current) if current.version == 0 => match declared.set(key, value, Some(0)) {
+            Ok(_) => moved.push(key.to_string()),
+            Err(error) => unidtk_api::log(format!("telegram: {key} not moved into the settings contract: {error}")),
+        },
+        Ok(_) => {}
+        Err(error) => unidtk_api::log(format!("telegram: {key} not moved into the settings contract: {error}")),
+    };
+    if !config.api_id.trim().is_empty() {
+        move_value("api_id", json!(config.api_id));
+    }
+    if !config.api_hash.trim().is_empty() {
+        move_value("api_hash", json!(config.api_hash));
+    }
+    if !config.tdjson_path.trim().is_empty() {
+        move_value("tdjson_path", json!(config.tdjson_path));
+    }
+    if let Some(kind) = config.proxy_type.as_deref().filter(|kind| matches!(*kind, "byedpi" | "none" | "socks5" | "http")) {
+        move_value("proxy_type", json!(kind));
+    }
+    if let Some(host) = config.proxy_host.as_deref().filter(|host| !host.trim().is_empty()) {
+        move_value("proxy_host", json!(host));
+    }
+    if let Some(port) = config.proxy_port {
+        move_value("proxy_port", json!(port));
+    }
+    if !moved.is_empty() {
+        unidtk_api::log(format!("telegram: settings moved into the contract: {}", moved.join(", ")));
     }
 }
 
