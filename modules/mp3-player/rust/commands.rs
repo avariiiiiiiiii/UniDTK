@@ -248,7 +248,7 @@ unidtk_api::module_commands! {
         write "sync_playlist" "Sync one playlist with its source" |this, playlist_id: String| block(crate::commands::sync_playlist(&this.app_state()?, playlist_id));
         write "sync_all" "Sync every playlist" |this| block(crate::commands::sync_all(&this.app_state()?));
         read_ui "sync_tasks" "Running and finished sync tasks" |this| block(crate::commands::sync_tasks(&this.app_state()?));
-        write "sync_record" "Record a live source for a chosen duration" |this, task_id: String, duration_seconds: u64| this.app_state()?.sync.start_recording(task_id, duration_seconds);
+        write "sync_record" "Record a live interval of a source (offset back from the live edge, then length)" |this, task_id: String, duration_seconds: u64, ends_ago_seconds: Option<u64>| this.app_state()?.sync.start_recording(task_id, duration_seconds, ends_ago_seconds.unwrap_or(0));
         write "sync_cancel" "Cancel a download or live recording" |this, task_id: String| this.app_state()?.sync.cancel(task_id);
         write "sync_retry" "Retry a download or live recording" |this, task_id: String| this.app_state()?.sync.retry(task_id);
         write(long) "update_ytdlp" "Update yt-dlp" |this| block(crate::commands::update_ytdlp(&this.app_state()?));
@@ -821,7 +821,8 @@ mod live_recording_smoke_test {
         assert!(!resolved.label.starts_with("http"));
         assert!(db.list_playlists().unwrap().is_empty());
         let seconds: u64 = std::env::var("UNIDTK_MP3_TEST_RECORD_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
-        let id = sync.start_recording(id, seconds).unwrap();
+        let ends_ago: u64 = std::env::var("UNIDTK_MP3_TEST_ENDS_AGO_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let id = sync.start_recording(id, seconds, ends_ago).unwrap();
         let completed = wait_for_status(&sync, &id, "done").await;
         assert_eq!(completed.progress_pct, Some(100.0));
         let playlists = db.list_playlists().unwrap();

@@ -14,6 +14,7 @@ const GAP: f32 = 5.0;
 const NOTICE_H: f32 = 57.0;
 const DEFAULT_DURATION: u64 = 30 * 60;
 const STEP_DURATION: u64 = 5 * 60;
+const STEP_OFFSET: u64 = 30 * 60;
 const MAX_DURATION: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +83,7 @@ struct Task {
     downloaded: u64,
     live: bool,
     duration: Option<u64>,
+    ends_ago: u64,
     recorded: Option<f64>,
     current: Option<String>,
     message: Option<String>,
@@ -107,6 +109,7 @@ impl Task {
             downloaded: value["downloaded"].as_u64().unwrap_or(0),
             live: value["kind"].as_str() == Some("live"),
             duration: value["record_seconds"].as_u64(),
+            ends_ago: value["record_ends_ago"].as_u64().unwrap_or(0),
             recorded: value["recorded_seconds"]
                 .as_f64()
                 .filter(|value| value.is_finite()),
@@ -287,6 +290,7 @@ pub struct Queue {
     pub form_error: Option<String>,
     pub pending_source: Option<String>,
     duration: HashMap<String, u64>,
+    ends_ago: HashMap<String, u64>,
     details: Option<String>,
     actions: HashSet<String>,
     action_errors: HashMap<String, String>,
@@ -444,6 +448,16 @@ impl Queue {
     fn adjust_duration(&mut self, task_id: &str, next: u64) {
         self.duration
             .insert(task_id.to_string(), next.clamp(STEP_DURATION, MAX_DURATION));
+    }
+
+    /// How far before the live edge the chosen window ends.
+    fn ends_ago_for(&self, task: &Task) -> u64 {
+        self.ends_ago.get(&task.id).copied().unwrap_or(task.ends_ago)
+    }
+
+    fn adjust_ends_ago(&mut self, task_id: &str, next: u64) {
+        self.ends_ago
+            .insert(task_id.to_string(), next.min(MAX_DURATION));
     }
 
     fn command(&mut self, command: &'static str, id: String, args: Value, act: &mut Act<'_>) {
@@ -653,6 +667,37 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
         } else {
             if task.status == Status::AwaitingDuration {
                 let seconds = queue.duration_for(task);
+                let back = queue.ends_ago_for(task);
+                let task_id = id.clone();
+                actions = actions.child(queue_button(
+                    v,
+                    key("ends-ago-less"),
+                    "◀",
+                    move |p, act| {
+                        p.library
+                            .queue
+                            .adjust_ends_ago(&task_id, back.saturating_sub(STEP_OFFSET));
+                        act.redraw();
+                    },
+                ));
+                actions = actions.child(
+                    text(format!("назад {}", media_time(back)))
+                        .font(font(v, 10.0, 500.0))
+                        .color(v.ink)
+                        .single_line(),
+                );
+                let task_id = id.clone();
+                actions = actions.child(queue_button(
+                    v,
+                    key("ends-ago-more"),
+                    "▶",
+                    move |p, act| {
+                        p.library
+                            .queue
+                            .adjust_ends_ago(&task_id, back.saturating_add(STEP_OFFSET));
+                        act.redraw();
+                    },
+                ));
                 let task_id = id.clone();
                 actions = actions.child(queue_button(
                     v,
@@ -688,7 +733,11 @@ fn task_row(queue: &Queue, task: &Task, v: &View<'_>) -> El {
                         p.library.queue.command(
                             "sync_record",
                             task_id.clone(),
-                            json!({ "taskId": task_id, "durationSeconds": seconds }),
+                            json!({
+                                "taskId": task_id,
+                                "durationSeconds": seconds,
+                                "endsAgoSeconds": back,
+                            }),
                             act,
                         );
                     },
@@ -904,6 +953,28 @@ pub fn view(queue: &Queue, viewport_h: f32, v: &View<'_>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_offset_starts_from_the_task_and_is_clamped() {
+        let mut queue = Queue::default();
+        queue.apply(&[json!({
+            "id": "task",
+            "revision": 1,
+            "status": "awaiting_duration",
+            "kind": "live",
+            "record_ends_ago": 3600,
+        })]);
+        let task = queue.tasks[0].clone();
+        assert_eq!(queue.ends_ago_for(&task), 3600);
+        queue.adjust_ends_ago("task", STEP_OFFSET);
+        assert_eq!(queue.ends_ago_for(&task), STEP_OFFSET);
+        // Never further back than the 24 h ceiling.
+        queue.adjust_ends_ago("task", u64::MAX);
+        assert_eq!(queue.ends_ago_for(&task), MAX_DURATION);
+        // And a user can return to the live edge.
+        queue.adjust_ends_ago("task", 0);
+        assert_eq!(queue.ends_ago_for(&task), 0);
+    }
 
     #[test]
     fn old_snapshot_cannot_restore_a_url_or_a_lower_percent() {

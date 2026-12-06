@@ -64,21 +64,39 @@ struct LiveStream {
     copy_aac: bool,
 }
 
+/// The part of a broadcast to record: `length` of media, ending `ends_ago`
+/// before the live edge. `ends_ago == 0` means the interval ends now, so the
+/// live capture continues when the DVR history cannot cover the whole length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RecordInterval {
+    pub length: Duration,
+    pub ends_ago: Duration,
+}
+
 pub(super) async fn record_live(
     config: ConfigStore,
     source_url: String,
     staging_dir: PathBuf,
-    duration: Duration,
+    interval: RecordInterval,
     mut cancel: watch::Receiver<bool>,
     on_progress: impl FnMut(f64) + Send + 'static,
 ) -> Result<PathBuf, String> {
+    let duration = interval.length;
     let output = staging_dir.join(RECORDING_OUTPUT);
     let progress = ProgressPipe::new(on_progress);
 
     // Phase 1 — the recoverable past (DVR). Best-effort: whatever it returns,
     // the live phase still runs unless cancelled.
     let dvr = if duration.as_secs() >= DVR_MIN_SEGMENTS {
-        match backfill_dvr(&config, &source_url, &staging_dir, duration, &mut cancel, &progress).await
+        match backfill_dvr(
+            &config,
+            &source_url,
+            &staging_dir,
+            interval,
+            &mut cancel,
+            &progress,
+        )
+        .await
         {
             Ok(report) => Some(report),
             Err(error) => {
@@ -95,9 +113,14 @@ pub(super) async fn record_live(
         return Err(CANCELLED.into());
     }
 
-    // Phase 2 — the live edge for whatever the DVR could not cover.
-    let live_need = duration
-        .saturating_sub(Duration::from_secs_f64(dvr.as_ref().map_or(0.0, |r| r.seconds)));
+    // Phase 2 — the live edge for whatever the DVR could not cover. An interval
+    // that ends in the past never touches the live edge: the recording is
+    // exactly the requested window, or partial when the DVR does not reach it.
+    let live_need = if interval.ends_ago.is_zero() {
+        duration.saturating_sub(Duration::from_secs_f64(dvr.as_ref().map_or(0.0, |r| r.seconds)))
+    } else {
+        Duration::ZERO
+    };
     let stream = resolve_stream(&config, &source_url, &mut cancel).await?;
     let live_ts = staging_dir.join(RECORDING_LIVE_TS);
     let live_seconds = if live_need.as_secs() >= 1 {
@@ -213,6 +236,19 @@ fn dvr_segment_plan(requested: Duration) -> u64 {
     segments.min(DVR_MAX_SEGMENTS)
 }
 
+/// The sequence number of the newest segment the interval needs. Zero offset
+/// means the window ends just before the live edge; a larger offset moves the
+/// whole window further into the past.
+fn dvr_window_end(oldest_listed: u64, ends_ago: Duration, plan: u64) -> u64 {
+    let offset = (ends_ago.as_secs_f64() / DVR_SEGMENT_SECONDS).ceil() as u64;
+    // Two fresh segments are left alone (the newest listed one is often still
+    // incomplete), so the live-edge case is `oldest_listed - 1`.
+    oldest_listed
+        .saturating_sub(1)
+        .saturating_sub(offset)
+        .max(plan.saturating_sub(1))
+}
+
 /// GET a small text resource (the DVR playlist). The playlist host accepts a
 /// plain browser UA; no cookies are replayed to it.
 async fn fetch_text(url: &str) -> Option<String> {
@@ -252,13 +288,13 @@ async fn resolve_dvr_manifest(
 }
 
 /// Fill the beginning of the recording from the DVR history. Downloads the
-/// segments covering `requested` (capped) into `segments_dir`, skipping ones a
+/// segments covering `interval` (capped) into `segments_dir`, skipping ones a
 /// previous attempt already staged.
 async fn backfill_dvr(
     config: &ConfigStore,
     source_url: &str,
     staging_dir: &Path,
-    requested: Duration,
+    interval: RecordInterval,
     cancel: &mut watch::Receiver<bool>,
     progress: &ProgressPipe,
 ) -> Result<DvrReport, String> {
@@ -266,18 +302,18 @@ async fn backfill_dvr(
         return Err(CANCELLED.into());
     }
     let manifest = resolve_dvr_manifest(config, source_url, cancel).await?;
-    let plan = dvr_segment_plan(requested);
+    let plan = dvr_segment_plan(interval.length);
     if plan < DVR_MIN_SEGMENTS {
         return Err(format!(
-            "The requested {requested_secs} s is below the {} s worth fetching from the DVR history",
-            (DVR_MIN_SEGMENTS as f64 * DVR_SEGMENT_SECONDS) as u64,
-            requested_secs = requested.as_secs()
+            "The requested {} s is below the {} s worth fetching from the DVR history",
+            interval.length.as_secs(),
+            (DVR_MIN_SEGMENTS as f64 * DVR_SEGMENT_SECONDS) as u64
         ));
     }
     // Leave the freshest listed segment alone: it is often still incomplete on
     // the server side. History continues below `oldest_listed`; deeper past is
     // addressed by subtracting sequence numbers.
-    let last = manifest.oldest_listed.saturating_sub(1);
+    let last = dvr_window_end(manifest.oldest_listed, interval.ends_ago, plan);
     let first = last.saturating_sub(plan.saturating_sub(1));
     if last < first {
         return Err("The DVR history is shorter than the requested length".to_string());
@@ -933,6 +969,21 @@ https://rr8---sn.example.googlevideo.com/videoplayback/id/ABC.1/itag/91/sq/18562
         // separately in `backfill_dvr`.
         assert_eq!(dvr_segment_plan(Duration::from_secs(11)), 3);
         assert_eq!(dvr_segment_plan(Duration::from_secs(1)), 1);
+    }
+
+    #[test]
+    fn an_interval_ending_in_the_past_moves_the_window_back() {
+        // Live edge: two fresh segments stay untouched.
+        assert_eq!(dvr_window_end(10_000, Duration::ZERO, 12), 9_999);
+        // One hour ago: 720 segments earlier.
+        assert_eq!(
+            dvr_window_end(10_000, Duration::from_secs(3600), 12),
+            10_000 - 1 - 720
+        );
+        // A deep history is clamped so the plan still fits above zero.
+        assert_eq!(dvr_window_end(100, Duration::from_secs(3600), 12), 11);
+        // The offset is rounded up to whole segments.
+        assert_eq!(dvr_window_end(10_000, Duration::from_secs(5), 12), 9_998);
     }
 
     #[test]

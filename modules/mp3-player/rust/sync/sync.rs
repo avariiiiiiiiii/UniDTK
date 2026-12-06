@@ -1,4 +1,4 @@
-use super::live_capture::record_live;
+use super::live_capture::{record_live, RecordInterval};
 use crate::{
     json_util::{int_field, string_field, thumbnail_url},
     library::config::ConfigStore,
@@ -42,6 +42,9 @@ pub struct SyncTask {
     pub completed: Option<i64>,
     pub record_seconds: Option<u64>,
     pub recorded_seconds: Option<f64>,
+    /// How far before the live edge the window ends, seconds (0 = now).
+    #[serde(default)]
+    pub record_ends_ago: u64,
 }
 
 #[derive(Default)]
@@ -895,6 +898,7 @@ impl SyncManager {
             completed: None,
             record_seconds: None,
             recorded_seconds: None,
+            record_ends_ago: 0,
         };
         let (cancel, _) = watch::channel(false);
         queue.entries.insert(
@@ -947,7 +951,11 @@ impl SyncManager {
         &self,
         task_id: String,
         duration_seconds: u64,
+        ends_ago_seconds: u64,
     ) -> Result<String, String> {
+        if ends_ago_seconds > MAX_RECORD_SECONDS {
+            return Err("The recording cannot end further back than 24 hours".to_string());
+        }
         if !(1..=MAX_RECORD_SECONDS).contains(&duration_seconds) {
             return Err("Choose a recording length between 1 second and 24 hours".to_string());
         }
@@ -967,6 +975,7 @@ impl SyncManager {
         }
         entry.task.status = "queued".to_string();
         entry.task.record_seconds = Some(duration_seconds);
+        entry.task.record_ends_ago = ends_ago_seconds;
         let cancel = entry.cancel.subscribe();
         let thumbnail = entry.thumbnail_url.clone();
         queue.changed();
@@ -979,7 +988,10 @@ impl SyncManager {
             manager
                 .run_recording(
                     &run_id,
-                    Duration::from_secs(duration_seconds),
+                    RecordInterval {
+                        length: Duration::from_secs(duration_seconds),
+                        ends_ago: Duration::from_secs(ends_ago_seconds),
+                    },
                     cancel,
                     thumbnail,
                 )
@@ -1032,10 +1044,11 @@ impl SyncManager {
     async fn run_recording(
         &self,
         task_id: &str,
-        duration: Duration,
+        interval: RecordInterval,
         mut cancel: watch::Receiver<bool>,
         thumbnail: Option<String>,
     ) {
+        let duration = interval.length;
         let permit = tokio::select! {
             permit = self.recording_slot.acquire() => permit,
             _ = cancelled(&mut cancel) => return,
@@ -1084,7 +1097,7 @@ impl SyncManager {
                 self.config.clone(),
                 task.source_url.clone(),
                 staging_dir.clone(),
-                duration,
+                interval,
                 cancel.clone(),
                 move |elapsed| {
                     let total = progress_duration.as_secs_f64();
