@@ -87,3 +87,45 @@ pub fn format(text: &str, entities: Option<&[Value]>, ink: Color, mono: TextStyl
     let _ = (ink, mono);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn utf16_offsets_become_utf8_bytes() {
+        // "Привет" is 6 UTF-16 units and 12 UTF-8 bytes; "🙂" is 2 units and 4 bytes.
+        let text = "Привет 🙂!";
+        assert_eq!(byte_of_utf16(text, 0), 0);
+        assert_eq!(byte_of_utf16(text, 6), 12);
+        assert_eq!(byte_of_utf16(text, 10), 18, "after the emoji and a space");
+        assert_eq!(byte_of_utf16(text, 99), text.len(), "clamped");
+    }
+
+    #[test]
+    fn entities_map_to_spans_links_and_strikes() {
+        let text = "bold link strike";
+        let entities = vec![
+            json!({ "kind": "bold", "offset": 0, "length": 4 }),
+            json!({ "kind": "textUrl", "offset": 5, "length": 4, "url": "https://example.test" }),
+            json!({ "kind": "strikethrough", "offset": 10, "length": 6 }),
+            json!({ "kind": "spoiler", "offset": 0, "length": 4 }),
+            json!({ "kind": "unknown", "offset": 0, "length": 1 }),
+        ];
+        let formatted = format(text, Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
+        assert_eq!(formatted.spans.len(), 4, "bold, link, strike, spoiler; unknown dropped");
+        assert_eq!(formatted.links.len(), 1, "the textUrl is the only navigable range");
+        assert_eq!(formatted.strikes, vec![(10, 16)]);
+    }
+
+    #[test]
+    fn a_bare_url_gets_https_and_a_script_scheme_is_refused() {
+        let entities = vec![
+            json!({ "kind": "url", "offset": 0, "length": 10, "url": "example.test" }),
+            json!({ "kind": "url", "offset": 11, "length": 12, "url": "javascript:alert(1)" }),
+        ];
+        let formatted = format("example.test javascript:alert(1)", Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
+        assert_eq!(formatted.links.len(), 1, "only the http(s) link is navigable");
+    }
+}
