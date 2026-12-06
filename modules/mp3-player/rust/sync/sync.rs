@@ -343,6 +343,22 @@ impl SyncManager {
             _ => return,
         };
         let result = self.run_yt_dlp(&task).await;
+        match &result {
+            Ok(Some(run)) => {
+                let (status, message, mark_synced) = run_outcome(run);
+                unidtk_api::log(format!(
+                    "mp3-player: sync task {} ({}): {status}, synced={mark_synced}, downloaded={}, warning={:?}",
+                    task.playlist_id, task.label, run.downloaded, run.warning
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                unidtk_api::log(format!(
+                    "mp3-player: sync task {task_id} ({}): {error}",
+                    task.playlist_id
+                ));
+            }
+        }
         match result {
             Ok(Some(run)) => {
                 let (status, message, mark_synced) = run_outcome(&run);
@@ -653,8 +669,9 @@ impl SyncManager {
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_capture = stderr_lines.clone();
         let stderr_reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = ByteLines::new(stderr);
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let line = String::from_utf8_lossy(&raw);
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
@@ -669,13 +686,19 @@ impl SyncManager {
         });
 
         let mut downloaded = 0;
-        let mut lines = BufReader::new(stdout).lines();
+        // yt-dlp writes to stdout through the Windows console code page, and
+        // some titles carry bytes that are not valid UTF-8: `lines()` fails
+        // with "invalid utf-8 sequence" and the whole run is reported as
+        // partial, so a playlist would never be marked as synced. Read raw
+        // byte lines and decode them lossily instead.
+        let mut lines = ByteLines::new(stdout);
         let read: Result<(), String> = async {
             while let Some(line) = lines
                 .next_line()
                 .await
                 .map_err(|error| format!("Failed reading yt-dlp output: {error}"))?
             {
+                let line = String::from_utf8_lossy(&line);
                 let trimmed = line.trim();
                 if let Some((id, percent, title)) = parse_progress_line(trimmed) {
                     let count = positions.get(id).map_or(0, Vec::len) as f64;
@@ -1393,10 +1416,20 @@ pub async fn spawn_auto_playlist_sync(sync: SyncManager, config: ConfigStore) {
             break;
         }
         let cfg = config.get();
+        unidtk_api::log(format!(
+            "mp3-player: auto-sync pass: enabled={} suspended={} interval={}h",
+            cfg.auto_sync_enabled,
+            crate::commands::is_suspended(),
+            cfg.auto_sync_interval_hours
+        ));
         if cfg.auto_sync_enabled && !crate::commands::should_stop_background() {
             let max_age_secs = (cfg.auto_sync_interval_hours * 3600.0).round() as i64;
             match sync.start_stale(max_age_secs.max(1)) {
                 Ok(ids) if !ids.is_empty() => {
+                    unidtk_api::log(format!(
+                        "mp3-player: auto-sync queued {} playlist(s)",
+                        ids.len()
+                    ));
                     unidtk_api::emit(
                         "sync-auto",
                         serde_json::json!({
@@ -1446,6 +1479,37 @@ pub async fn update_yt_dlp(config: ConfigStore) -> Result<String, String> {
         Ok(text.trim().to_string())
     } else {
         Err(format!("yt-dlp -U failed: {}", text.trim()))
+    }
+}
+
+/// Byte lines of a piped child stream. `BufReader::lines()` aborts on the first
+/// byte that is not valid UTF-8 — yt-dlp titles carry such bytes — so the raw
+/// bytes are kept and decoded with [`String::from_utf8_lossy`] by the caller.
+struct ByteLines<R> {
+    reader: BufReader<R>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> ByteLines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+        }
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut buffer = Vec::new();
+        let read = self.reader.read_until(b'\n', &mut buffer).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if buffer.last() == Some(&b'\n') {
+            buffer.pop();
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+        }
+        Ok(Some(buffer))
     }
 }
 
@@ -1837,7 +1901,7 @@ mod outcome_tests {
 mod queue_tests {
     use super::{
         aggregate_progress, extract_playlist_snapshot, parse_progress_line, parse_source,
-        sanitize_detail, source_key,
+        sanitize_detail, source_key, ByteLines,
     };
     use serde_json::json;
 
@@ -1866,6 +1930,26 @@ mod queue_tests {
         assert_eq!(title, "Трек");
         assert_eq!(aggregate_progress(2, 5, percent / 100.0), 50.0);
         assert!(parse_progress_line("download:id\tNA\tTrack").is_none());
+    }
+
+    /// yt-dlp titles carry bytes that are not valid UTF-8; the byte line
+    /// reader must keep the line and let the caller decode it lossily.
+    #[tokio::test]
+    async fn a_line_with_invalid_utf8_bytes_is_read_whole() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            writer.write_all(b"ok line\r\nbad \xff\x00 name\nlast").await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut lines = ByteLines::new(reader);
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(String::from_utf8_lossy(&first), "ok line");
+        let second = lines.next_line().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&second).starts_with("bad "));
+        let third = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(String::from_utf8_lossy(&third), "last");
+        assert!(lines.next_line().await.unwrap().is_none());
     }
 
     #[test]
