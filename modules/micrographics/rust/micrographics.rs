@@ -59,6 +59,8 @@ pub const FRESH_FOR: u64 = 20 * 60;
 pub const LOCATION_FOR: u64 = 30 * 60;
 const GEO_TIMEOUT: Duration = Duration::from_secs(20);
 const NAME_FOR: u64 = 30 * 60;
+const NETWORK_DEBOUNCE: Duration = Duration::from_millis(1500);
+const RECENT_WEATHER_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The narrowest radius within which a place name may still be trusted.
 ///
@@ -1305,15 +1307,18 @@ struct WeatherState {
     location_allowed: AtomicBool,
     access_revision: AtomicU32,
     wake: AtomicBool,
+    ip_wake: AtomicBool,
     network_revision: AtomicU32,
     ip_revision: AtomicU32,
     weather_revision: AtomicU32,
     name_revision: AtomicU32,
+    pending_network_at: Mutex<Option<Instant>>,
     vpn_active: AtomicBool,
     access_decision: Mutex<Option<bool>>,
     publication: Mutex<()>,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    ip_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WeatherState {
@@ -1348,19 +1353,29 @@ impl WeatherState {
         // Do not wait for cache I/O or an event sink on the host thread. A
         // transaction already committing may finish; emit rechecks this flag.
         self.stop.store(true, Ordering::Release);
-        let handle = match self.thread.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(_) => None,
-        };
-        let Some(handle) = handle else { return };
-        handle.thread().unpark();
+        let handle = self.thread.lock().ok().and_then(|mut guard| guard.take());
+        let ip_handle = self.ip_thread.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(ref h) = handle {
+            h.thread().unpark();
+        }
+        if let Some(ref h) = ip_handle {
+            h.thread().unpark();
+        }
+        if handle.is_none() && ip_handle.is_none() {
+            return;
+        }
         // A plain spawn, whose failure is deliberately ignored: dropping the
         // returned handle detaches the reaper, which is exactly the property that
         // matters — a detached join never blocks this thread either way.
         thread::Builder::new()
             .name("weather-reaper".to_string())
             .spawn(move || {
-                let _ = handle.join();
+                if let Some(h) = handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = ip_handle {
+                    let _ = h.join();
+                }
             })
             .ok();
     }
@@ -1438,7 +1453,8 @@ impl WeatherState {
         let mut snapshot = if allowed {
             if let Some(raw) = store.kv_get(KEY_SNAPSHOT).ok().flatten() {
                 if let Ok(mut cached) = serde_json::from_slice::<WeatherSnapshot>(&raw) {
-                    cached.stale = true;
+                    cached.stale = cached.observed_at == 0
+                        || now_unix().saturating_sub(cached.observed_at) > FRESH_FOR;
                     cached.location_status = "available".into();
                     cached
                 } else {
@@ -1502,15 +1518,55 @@ impl WeatherState {
         if let Ok(mut slot) = self.store.lock() { *slot = Some(store); }
     }
 
+    fn unpark_workers(&self) {
+        if let Ok(worker) = self.thread.lock() {
+            if let Some(worker) = worker.as_ref() {
+                worker.thread().unpark();
+            }
+        }
+        if let Ok(worker) = self.ip_thread.lock() {
+            if let Some(worker) = worker.as_ref() {
+                worker.thread().unpark();
+            }
+        }
+    }
+
+    /// Coalesces bursts of OS route/VPN notifications within `NETWORK_DEBOUNCE`
+    /// (1.5 s) before bumping `network_revision` via `network_changed()`.
+    fn schedule_network_change(&self) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_network_at.lock() {
+            *pending = Some(Instant::now() + NETWORK_DEBOUNCE);
+        }
+        self.wake.store(true, Ordering::Release);
+        self.ip_wake.store(true, Ordering::Release);
+        self.unpark_workers();
+    }
+
+    fn flush_debounced_network_change(&self) -> Option<Duration> {
+        let mut pending = self.pending_network_at.lock().ok()?;
+        let deadline = (*pending)?;
+        let now = Instant::now();
+        if now >= deadline {
+            *pending = None;
+            drop(pending);
+            self.network_changed();
+            None
+        } else {
+            Some(deadline.saturating_duration_since(now))
+        }
+    }
+
     fn network_changed(&self) {
         if self.stop.load(Ordering::Acquire) { return; }
         self.network_revision.fetch_add(1, Ordering::AcqRel);
         PRIMARY_IP_COOLDOWN.store(0, Ordering::Release);
         FALLBACK_IP_COOLDOWN.store(0, Ordering::Release);
         self.wake.store(true, Ordering::Release);
-        if let Ok(worker) = self.thread.lock() {
-            if let Some(worker) = worker.as_ref() { worker.thread().unpark(); }
-        }
+        self.ip_wake.store(true, Ordering::Release);
+        self.unpark_workers();
     }
 
     fn commit_ip(&self, network: u32, ip: IpLocation) -> bool {
@@ -1528,22 +1584,45 @@ impl WeatherState {
         true
     }
 
-    fn refresh_once(&self, ip_clock: &mut RefreshSchedule, weather_clock: &mut RefreshSchedule,
-        name_clock: &mut RefreshSchedule, fix: &mut Option<Location>) {
-        let network = self.network_revision.load(Ordering::Acquire);
-        if Instant::now() >= ip_clock.due {
-            let result = lookup_ip_location();
-            if self.stop.load(Ordering::Acquire) || self.network_revision.load(Ordering::Acquire) != network { return; }
-            ip_clock.finish(result.is_ok());
-            match result {
-                Ok(ip) => { self.commit_ip(network, ip); }
-                Err(error) => unidtk_api::log(format!("micrographics: IP indicator unavailable: {error}")),
-            }
+    fn apply_network_change_to_weather(
+        &self,
+        network: u32,
+        weather_clock: &mut RefreshSchedule,
+        name_clock: &mut RefreshSchedule,
+        has_fix: bool,
+        last_weather_ok: Option<Instant>,
+    ) -> bool {
+        if last_weather_ok.is_some_and(|at| at.elapsed() < RECENT_WEATHER_COOLDOWN) {
+            self.weather_revision.store(network, Ordering::Release);
+            self.name_revision.store(network, Ordering::Release);
+            return true;
         }
-        if self.stop.load(Ordering::Acquire) || !self.location_allowed.load(Ordering::Acquire) { return; }
+        weather_clock.wake();
+        if has_fix {
+            name_clock.wake();
+        }
+        false
+    }
+
+    fn refresh_once(
+        &self,
+        weather_clock: &mut RefreshSchedule,
+        name_clock: &mut RefreshSchedule,
+        fix: &mut Option<Location>,
+        last_weather_ok: &mut Option<Instant>,
+    ) {
+        if self.stop.load(Ordering::Acquire) || !self.location_allowed.load(Ordering::Acquire) {
+            return;
+        }
         let revision = self.access_revision.load(Ordering::Acquire);
         if Instant::now() >= weather_clock.due {
-            let location = match device_location(&self.stop, &self.location_allowed, &self.access_revision, revision, &self.vpn_active) {
+            let location = match device_location(
+                &self.stop,
+                &self.location_allowed,
+                &self.access_revision,
+                revision,
+                &self.vpn_active,
+            ) {
                 Ok(location) => location,
                 Err(error) => {
                     self.record_location_failure(revision, &error);
@@ -1552,33 +1631,79 @@ impl WeatherState {
                     return;
                 }
             };
-            if !self.can_publish_weather(revision) || self.network_revision.load(Ordering::Acquire) != network { return; }
-            let Some(resolve_name) = self.prepare_place_name(revision, &location) else { return; };
+            if !self.can_publish_weather(revision) {
+                return;
+            }
+            let Some(resolve_name) = self.prepare_place_name(revision, &location) else {
+                return;
+            };
             // Actual movement invalidates the name's healthy refresh deadline;
             // repeated weather failures alone do not defeat its retry backoff.
-            let moved = fix.as_ref().is_some_and(|previous| !fixes_describe_same_place(previous, &location));
-            if resolve_name && moved { name_clock.wake(); }
+            let moved = fix
+                .as_ref()
+                .is_some_and(|previous| !fixes_describe_same_place(previous, &location));
+            if resolve_name && moved {
+                name_clock.wake();
+            }
             // Reuse the fix for independent name retries, even when weather fails.
             *fix = Some(location.clone());
-            if !resolve_name { self.name_revision.store(network, Ordering::Release); name_clock.finish(true); }
-            let result = fetch_snapshot(&location);
-            if !self.can_publish_weather(revision) || self.network_revision.load(Ordering::Acquire) != network { return; }
-            weather_clock.finish(result.is_ok());
-            match result {
-                Ok(snapshot) => { self.commit_snapshot_on_network(revision, network, snapshot, Some(&location)); }
+            if !resolve_name {
+                self.name_revision
+                    .store(self.network_revision.load(Ordering::Acquire), Ordering::Release);
+                name_clock.finish(true);
+            }
+            let run_name = resolve_name && Instant::now() >= name_clock.due;
+            let (weather_res, name_res) = thread::scope(|scope| {
+                let name_handle = run_name.then(|| scope.spawn(|| lookup_place_name(&location)));
+                let weather_res = fetch_snapshot(&location);
+                let name_res = name_handle.map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("place name worker panicked".into()))
+                });
+                (weather_res, name_res)
+            });
+            if !self.can_publish_weather(revision) {
+                return;
+            }
+            let commit_network = self.network_revision.load(Ordering::Acquire);
+            weather_clock.finish(weather_res.is_ok());
+            match weather_res {
+                Ok(snapshot) => {
+                    *last_weather_ok = Some(Instant::now());
+                    self.commit_snapshot_on_network(
+                        revision,
+                        commit_network,
+                        snapshot,
+                        Some(&location),
+                    );
+                }
                 Err(error) => {
                     self.record_weather_failure(revision);
                     unidtk_api::log(format!("micrographics: observation failed: {error}"));
                 }
             }
+            if let Some(result) = name_res {
+                name_clock.finish(result.is_ok());
+                if let Err(error) = &result {
+                    unidtk_api::log(format!("micrographics: {error}"));
+                }
+                self.commit_place_name_on_network(revision, commit_network, &location, result);
+            }
+            return;
         }
         if Instant::now() >= name_clock.due {
             if let Some(location) = fix.as_ref() {
                 let result = lookup_place_name(location);
-                if !self.can_publish_weather(revision) || self.network_revision.load(Ordering::Acquire) != network { return; }
+                if !self.can_publish_weather(revision) {
+                    return;
+                }
+                let commit_network = self.network_revision.load(Ordering::Acquire);
                 name_clock.finish(result.is_ok());
-                if let Err(error) = &result { unidtk_api::log(format!("micrographics: {error}")); }
-                self.commit_place_name_on_network(revision, network, location, result);
+                if let Err(error) = &result {
+                    unidtk_api::log(format!("micrographics: {error}"));
+                }
+                self.commit_place_name_on_network(revision, commit_network, location, result);
             }
         }
     }
@@ -1794,11 +1919,11 @@ impl WeatherState {
         true
     }
 
-    /// Returns at the deadline, on a permission wakeup, or on shutdown.
-    fn wait_delay(&self, delay: Duration) {
+    /// Returns at the deadline, on a wakeup, or on shutdown.
+    fn wait_delay_on(&self, wake_flag: &AtomicBool, delay: Duration) {
         let started = Instant::now();
         loop {
-            if self.stop.load(Ordering::Acquire) || self.wake.swap(false, Ordering::AcqRel) {
+            if self.stop.load(Ordering::Acquire) || wake_flag.swap(false, Ordering::AcqRel) {
                 return;
             }
             let remaining = delay.saturating_sub(started.elapsed());
@@ -1810,32 +1935,118 @@ impl WeatherState {
         }
     }
 
-    fn run(&self) {
+    #[cfg(test)]
+    fn wait_delay(&self, delay: Duration) {
+        self.wait_delay_on(&self.wake, delay);
+    }
+
+    /// Independent public-IP lookup loop so slow IP endpoints never delay
+    /// Windows location, Open-Meteo weather, or reverse geocoding.
+    fn run_ip(self: Arc<Self>) {
+        let mut ip_clock = RefreshSchedule::new(Duration::from_secs(LOCATION_FOR));
+        let mut network = self.network_revision.load(Ordering::Acquire);
+        while !self.stop.load(Ordering::Acquire) {
+            let debounce_wait = self.flush_debounced_network_change();
+            let current_network = self.network_revision.load(Ordering::Acquire);
+            if current_network != network {
+                ip_clock.wake();
+                network = current_network;
+                self.ip_wake.swap(false, Ordering::AcqRel);
+            }
+            if Instant::now() >= ip_clock.due {
+                let req_network = self.network_revision.load(Ordering::Acquire);
+                let result = lookup_ip_location();
+                if self.stop.load(Ordering::Acquire)
+                    || self.network_revision.load(Ordering::Acquire) != req_network
+                {
+                    continue;
+                }
+                ip_clock.finish(result.is_ok());
+                match result {
+                    Ok(ip) => {
+                        self.commit_ip(req_network, ip);
+                    }
+                    Err(error) => {
+                        unidtk_api::log(format!("micrographics: IP indicator unavailable: {error}"))
+                    }
+                }
+            }
+            let mut due = ip_clock.due;
+            if let Some(debounce_rem) = debounce_wait {
+                due = due.min(Instant::now() + debounce_rem);
+            }
+            self.wait_delay_on(&self.ip_wake, due.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn run(self: &Arc<Self>) {
         self.restore();
         self.emit();
-        let mut ip_clock = RefreshSchedule::new(Duration::from_secs(LOCATION_FOR));
+        if !self.stop.load(Ordering::Acquire) {
+            let ip_worker = Arc::clone(self);
+            if let Ok(ip_handle) = thread::Builder::new()
+                .name("weather-ip".to_string())
+                .spawn(move || ip_worker.run_ip())
+            {
+                if let Ok(mut slot) = self.ip_thread.lock() {
+                    *slot = Some(ip_handle);
+                }
+            }
+        }
         let mut weather_clock = RefreshSchedule::new(REFRESH);
         let mut name_clock = RefreshSchedule::new(Duration::from_secs(NAME_FOR));
         let mut fix = None;
+        let mut last_weather_ok: Option<Instant> = None;
         let mut network = self.network_revision.load(Ordering::Acquire);
         let mut access = self.access_revision.load(Ordering::Acquire);
         while !self.stop.load(Ordering::Acquire) {
+            let debounce_wait = self.flush_debounced_network_change();
             let current_network = self.network_revision.load(Ordering::Acquire);
             let current_access = self.access_revision.load(Ordering::Acquire);
-            if current_network != network || current_access != access {
-                ip_clock.wake(); weather_clock.wake(); name_clock.wake(); fix = None;
-                network = current_network; access = current_access;
+            if current_access != access {
+                access = current_access;
+                if !self.location_allowed.load(Ordering::Acquire) {
+                    fix = None;
+                }
+                weather_clock.wake();
+                name_clock.wake();
                 self.wake.swap(false, Ordering::AcqRel);
-                self.wait_delay(Duration::from_secs(1));
                 continue;
             }
-            self.refresh_once(&mut ip_clock, &mut weather_clock, &mut name_clock, &mut fix);
-            let mut due = ip_clock.due;
-            if self.location_allowed.load(Ordering::Acquire) {
-                due = due.min(weather_clock.due);
-                if fix.is_some() { due = due.min(name_clock.due); }
+            if current_network != network {
+                network = current_network;
+                // Keep valid `fix` across route/VPN churn and avoid re-fetching
+                // healthy weather within 30 s while `weather-ip` refreshes IP.
+                self.apply_network_change_to_weather(
+                    network,
+                    &mut weather_clock,
+                    &mut name_clock,
+                    fix.is_some(),
+                    last_weather_ok,
+                );
+                self.wake.swap(false, Ordering::AcqRel);
+                continue;
             }
-            self.wait_delay(due.saturating_duration_since(Instant::now()));
+            self.refresh_once(
+                &mut weather_clock,
+                &mut name_clock,
+                &mut fix,
+                &mut last_weather_ok,
+            );
+            let mut due = if self.location_allowed.load(Ordering::Acquire) {
+                let d = weather_clock.due;
+                if fix.is_some() {
+                    d.min(name_clock.due)
+                } else {
+                    d
+                }
+            } else {
+                Instant::now() + Duration::from_secs(3600)
+            };
+            if let Some(debounce_rem) = debounce_wait {
+                due = due.min(Instant::now() + debounce_rem);
+            }
+            self.wait_delay_on(&self.wake, due.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -1909,45 +2120,63 @@ impl unidtk_api::Module for MicrographicsModule {
 
         let state = Arc::new(WeatherState {
             store: Mutex::new(None),
-            snapshot: Mutex::new(Some(WeatherSnapshot::empty("permission-required"))),
+            // Start in "requesting" ("ОПРЕДЕЛЯЮ МЕСТО") until restore() reads
+            // persisted consent from redb so allowed setups never flash
+            // "permission-required".
+            snapshot: Mutex::new(Some(WeatherSnapshot::empty("requesting"))),
             place_name: Mutex::new(None),
             observation_fix: Mutex::new(None),
             failures: AtomicU32::new(0),
             location_allowed: AtomicBool::new(false),
             access_revision: AtomicU32::new(0),
             wake: AtomicBool::new(false),
+            ip_wake: AtomicBool::new(false),
             network_revision: AtomicU32::new(0),
             ip_revision: AtomicU32::new(0),
             weather_revision: AtomicU32::new(0),
             name_revision: AtomicU32::new(0),
+            pending_network_at: Mutex::new(None),
             vpn_active: AtomicBool::new(false),
             access_decision: Mutex::new(None),
             publication: Mutex::new(()),
             stop: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
+            ip_thread: Mutex::new(None),
         });
 
         self.runtime.publish(Arc::clone(&state));
         for event in ["network-changed", "system-resumed"] {
             let weak = Arc::downgrade(&state);
             unidtk_api::subscribe(event, move |_| {
-                if let Some(state) = weak.upgrade() { state.network_changed(); }
+                if let Some(state) = weak.upgrade() {
+                    state.schedule_network_change();
+                }
             });
         }
         let weak = Arc::downgrade(&state);
-        // VPN health/latency updates are not route changes.
-        let vpn_route = Arc::new(Mutex::new(None));
+        // Seed as disconnected so initial VPN module state emission at startup
+        // does not mimic a route change; only real tunnel transitions trigger.
+        let vpn_route = Arc::new(Mutex::new((false, None::<String>)));
         unidtk_api::subscribe("vpn", move |payload| {
             let connected = payload.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
-            let route = (connected,
-                payload.get("selected_tag").and_then(|v| v.as_str()).map(str::to_string));
+            let tag = if connected {
+                payload.get("selected_tag").and_then(|v| v.as_str()).map(str::to_string)
+            } else {
+                None
+            };
+            let route = (connected, tag);
             let changed = if let Ok(mut previous) = vpn_route.lock() {
-                let changed = previous.as_ref() != Some(&route);
-                *previous = Some(route); changed
-            } else { false };
+                let changed = *previous != route;
+                *previous = route;
+                changed
+            } else {
+                false
+            };
             if let Some(state) = weak.upgrade() {
                 state.vpn_active.store(connected, Ordering::Release);
-                if changed { state.network_changed(); }
+                if changed {
+                    state.schedule_network_change();
+                }
             }
         });
         let worker = Arc::clone(&state);
@@ -2779,14 +3008,79 @@ mod tests {
                 &serde_json::to_vec(&snapshot_at(now_unix())).unwrap(),
             )
             .unwrap();
-        *state.store.lock().unwrap() = Some(store);
+        *state.store.lock().unwrap() = Some(store.clone());
         state.restore();
         let snapshot = state.snapshot.lock().unwrap().clone().unwrap();
         assert!(state.location_allowed.load(Ordering::Acquire));
         assert_eq!(snapshot.temp_c, Some(7));
         assert!(snapshot.weather_available);
-        assert!(snapshot.stale);
+        assert!(!snapshot.stale, "fresh cache (< FRESH_FOR) must stay non-stale on restart");
         assert_eq!(snapshot.location, "Testville");
+
+        // Expired cache (> FRESH_FOR) restores as stale.
+        store
+            .kv_set(
+                KEY_SNAPSHOT,
+                &serde_json::to_vec(&snapshot_at(now_unix().saturating_sub(FRESH_FOR + 60))).unwrap(),
+            )
+            .unwrap();
+        state.restore();
+        let expired = state.snapshot.lock().unwrap().clone().unwrap();
+        assert!(expired.stale);
+    }
+
+    #[test]
+    fn debounced_network_events_coalesce_within_window() {
+        let state = state_with(None);
+        let before = state.network_revision.load(Ordering::Acquire);
+        state.schedule_network_change();
+        state.schedule_network_change();
+        assert_eq!(
+            state.network_revision.load(Ordering::Acquire),
+            before,
+            "scheduled events must wait for the 1.5 s coalesce window"
+        );
+        assert!(state.flush_debounced_network_change().is_some());
+
+        *state.pending_network_at.lock().unwrap() = Some(Instant::now() - Duration::from_millis(1));
+        assert!(state.flush_debounced_network_change().is_none());
+        assert_eq!(state.network_revision.load(Ordering::Acquire), before + 1);
+    }
+
+    #[test]
+    fn recent_weather_guard_preserves_freshness_across_route_change() {
+        let state = state_with(Some(snapshot_at(now_unix())));
+        let mut weather_clock = RefreshSchedule::new(REFRESH);
+        let mut name_clock = RefreshSchedule::new(Duration::from_secs(NAME_FOR));
+        weather_clock.finish(true);
+        name_clock.finish(true);
+
+        state.network_changed();
+        let net = state.network_revision.load(Ordering::Acquire);
+        assert!(state.apply_network_change_to_weather(
+            net,
+            &mut weather_clock,
+            &mut name_clock,
+            true,
+            Some(Instant::now()),
+        ));
+        assert!(weather_clock.due > Instant::now());
+        assert_eq!(state.weather_revision.load(Ordering::Acquire), net);
+        assert_eq!(state.name_revision.load(Ordering::Acquire), net);
+        assert_ne!(state.ip_revision.load(Ordering::Acquire), net);
+
+        // Once the 30 s guard expires, a route change wakes weather/name clocks again.
+        state.network_changed();
+        let net2 = state.network_revision.load(Ordering::Acquire);
+        assert!(!state.apply_network_change_to_weather(
+            net2,
+            &mut weather_clock,
+            &mut name_clock,
+            true,
+            Some(Instant::now() - RECENT_WEATHER_COOLDOWN - Duration::from_secs(1)),
+        ));
+        assert!(weather_clock.due <= Instant::now());
+        assert!(name_clock.due <= Instant::now());
     }
 
     #[test]
@@ -2839,15 +3133,18 @@ mod tests {
             location_allowed: AtomicBool::new(false),
             access_revision: AtomicU32::new(0),
             wake: AtomicBool::new(false),
+            ip_wake: AtomicBool::new(false),
             network_revision: AtomicU32::new(0),
             ip_revision: AtomicU32::new(0),
             weather_revision: AtomicU32::new(0),
             name_revision: AtomicU32::new(0),
+            pending_network_at: Mutex::new(None),
             vpn_active: AtomicBool::new(false),
             access_decision: Mutex::new(None),
             publication: Mutex::new(()),
             stop: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
+            ip_thread: Mutex::new(None),
         })
     }
 

@@ -13,29 +13,46 @@
 //!
 //! It is launched by the `UniDTKSingbox` / `UniDTKVpnStop` scheduler tasks with a single
 //! argument:
-//! * `start` — launch `sing-box.exe` with `singbox_config.json` as a separate process
+//! * `start [--data <dir>]`      — launch `sing-box.exe` with `singbox_config.json` as a separate process
 //!   (no window, survives this process) and remember its PID;
-//! * `stop`  — kill the remembered `sing-box` (verifying the process image and PID so that
+//! * `stop [--data <dir>]`       — kill the remembered `sing-box` (verifying the process image and PID so that
 //!   nothing else is affected) and write the same nonce to `vpn_stop.done` that the
-//!   application-side protocol expects.
+//!   application-side protocol expects;
+//! * `boot-start [--data <dir>]` — run at Windows boot (`SYSTEM`) before logon: checks `vpn_boot.json`,
+//!   waits up to 45 s for a usable non-virtual IPv4 default route, then launches `sing-box.exe`.
 //!
 //! Layout: binaries (`sing-box.exe`, itself) come from the program directory
-//! ([`unidtk_api::paths::install_dir`]); state (PID, config, markers) lives in the
-//! data directory ([`unidtk_api::paths::data_dir`]).
+//! ([`unidtk_api::paths::install_dir`]); state (PID, config, markers) lives in `--data <dir>`
+//! when provided (used by `SYSTEM` boot tasks) or [`unidtk_api::paths::data_dir`].
 #![windows_subsystem = "windows"]
 
+use serde::Deserialize;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
-/// VPN state: sing-box config, PID, stop markers.
-fn data_dir() -> PathBuf {
-    unidtk_api::paths::data_dir()
+const TUN_NAME: &str = "wallpaper-tun";
+const BOOT_NETWORK_WAIT: Duration = Duration::from_secs(45);
+const BOOT_NETWORK_POLL: Duration = Duration::from_millis(200);
+
+#[derive(Deserialize)]
+struct VpnBootManifest {
+    enabled: bool,
+    #[serde(default)]
+    server_key: String,
+    #[serde(default)]
+    tun_literal: String,
+}
+
+/// Logs directory inside the active data root (`<data>\logs`).
+fn logs_dir_for(data: &Path) -> PathBuf {
+    data.join("logs")
 }
 
 /// The sing-box binary, located next to the program like its other binaries.
@@ -52,11 +69,10 @@ const CORE_LOG_LIMIT: u64 = 5 * 1024 * 1024;
 /// Whether this elevated process may write into `dir`: it lives in the user's own
 /// profile, so a junction or symlink there would point an administrator's write
 /// anywhere on the disk. A missing directory is created first; a link is refused.
-fn safe_dir(dir: &Path) -> bool {
+fn safe_dir(base: &Path, dir: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let _ = std::fs::create_dir_all(dir);
-    let data = data_dir();
     // The data directory and everything between it and `dir` must be plain folders.
     let mut checked = Some(dir);
     while let Some(path) = checked {
@@ -64,10 +80,10 @@ fn safe_dir(dir: &Path) -> bool {
             Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && meta.is_dir() => {}
             _ => return false,
         }
-        if path == data.as_path() {
+        if path == base {
             break;
         }
-        checked = path.parent().filter(|parent| parent.starts_with(&data));
+        checked = path.parent().filter(|parent| parent.starts_with(base));
     }
     true
 }
@@ -83,9 +99,9 @@ fn rotate(path: &Path, limit: u64) {
 
 /// One line per event, with the local time: without it a stop could not be placed
 /// against the application's own log, and one nobody asked for could not be found.
-fn helper_log(message: &str) {
-    let dir = unidtk_api::paths::logs_dir();
-    if !safe_dir(&dir) {
+fn helper_log_in(data: &Path, message: &str) {
+    let dir = logs_dir_for(data);
+    if !safe_dir(data, &dir) {
         return;
     }
     let path = dir.join("vpn_helper.log");
@@ -96,14 +112,34 @@ fn helper_log(message: &str) {
     }
 }
 
+fn parse_args() -> (String, PathBuf) {
+    let mut args = std::env::args().skip(1);
+    let mut mode = String::new();
+    let mut data_override: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--data" {
+            if let Some(dir) = args.next() {
+                if !dir.trim().is_empty() {
+                    data_override = Some(PathBuf::from(dir));
+                }
+            }
+        } else if mode.is_empty() {
+            mode = arg;
+        }
+    }
+    let data = data_override.unwrap_or_else(unidtk_api::paths::data_dir);
+    (mode, data)
+}
+
 fn main() {
-    let arg = std::env::args().nth(1).unwrap_or_default();
-    let code = match arg.as_str() {
-        "start" => start(),
-        "stop" => stop(),
+    let (mode, data) = parse_args();
+    let code = match mode.as_str() {
+        "start" => start_in(&data),
+        "stop" => stop_in(&data),
+        "boot-start" => boot_start(&data),
         "probe" | "--probe" | "check" => 0,
         other => {
-            helper_log(&format!("unknown mode: {other}"));
+            helper_log_in(&data, &format!("unknown mode: {other}"));
             2
         }
     };
@@ -113,22 +149,21 @@ fn main() {
 /// Spawn sing-box detached and remember its PID. Exits immediately: the core
 /// must outlive this helper (exactly like the old VBS launch), and a resident
 /// helper would keep the `UniDTKSingbox` task "running" forever.
-fn start() -> i32 {
-    let dir = data_dir();
+fn start_in(dir: &Path) -> i32 {
     let exe = singbox_exe();
     let config = dir.join("singbox_config.json");
     if !exe.exists() {
-        helper_log(&format!("start: sing-box not found at {}", exe.display()));
+        helper_log_in(dir, &format!("start: sing-box not found at {}", exe.display()));
         return 1;
     }
     if !config.exists() {
-        helper_log("start: singbox_config.json missing");
+        helper_log_in(dir, "start: singbox_config.json missing");
         return 1;
     }
     // The core runs elevated and writes its log into the user's data directory.
-    let logs = unidtk_api::paths::logs_dir();
-    if !safe_dir(&dir) || !safe_dir(&logs) {
-        helper_log("start: the data directory is a link; refusing to start an elevated core");
+    let logs = logs_dir_for(dir);
+    if !safe_dir(dir, dir) || !safe_dir(dir, &logs) {
+        helper_log_in(dir, "start: the data directory is a link; refusing to start an elevated core");
         return 1;
     }
     rotate(&dir.join("singbox.log"), CORE_LOG_LIMIT);
@@ -142,9 +177,9 @@ fn start() -> i32 {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    if let Some(pid) = read_pid(&dir) {
+    if let Some(pid) = read_pid(dir) {
         if process_is_singbox(pid) {
-            helper_log(&format!("start: sing-box pid {pid} already running"));
+            helper_log_in(dir, &format!("start: sing-box pid {pid} already running"));
             return 0;
         }
     }
@@ -153,7 +188,7 @@ fn start() -> i32 {
     // TUN stack's loopback forwarder. Handled here (in the short-lived elevated
     // helper) so `unidtk-vpn-core.exe` does not pull COM (`ole32`/`oleaut32`) into
     // its permanent working set.
-    ensure_firewall_rule(&exe);
+    ensure_firewall_rule(dir, &exe);
 
     match Command::new(&exe)
         .args(["run", "-c"])
@@ -166,25 +201,81 @@ fn start() -> i32 {
     {
         Ok(child) => {
             let _ = std::fs::write(dir.join("vpn_core.pid"), child.id().to_string());
-            helper_log(&format!("start: spawned sing-box pid {}", child.id()));
+            helper_log_in(dir, &format!("start: spawned sing-box pid {}", child.id()));
             0
         }
         Err(error) => {
-            helper_log(&format!("start: spawn failed: {error}"));
+            helper_log_in(dir, &format!("start: spawn failed: {error}"));
             1
         }
+    }
+}
+
+/// Boot-time pre-start (`SYSTEM` `<BootTrigger>`): checks `vpn_boot.json` and
+/// `singbox_config.json`, waits up to 45 s for a usable non-virtual IPv4 default
+/// route via Win32 IP Helper, then launches `sing-box.exe` before user logon.
+/// Exits `0` cleanly when boot pre-start is disabled or no WAN appears within 45 s.
+fn boot_start(dir: &Path) -> i32 {
+    let manifest_path = dir.join("vpn_boot.json");
+    let Ok(manifest_text) = std::fs::read_to_string(&manifest_path) else {
+        return 0;
+    };
+    let Ok(manifest) = serde_json::from_str::<VpnBootManifest>(&manifest_text) else {
+        return 0;
+    };
+    if !manifest.enabled || manifest.server_key.is_empty() || manifest.tun_literal.is_empty() {
+        return 0;
+    }
+    let logs = logs_dir_for(dir);
+    if !safe_dir(dir, dir) || !safe_dir(dir, &logs) {
+        helper_log_in(dir, "boot-start: the data directory is a link; refusing");
+        return 1;
+    }
+    if !dir.join("singbox_config.json").exists() {
+        helper_log_in(dir, "boot-start: singbox_config.json missing; skipping");
+        return 0;
+    }
+    if let Some(pid) = read_pid(dir) {
+        if process_is_singbox(pid) {
+            helper_log_in(dir, &format!("boot-start: sing-box pid {pid} already running"));
+            return 0;
+        }
+    }
+
+    let deadline = Instant::now() + BOOT_NETWORK_WAIT;
+    let started = Instant::now();
+    loop {
+        if has_ipv4_default_route() {
+            helper_log_in(
+                dir,
+                &format!(
+                    "boot-start: IPv4 route ready after {}ms; starting server_key={}",
+                    started.elapsed().as_millis(),
+                    manifest.server_key
+                ),
+            );
+            return start_in(dir);
+        }
+        if Instant::now() >= deadline {
+            helper_log_in(
+                dir,
+                "boot-start: no usable IPv4 default route within 45s; exiting cleanly",
+            );
+            return 0;
+        }
+        std::thread::sleep(BOOT_NETWORK_POLL);
     }
 }
 
 /// Kill the recorded sing-box and echo the stop nonce. Always writes the
 /// done-marker: the app's waiter treats it as "the stop has run", and a hung
 /// kill would otherwise stall every connect/disconnect for its full timeout.
-fn stop() -> i32 {
-    let dir = data_dir();
-    if !safe_dir(&dir) {
-        helper_log("stop: the data directory is a link; refusing to write its markers");
+fn stop_in(dir: &Path) -> i32 {
+    if !safe_dir(dir, dir) {
+        helper_log_in(dir, "stop: the data directory is a link; refusing to write its markers");
         return 1;
     }
+    enable_debug_privilege();
     let request = std::fs::read_to_string(dir.join("vpn_stop.cutoff")).unwrap_or_default();
     let mut lines = request.lines().map(str::trim);
     let nonce = lines.next().unwrap_or_default().to_string();
@@ -196,38 +287,38 @@ fn stop() -> i32 {
         .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
         .map(|time| chrono::Utc::now().signed_duration_since(time).num_seconds());
     match asked {
-        Some(age) if age <= 15 => helper_log(&format!("stop: requested by the app, nonce {nonce} ({age} s ago)")),
-        Some(age) => helper_log(&format!("stop: NOT requested by the app: the last request ({nonce}) is {age} s old")),
-        None => helper_log("stop: NOT requested by the app: no request on file"),
+        Some(age) if age <= 15 => helper_log_in(dir, &format!("stop: requested by the app, nonce {nonce} ({age} s ago)")),
+        Some(age) => helper_log_in(dir, &format!("stop: NOT requested by the app: the last request ({nonce}) is {age} s old")),
+        None => helper_log_in(dir, "stop: NOT requested by the app: no request on file"),
     }
 
-    if let Some(pid) = read_pid(&dir) {
+    if let Some(pid) = read_pid(dir) {
         if process_is_singbox(pid) {
             match terminate(pid) {
-                Ok(()) => helper_log(&format!("stop: terminated sing-box pid {pid}")),
-                Err(error) => helper_log(&format!("stop: could not terminate sing-box pid {pid}: {error}")),
+                Ok(()) => helper_log_in(dir, &format!("stop: terminated sing-box pid {pid}")),
+                Err(error) => helper_log_in(dir, &format!("stop: could not terminate sing-box pid {pid}: {error}")),
             }
         } else {
-            helper_log(&format!("stop: pid {pid} is not sing-box; not killing"));
+            helper_log_in(dir, &format!("stop: pid {pid} is not sing-box; not killing"));
         }
         let _ = std::fs::remove_file(dir.join("vpn_core.pid"));
     } else {
-        helper_log("stop: no recorded pid (nothing to kill)");
+        helper_log_in(dir, "stop: no recorded pid (nothing to kill)");
     }
     // A core can outlive its PID file: the helper may die between `spawn` and the
     // write, or the app is killed first. Its TUN then black-holes the network with
     // no record left to kill, so the sweep is the only recovery. Matched by the
     // exact image path, so nothing else is ever touched.
-    let swept = sweep_orphaned_cores();
+    let swept = sweep_orphaned_cores(dir);
     if swept > 0 {
-        helper_log(&format!("stop: swept {swept} orphaned sing-box process(es)"));
+        helper_log_in(dir, &format!("stop: swept {swept} orphaned sing-box process(es)"));
     }
 
     // Plain UTF-8, no BOM: the app compares the trimmed contents to the nonce.
     match std::fs::write(dir.join("vpn_stop.done"), &nonce) {
         Ok(()) => 0,
         Err(error) => {
-            helper_log(&format!("stop: write done-marker failed: {error}"));
+            helper_log_in(dir, &format!("stop: write done-marker failed: {error}"));
             1
         }
     }
@@ -243,7 +334,7 @@ fn read_pid(dir: &Path) -> Option<u32> {
 /// rule for `exe` (~0.2 ms, zero child process). Only when missing (fresh
 /// install or new path) does it add the rule via `netsh` once.
 #[cfg(windows)]
-fn ensure_firewall_rule(exe: &Path) {
+fn ensure_firewall_rule(data: &Path, exe: &Path) {
     let exe_str = exe.to_string_lossy();
     let app_needle = format!("|app={}|", exe_str.to_ascii_lowercase());
     if firewall_rule_exists(&app_needle) {
@@ -270,9 +361,9 @@ fn ensure_firewall_rule(exe: &Path) {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     match status {
-        Ok(s) if s.success() => helper_log(&format!("start: added firewall rule for {exe_str}")),
-        Ok(s) => helper_log(&format!("start: netsh firewall rule add exited {s}")),
-        Err(err) => helper_log(&format!("start: netsh firewall rule add failed: {err}")),
+        Ok(s) if s.success() => helper_log_in(data, &format!("start: added firewall rule for {exe_str}")),
+        Ok(s) => helper_log_in(data, &format!("start: netsh firewall rule add exited {s}")),
+        Err(err) => helper_log_in(data, &format!("start: netsh firewall rule add failed: {err}")),
     }
 }
 
@@ -348,12 +439,12 @@ fn firewall_rule_exists(app_needle_lower: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn ensure_firewall_rule(_exe: &Path) {}
+fn ensure_firewall_rule(_data: &Path, _exe: &Path) {}
 
 /// Every running process whose image is our bundled `sing-box.exe`, terminated.
 /// The PID file covers the normal case; this covers a core that outlived it.
 #[cfg(windows)]
-fn sweep_orphaned_cores() -> usize {
+fn sweep_orphaned_cores(data: &Path) -> usize {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -374,7 +465,9 @@ fn sweep_orphaned_cores() -> usize {
             if pid != 0 && pid != std::process::id() && process_image_is(pid, &wanted) {
                 match terminate(pid) {
                     Ok(()) => swept += 1,
-                    Err(error) => helper_log(&format!("stop: could not sweep sing-box pid {pid}: {error}")),
+                    Err(error) => {
+                        helper_log_in(data, &format!("stop: could not sweep sing-box pid {pid}: {error}"));
+                    }
                 }
             }
             found = Process32NextW(snapshot, &mut entry).is_ok();
@@ -385,7 +478,7 @@ fn sweep_orphaned_cores() -> usize {
 }
 
 #[cfg(not(windows))]
-fn sweep_orphaned_cores() -> usize {
+fn sweep_orphaned_cores(_data: &Path) -> usize {
     0
 }
 
@@ -440,6 +533,201 @@ fn process_is_singbox(pid: u32) -> bool {
     }
 }
 
+/// Enables `SeDebugPrivilege` on the helper's token once so an elevated
+/// Administrator `stop` can terminate a `sing-box.exe` started at boot by `SYSTEM`.
+#[cfg(windows)]
+fn enable_debug_privilege() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+            SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+            .is_err()
+            {
+                return;
+            }
+            let mut luid = LUID::default();
+            if LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).is_ok() {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+            }
+            let _ = CloseHandle(token);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn enable_debug_privilege() {}
+
+#[derive(Default)]
+struct AdapterSnapshot {
+    friendly_name: String,
+    description: String,
+    oper_up: bool,
+    has_ipv4: bool,
+    if_index: u32,
+    if_type: u32,
+    is_loopback: bool,
+}
+
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+const IF_TYPE_TUNNEL: u32 = 131;
+const DUMMY_ROUTE_METRIC_THRESHOLD: u32 = 9000;
+
+fn is_virtual_or_tunnel_adapter(adapter: &AdapterSnapshot) -> bool {
+    if adapter.is_loopback
+        || adapter.if_type == IF_TYPE_PROP_VIRTUAL
+        || adapter.if_type == IF_TYPE_TUNNEL
+        || adapter.friendly_name.eq_ignore_ascii_case(TUN_NAME)
+    {
+        return true;
+    }
+    let name = adapter.friendly_name.to_ascii_lowercase();
+    let desc = adapter.description.to_ascii_lowercase();
+    name.contains("zerotier")
+        || desc.contains("zerotier")
+        || name.contains("tailscale")
+        || desc.contains("tailscale")
+        || name.contains("happ-")
+        || name.contains("happ tunnel")
+        || desc.contains("happ tunnel")
+        || desc.contains("wintun")
+        || desc.contains("wireguard")
+}
+
+#[cfg(windows)]
+fn has_ipv4_default_route() -> bool {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = Vec::new();
+    let mut adapters = Vec::new();
+    let mut adapters_ok = false;
+    for _ in 0..4 {
+        buffer.resize((size as usize).div_ceil(8).max(1), 0);
+        let adapter = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let result = unsafe {
+            GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(adapter), &mut size)
+        };
+        if result == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if result != NO_ERROR.0 {
+            return false;
+        }
+        let mut current = adapter;
+        while !current.is_null() {
+            let entry = unsafe { &*current };
+            let friendly_name = if entry.FriendlyName.is_null() {
+                String::new()
+            } else {
+                unsafe { entry.FriendlyName.to_string().unwrap_or_default() }
+            };
+            let description = if entry.Description.is_null() {
+                String::new()
+            } else {
+                unsafe { entry.Description.to_string().unwrap_or_default() }
+            };
+            let oper_up = entry.OperStatus == IfOperStatusUp;
+            let if_index = unsafe { entry.Anonymous1.Anonymous.IfIndex };
+            let if_type = entry.IfType;
+            let is_loopback = if_type == IF_TYPE_SOFTWARE_LOOPBACK;
+            let mut has_ipv4 = false;
+            let mut unicast = entry.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let address = unsafe { &(*unicast).Address };
+                if address.iSockaddrLength >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                    && !address.lpSockaddr.is_null()
+                {
+                    let sockaddr = unsafe { &*(address.lpSockaddr as *const SOCKADDR_IN) };
+                    if sockaddr.sin_family == AF_INET {
+                        has_ipv4 = true;
+                        break;
+                    }
+                }
+                unicast = unsafe { (*unicast).Next };
+            }
+            adapters.push(AdapterSnapshot {
+                friendly_name,
+                description,
+                oper_up,
+                has_ipv4,
+                if_index,
+                if_type,
+                is_loopback,
+            });
+            current = entry.Next;
+        }
+        adapters_ok = true;
+        break;
+    }
+    if !adapters_ok {
+        return false;
+    }
+    let up_ifindices: std::collections::HashSet<u32> = adapters
+        .iter()
+        .filter(|a| a.oper_up && a.has_ipv4 && !is_virtual_or_tunnel_adapter(a))
+        .map(|a| a.if_index)
+        .collect();
+    if up_ifindices.is_empty() {
+        return false;
+    }
+
+    let mut ready = false;
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != NO_ERROR || table.is_null() {
+            return false;
+        }
+        let count = (*table).NumEntries as usize;
+        let rows = (*table).Table.as_ptr();
+        for index in 0..count {
+            let row = &*rows.add(index);
+            if row.DestinationPrefix.Prefix.si_family == AF_INET
+                && row.DestinationPrefix.PrefixLength == 0
+                && row.Loopback.0 == 0
+                && row.Metric < DUMMY_ROUTE_METRIC_THRESHOLD
+                && up_ifindices.contains(&row.InterfaceIndex)
+            {
+                ready = true;
+                break;
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    ready
+}
+
+#[cfg(not(windows))]
+fn has_ipv4_default_route() -> bool {
+    false
+}
+
 /// Kills `pid`; an error says why it is still running (or never was).
 #[cfg(windows)]
 fn terminate(pid: u32) -> Result<(), String> {
@@ -448,6 +736,7 @@ fn terminate(pid: u32) -> Result<(), String> {
         OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE,
     };
+    enable_debug_privilege();
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
             .map_err(|error| format!("OpenProcess: {error}"))?;

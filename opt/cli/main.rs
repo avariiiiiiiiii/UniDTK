@@ -2169,6 +2169,12 @@ fn build_prewarm_file_list(
         }
     }
 
+    // Warm Telegram/OpenSSL DLLs after the hot desktop/DX12/VPN critical path and
+    // before the lazily opened log database so TDLib init hits warm OS pages.
+    for dll in ["tdjson.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll"] {
+        files.push(install.join(dll));
+    }
+
     // Defer the log database to the very end: it is opened lazily after desktop reveal.
     files.push(data_dir.join("unidtk_logs.redb"));
     files
@@ -2263,6 +2269,12 @@ const SCHEDULER_TASKS: &[TaskDef] = &[
         name: "UniDTKVpnStop",
         xml_filename: "UniDTKVpnStopTask.xml",
         description: "VPN stop helper",
+        elevated: true,
+    },
+    TaskDef {
+        name: "UniDTKVpnBoot",
+        xml_filename: "UniDTKVpnBootTask.xml",
+        description: "Boot-time VPN core pre-starter",
         elevated: true,
     },
 ];
@@ -2562,7 +2574,7 @@ fn tasks_cmd(args: &[String]) -> Result<String, String> {
                 }
             }
             if results.is_empty() {
-                return Err(format!("Unknown task name '{target}'. Available: all, UniDTK, UniDTKPrewarm, UniDTKSingbox, UniDTKVpnStop"));
+                return Err(format!("Unknown task name '{target}'. Available: all, UniDTK, UniDTKPrewarm, UniDTKSingbox, UniDTKVpnStop, UniDTKVpnBoot"));
             }
             let report = results.join("\n");
             if failed {
@@ -4651,7 +4663,7 @@ mod tests {
 
     #[test]
     fn test_scheduler_tasks_definitions() {
-        assert_eq!(SCHEDULER_TASKS.len(), 4);
+        assert_eq!(SCHEDULER_TASKS.len(), 5);
         assert_eq!(SCHEDULER_TASKS[0].name, "UniDTK");
         assert_eq!(SCHEDULER_TASKS[0].elevated, false);
         assert_eq!(SCHEDULER_TASKS[1].name, "UniDTKPrewarm");
@@ -4660,6 +4672,8 @@ mod tests {
         assert_eq!(SCHEDULER_TASKS[2].elevated, true);
         assert_eq!(SCHEDULER_TASKS[3].name, "UniDTKVpnStop");
         assert_eq!(SCHEDULER_TASKS[3].elevated, true);
+        assert_eq!(SCHEDULER_TASKS[4].name, "UniDTKVpnBoot");
+        assert_eq!(SCHEDULER_TASKS[4].elevated, true);
     }
 
     #[test]
@@ -4753,6 +4767,11 @@ mod tests {
         assert_eq!(names[6], "dxgi.dll");
         assert_eq!(names[10], "D3DSCache.dll");
         assert_eq!(names[11], "igd12umd64.dll");
+        let tdjson_pos = names.iter().position(|n| n == "tdjson.dll").unwrap();
+        let crypto_pos = names.iter().position(|n| n == "libcrypto-3-x64.dll").unwrap();
+        let ssl_pos = names.iter().position(|n| n == "libssl-3-x64.dll").unwrap();
+        let logs_pos = names.iter().position(|n| n == "unidtk_logs.redb").unwrap();
+        assert!(tdjson_pos > 11 && crypto_pos > tdjson_pos && ssl_pos > crypto_pos && logs_pos > ssl_pos);
         assert_eq!(names.last().map(String::as_str), Some("unidtk_logs.redb"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4779,6 +4798,18 @@ mod tests {
         assert!(subscription.contains("Microsoft-Windows-Kernel-Boot"));
         assert!(subscription.contains("EventID=27"));
         assert!(subscription.contains("Data[@Name='BootType']='1'"));
+    }
+
+    #[test]
+    fn vpn_boot_task_xml_substitutes_dirs_and_triggers() {
+        let raw = include_str!("../../scheduler-tasks/UniDTKVpnBootTask.xml");
+        let prepared = prepare_task_xml(raw, std::path::Path::new(r"C:\Program Files\UniDTK"));
+        assert!(!prepared.contains("@INSTALL_DIR@") && !prepared.contains("@DATA_DIR@"));
+        assert!(prepared.contains("<BootTrigger>"));
+        assert!(prepared.contains("<EventTrigger>"));
+        assert!(prepared.contains("vpn-helper.exe"));
+        assert!(prepared.contains("boot-start --data"));
+        assert!(prepared.contains("S-1-5-18"));
     }
 }
 

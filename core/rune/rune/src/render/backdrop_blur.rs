@@ -393,6 +393,22 @@ impl Renderer {
         self.trim_idle_uploads();
     }
 
+    /// Compiles backdrop blur shaders and composite pipelines without allocating pyramid textures.
+    pub(super) fn prewarm_backdrop_blur_pipelines(&mut self, device: &wgpu::Device) {
+        if self.backdrop_blur.is_none() {
+            let mut blur = BackdropBlur::new(device, &self.bind_layout);
+            for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
+            self.backdrop_blur = Some(blur);
+        }
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.ensure_composite(device, self.format);
+            blur.ensure_composite(device, layers::FORMAT);
+            for (format, _) in &self.extra {
+                blur.ensure_composite(device, *format);
+            }
+        }
+    }
+
     pub(super) fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }

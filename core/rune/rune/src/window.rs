@@ -35,7 +35,7 @@ mod create;
 mod native;
 use native::Native;
 mod win;
-use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
+use win::{IDLE_TRIM_COOLDOWN, Prewarm, SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
 mod first_frame;
 use first_frame::FirstFrame;
 mod draw;

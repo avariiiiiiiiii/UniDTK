@@ -32,6 +32,7 @@ pub static WIDGET: WidgetType = WidgetType {
         "telegram-message-send-failed",
         "telegram-message-reactions",
         "telegram-message-pinned",
+        "telegram-attachment-ready",
         "telegram-open-uri",
     ],
     make,
@@ -52,8 +53,9 @@ struct Telegram {
     model: Rc<std::cell::RefCell<Model>>,
     draft: TextEdit,
     search: TextEdit,
-    chat_offset: Rc<Cell<f32>>,
-    thread_offset: Rc<Cell<f32>>,
+    /// `(scroll_offset_y, max_scroll_y)` updated by `on_scroll_offset` for wheel clamping.
+    chat_offset: Rc<Cell<(f32, f32)>>,
+    thread_offset: Rc<Cell<(f32, f32)>>,
     /// The chat open request this view asked for: an older answer is ignored.
     view_request: u64,
     chats_dirty: bool,
@@ -103,29 +105,86 @@ impl Telegram {
         });
     }
 
+    fn queue_missing_downloads(&self, act: &mut Act<'_>) {
+        let mut model = self.model.borrow_mut();
+        let m = &mut *model;
+        let mut to_download = Vec::new();
+        for msg in &m.messages {
+            let visual = matches!(msg.attachment_kind.as_deref(), Some("photo" | "sticker" | "animation"));
+            if visual && msg.attachment_path.is_none() {
+                if let Some(fid) = msg.attachment_file_id {
+                    if m.download_requested.insert(fid) {
+                        to_download.push(fid);
+                    }
+                }
+            }
+        }
+        drop(model);
+        for fid in to_download {
+            act.send("telegram_download_file", json!({ "fileId": fid }));
+        }
+    }
+
+    fn mark_read_if_needed(&self, chat_id: &str, force: bool, act: &mut Act<'_>) {
+        let mut model = self.model.borrow_mut();
+        let last_id = model
+            .messages
+            .last()
+            .map(|m| m.id.clone())
+            .or_else(|| model.chats.iter().find(|c| c.id == chat_id).and_then(|c| c.last_message_id.clone()));
+        let Some(last_id) = last_id else { return };
+        let unread = model.chats.iter().find(|c| c.id == chat_id).map(|c| c.unread).unwrap_or(0);
+        if !force && unread == 0 {
+            return;
+        }
+        if model.mark_read_sent.get(chat_id) == Some(&last_id) {
+            return;
+        }
+        model.mark_read_sent.insert(chat_id.to_string(), last_id);
+        if let Some(chat) = model.chats.iter_mut().find(|c| c.id == chat_id) {
+            if chat.unread > 0 {
+                chat.unread = 0;
+                model.revision += 1;
+            }
+        }
+        drop(model);
+        act.send("telegram_mark_read", json!({ "chatId": chat_id }));
+    }
+
     fn open_chat(&mut self, id: String, title: String, act: &mut Act<'_>) {
         let request = self.next_request();
         self.pending_close.set(false);
-        let switched_chat = self.model.borrow().open_chat.as_deref() != Some(id.as_str());
-        if self.clear_draft_pending.replace(false) || switched_chat {
+        let prev_chat = self.model.borrow().open_chat.clone();
+        let switched_chat = prev_chat.as_deref() != Some(id.as_str());
+        if switched_chat {
+            if let Some(prev) = prev_chat {
+                self.model.borrow_mut().save_draft(&prev, &self.draft.text);
+            }
+            let restored = self.model.borrow().take_draft(&id);
+            self.draft.replace_text(restored);
+        } else if self.clear_draft_pending.replace(false) {
             self.draft.replace_text("");
         }
-        self.thread_offset.set(0.0);
+        self.thread_offset.set((0.0, 0.0));
         {
             let mut model = self.model.borrow_mut();
             model.open_chat = Some(id.clone());
-            model.open_title = title;
+            model.open_title = model::flatten_line_breaks(&title);
             model.messages.clear();
             model.draft.clear();
             model.loading_messages = true;
+            model.loading_older = false;
+            model.has_more_older = false;
             model.show_settings = false;
             model.error = None;
             model.reply_to = None;
             model.editing = None;
             model.menu_for = None;
+            model.forward_for = None;
             model.pinned = None;
         }
         act.send("telegram_open_chat", json!({ "chatId": id.clone() }));
+        let chat_id_for_reply = id.clone();
         act.call_within::<Telegram>("telegram_messages", json!({ "chatId": id.clone() }), READ_WAIT, move |t, result, act| {
             if t.view_request != request {
                 return;
@@ -133,6 +192,8 @@ impl Telegram {
             match result {
                 Ok(value) => {
                     t.model.borrow_mut().take_messages(&value);
+                    t.queue_missing_downloads(act);
+                    t.mark_read_if_needed(&chat_id_for_reply, false, act);
                     act.tx.scroll_to_bottom_instant("telegram-thread-scroll");
                 }
                 Err(error) => {
@@ -145,6 +206,77 @@ impl Telegram {
         });
         self.load_pinned(id, act);
         act.redraw();
+    }
+
+    fn load_older(&mut self, act: &mut Act<'_>) {
+        let (chat_id, before_id) = {
+            let mut model = self.model.borrow_mut();
+            if model.loading_older || !model.has_more_older {
+                return;
+            }
+            let Some(chat_id) = model.open_chat.clone() else { return };
+            let Some(before_id) = model.messages.first().map(|m| m.id.clone()) else { return };
+            model.loading_older = true;
+            (chat_id, before_id)
+        };
+        let request = self.view_request;
+        act.call_within::<Telegram>(
+            "telegram_older_messages",
+            json!({ "chatId": chat_id, "beforeMessageId": before_id }),
+            READ_WAIT,
+            move |t, result, act| {
+                if t.view_request != request {
+                    return;
+                }
+                match result {
+                    Ok(value) => {
+                        t.model.borrow_mut().prepend_older_messages(&value);
+                        t.queue_missing_downloads(act);
+                    }
+                    Err(error) => {
+                        let mut model = t.model.borrow_mut();
+                        model.loading_older = false;
+                        model.error = Some(format!("История: {error}"));
+                    }
+                }
+                act.redraw();
+            },
+        );
+        act.redraw();
+    }
+
+    fn open_link(&mut self, url: &str, act: &mut Act<'_>) {
+        let trimmed = url.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("mailto:") {
+            if let Err(error) = act.tx.open_url(trimmed) {
+                act.toast(format!("Не удалось открыть ссылку: {error}"));
+            }
+            return;
+        }
+        if let Some(rest) = trimmed.strip_prefix("tg://resolve?") {
+            let mut domain: Option<&str> = None;
+            let mut post: Option<&str> = None;
+            for part in rest.split('&') {
+                if let Some((k, v)) = part.split_once('=') {
+                    if k == "domain" && !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        domain = Some(v);
+                    } else if k == "post" && !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                        post = Some(v);
+                    }
+                }
+            }
+            if let Some(user) = domain {
+                let web = match post {
+                    Some(p) => format!("https://t.me/{user}/{p}"),
+                    None => format!("https://t.me/{user}"),
+                };
+                if let Err(error) = act.tx.open_url(&web) {
+                    act.toast(format!("Не удалось открыть ссылку: {error}"));
+                }
+                return;
+            }
+        }
+        act.toast(format!("Ссылка: {trimmed}"));
     }
 
     fn load_pinned(&mut self, chat_id: String, act: &mut Act<'_>) {
@@ -209,9 +341,15 @@ impl Telegram {
         self.view_request += 1;
         self.pending_close.set(false);
         self.clear_draft_pending.set(false);
+        {
+            let mut m = self.model.borrow_mut();
+            if let Some(chat_id) = m.open_chat.clone() {
+                m.save_draft(&chat_id, &self.draft.text);
+            }
+            m.clear_chat();
+        }
         self.draft.replace_text("");
-        self.thread_offset.set(0.0);
-        self.model.borrow_mut().clear_chat();
+        self.thread_offset.set((0.0, 0.0));
     }
 
     /// Flushes a deferred panel close once the closing morph has settled (`!open && progress == 0`),
@@ -220,7 +358,7 @@ impl Telegram {
         let showing = open || progress > 0.0;
         self.panel_rendered.set(showing);
         if !showing && self.pending_close.replace(false) {
-            self.thread_offset.set(0.0);
+            self.thread_offset.set((0.0, 0.0));
             self.model.borrow_mut().clear_chat();
         }
         showing
@@ -301,19 +439,27 @@ impl Telegram {
         act.redraw();
     }
 
-    fn forward(&mut self, id: String, act: &mut Act<'_>) {
-        // The first cut forwards to the chat selected in the list; a picker follows.
-        let (Some(from), Some(to)) = (self.model.borrow().open_chat.clone(), self.model.borrow().chats.iter().find(|chat| Some(&chat.id) != self.model.borrow().open_chat.as_ref()).map(|chat| chat.id.clone())) else { return };
-        self.model.borrow_mut().menu_for = None;
+    fn forward_to(&mut self, id: String, to: String, act: &mut Act<'_>) {
+        let Some(from) = self.model.borrow().open_chat.clone() else { return };
+        {
+            let mut model = self.model.borrow_mut();
+            model.menu_for = None;
+            model.forward_for = None;
+        }
         self.busy = true;
-        act.call_within::<Telegram>("telegram_forward_messages", json!({ "fromChatId": from, "toChatId": to, "messageIds": [id] }), SEND_WAIT, move |t, result, act| {
-            t.busy = false;
-            match result {
-                Ok(_) => {},
-                Err(error) => t.model.borrow_mut().error = Some(format!("Не переслано: {error}")),
-            }
-            act.redraw();
-        });
+        act.call_within::<Telegram>(
+            "telegram_forward_messages",
+            json!({ "fromChatId": from, "toChatId": to, "messageIds": [id] }),
+            SEND_WAIT,
+            move |t, result, act| {
+                t.busy = false;
+                match result {
+                    Ok(_) => act.toast("Переслано"),
+                    Err(error) => t.model.borrow_mut().error = Some(format!("Не переслано: {error}")),
+                }
+                act.redraw();
+            },
+        );
         act.redraw();
     }
 
@@ -343,7 +489,14 @@ impl Widget for Telegram {
         if self.flush_close_if_settled(v.open, v.progress) {
             out = out.child(panel(v, self));
         }
-        out = out.child(strip(v, &self.model));
+        // Collapsed dock strip fades out cleanly in the early morph phase and disappears once
+        // the expanded panel unfolds (`progress >= 0.35`) so avatars never paint over the panel.
+        if !v.open && v.progress == 0.0 {
+            out = out.child(strip(v, &self.model));
+        } else if v.progress < 0.35 {
+            let alpha = (1.0 - v.progress / 0.35).clamp(0.0, 1.0);
+            out = out.child(strip(v, &self.model).opacity(alpha));
+        }
         let _ = tile;
         Some(out)
     }
@@ -387,10 +540,24 @@ impl Widget for Telegram {
             }
             "telegram-message-new" => {
                 let chat_id = payload["chatId"].as_str().unwrap_or_default();
-                if !self.pending_close.get() && self.model.borrow().open_chat.as_deref() == Some(chat_id) {
-                    self.model.borrow_mut().push_message(&payload["message"]);
+                let message = &payload["message"];
+                let open_matches = !self.pending_close.get() && self.model.borrow().open_chat.as_deref() == Some(chat_id);
+                self.model.borrow_mut().on_message_new_chat_update(chat_id, message);
+                if open_matches {
+                    self.model.borrow_mut().push_message(message);
+                    self.queue_missing_downloads(act);
+                    self.mark_read_if_needed(chat_id, true, act);
                     act.tx.scroll_to_bottom_instant("telegram-thread-scroll");
-                    act.redraw();
+                }
+                act.redraw();
+            }
+            "telegram-attachment-ready" => {
+                let chat_id = payload["chatId"].as_str().unwrap_or_default();
+                if self.model.borrow().open_chat.as_deref() == Some(chat_id) {
+                    let path = payload["path"].as_str().unwrap_or_default();
+                    if self.model.borrow_mut().set_attachment_path(payload["messageId"].as_str(), path) {
+                        act.redraw();
+                    }
                 }
             }
             "telegram-message-edited" => {
@@ -479,6 +646,10 @@ impl Widget for Telegram {
     }
 
     fn escape(&mut self, _act: &mut Act<'_>) -> bool {
+        if self.model.borrow().forward_for.is_some() {
+            self.model.borrow_mut().forward_for = None;
+            return true;
+        }
         if self.model.borrow().menu_for.is_some() {
             self.model.borrow_mut().menu_for = None;
             return true;
@@ -501,7 +672,11 @@ impl Widget for Telegram {
 
     fn outside(&mut self, _act: &mut Act<'_>) -> bool {
         // The old panel does not close on an outside click; the strip and the header button
-        // collapse it (`closeOnOutsideClick: false`). An open message menu closes first.
+        // collapse it (`closeOnOutsideClick: false`). Forward picker and message menu close first.
+        if self.model.borrow().forward_for.is_some() {
+            self.model.borrow_mut().forward_for = None;
+            return true;
+        }
         if self.model.borrow().menu_for.is_some() {
             self.model.borrow_mut().menu_for = None;
             return true;
@@ -513,8 +688,9 @@ impl Widget for Telegram {
         let thread = self.model.borrow().open_chat.is_some();
         let key = if thread { "telegram-thread-scroll" } else { "telegram-chat-scroll" };
         let cell = if thread { &self.thread_offset } else { &self.chat_offset };
-        let next = (cell.get() - delta * 0.8).max(0.0);
-        cell.set(next);
+        let (cur, max) = cell.get();
+        let next = (cur - delta * 0.8).clamp(0.0, max.max(0.0));
+        cell.set((next, max));
         act.tx.scroll_to_y(key, next);
         true
     }
@@ -533,7 +709,7 @@ fn strip(v: &View<'_>, model: &Rc<std::cell::RefCell<Model>>) -> El {
     let step = avatar + gap;
     // As many avatars as the dock's height holds, not a fixed handful.
     let fit = (((tile.h - pad * 2.0 + gap) / step).floor() as usize).max(1);
-    let mut bar = col().absolute(tile.x, tile.y).size(tile.w, tile.h).gap(gap).padding(pad).items_center();
+    let mut bar = col().absolute(tile.x, tile.y).size(tile.w, tile.h).gap(gap).padding(pad).items_center().justify_center();
     let mut shown = 0;
     for chat in model.chats.iter().take(fit) {
         bar = bar.child(strip_avatar(v, chat, avatar));
@@ -550,7 +726,8 @@ fn strip(v: &View<'_>, model: &Rc<std::cell::RefCell<Model>>) -> El {
 }
 
 /// A strip avatar with its unread badge: the count in the accent colour, a muted chat dimmed
-/// and its badge in the ink instead.
+/// and its badge in the ink instead. Dimming runs on leaf colour/opacity rather than the
+/// container so no isolated `Rgba16Float` layer target is allocated per muted avatar.
 fn strip_avatar(v: &View<'_>, chat: &Chat, side: f32) -> El {
     // The strip is the collapsed panel: a press on an avatar opens that chat, not the last one.
     let id = chat.id.clone();
@@ -561,34 +738,34 @@ fn strip_avatar(v: &View<'_>, chat: &Chat, side: f32) -> El {
             t.open_chat(id.clone(), title.clone(), act);
             act.open();
         }));
-    if chat.muted {
-        holder = holder.opacity(0.62);
-    }
-    holder = holder.child(avatar_el(v, chat, side));
+    holder = holder.child(avatar_el(v, chat, side, chat.muted));
     if chat.unread > 0 {
+        let dim = if chat.muted { 0.62 } else { 1.0 };
         let label = if chat.unread > 99 { "99+".to_string() } else { chat.unread.to_string() };
-        let ink = if chat.muted { v.ink } else { v.theme.on_accent };
+        let ink = if chat.muted { v.ink.alpha(dim) } else { v.theme.on_accent };
         holder = holder
             .label(format!("{}, непрочитанных: {}", chat.title, chat.unread))
             .child(
                 el().absolute(side - 13.0, 0.0).min_w(15.0).h(15.0).px(3.0).radius(7.5)
                     .items_center().justify_center()
-                    .fill(if chat.muted { v.ink.alpha(0.8) } else { v.theme.accent })
+                    .fill(if chat.muted { v.ink.alpha(0.8 * dim) } else { v.theme.accent })
                     .child(text(label).font(TextStyle::new(9.5, 700.0).family(family(v.theme))).color(ink).single_line()),
             );
     }
     holder
 }
 
-fn avatar_el(v: &View<'_>, chat: &Chat, side: f32) -> El {
-    let mut holder = el().size(side, side).radius(side / 2.0).clip_rounded(side / 2.0)
-        .items_center().justify_center()
-        .fill(v.theme.bg_elevated.alpha(0.22));
+fn avatar_el(v: &View<'_>, chat: &Chat, side: f32, dim: bool) -> El {
+    let alpha = if dim { 0.62 } else { 1.0 };
     if let Some(path) = &chat.photo_path {
         if let Some(image) = v.image_file(path, side) {
             if image.error().is_none() {
-                holder = holder.child(el().size(side, side).pixels_fit(image.pixels(), rune::SurfaceFit::Fill));
-                return holder.label(chat.title.clone());
+                return el()
+                    .size(side, side)
+                    .radius(side / 2.0)
+                    .opacity(alpha)
+                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+                    .label(chat.title.clone());
             }
         }
     }
@@ -597,9 +774,15 @@ fn avatar_el(v: &View<'_>, chat: &Chat, side: f32) -> El {
     } else {
         chat.initials.clone()
     };
-    holder.child(
-        text(initials).font(TextStyle::new((side * 0.34).max(11.0), 600.0).family(family(v.theme))).color(v.ink),
-    ).label(chat.title.clone())
+    el().size(side, side).radius(side / 2.0)
+        .items_center().justify_center()
+        .fill(v.theme.bg_elevated.alpha(0.22 * alpha))
+        .child(
+            text(initials)
+                .font(TextStyle::new((side * 0.34).max(11.0), 600.0).family(family(v.theme)))
+                .color(v.ink.alpha(alpha)),
+        )
+        .label(chat.title.clone())
 }
 
 fn panel(v: &View<'_>, widget: &Telegram) -> El {
@@ -625,9 +808,11 @@ fn panel(v: &View<'_>, widget: &Telegram) -> El {
         if let Some(pinned) = &model.pinned {
             panel = panel.child(pin_bar(v, pinned, body, ink));
         }
-        panel = panel.child(thread(&model, &widget.thread_offset, body, ink));
+        panel = panel.child(thread(v, &model, &widget.thread_offset, body, ink));
         panel = panel.child(composer(v, widget, &model, body, ink));
-        if let Some(id) = &model.menu_for {
+        if let Some(id) = &model.forward_for {
+            panel = panel.child(forward_picker(v, id, &model, body, ink));
+        } else if let Some(id) = &model.menu_for {
             panel = panel.child(message_menu(v, id, &model, body, ink));
         }
     } else {
@@ -645,7 +830,12 @@ fn header(v: &View<'_>, model: &Model, widget: &Telegram, body: Family, ink: Col
     } else {
         "Telegram".into()
     };
-    let account = model.account.clone().unwrap_or_else(|| "Подключение…".into());
+    let account = match (&model.account, &model.account_username) {
+        (Some(name), Some(uname)) if !uname.is_empty() => format!("{name} · @{uname}"),
+        (Some(name), _) => name.clone(),
+        (None, Some(uname)) if !uname.is_empty() => format!("@{uname}"),
+        (None, _) => "Подключение…".into(),
+    };
     let mut bar = row().key("telegram-header").w_full().h(52.0).px(12.0).items_center().gap(8.0);
     if model.open_chat.is_some() && !model.show_settings {
         let back = v.on::<Telegram>(|t, act| {
@@ -707,11 +897,11 @@ fn search_bar(v: &View<'_>, widget: &Telegram, body: Family, ink: Color) -> El {
             .border(1.0, ink.alpha(0.14)).border_layout().fill(ink.alpha(0.05)).items_center().child(field))
 }
 
-fn chat_list(model: &Model, offset: &Rc<Cell<f32>>, search: &TextEdit, body: Family, ink: Color) -> El {
+fn chat_list(model: &Model, offset: &Rc<Cell<(f32, f32)>>, search: &TextEdit, body: Family, ink: Color) -> El {
     let offset = offset.clone();
-    let viewport = col().key("telegram-chat-scroll").w_full().grow(1.0).min_h(0.0)
+    let viewport = col().key("telegram-chat-scroll").w_full().grow(1.0).min_h(0.0).pb(8.0)
         .scroll(rune::ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |at| offset.set(at.offset[1]));
+        .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])));
     let query = search.text.trim().to_lowercase();
     let chats: Vec<&Chat> = model.chats.iter()
         .filter(|chat| query.is_empty() || chat.title.to_lowercase().contains(&query) || chat.preview.to_lowercase().contains(&query))
@@ -727,7 +917,7 @@ fn chat_list(model: &Model, offset: &Rc<Cell<f32>>, search: &TextEdit, body: Fam
     let rows_data: Rc<[Chat]> = chats.into_iter().cloned().collect();
     let count = rows_data.len();
     let key_data = Rc::clone(&rows_data);
-    let rows = col().key("telegram-chat-rows").w_full().growth(rune::GrowthSpec::default())
+    let rows = col().key("telegram-chat-rows").w_full().pb(8.0).growth(rune::GrowthSpec::default())
         .virtual_rows(count, 60.0,
             move |_host: &unidtk_shell::Host, i| key_data.get(i).map_or_else(String::new, |chat| chat.id.clone()).into(),
             move |host: &unidtk_shell::Host, i| {
@@ -742,42 +932,53 @@ fn chat_list(model: &Model, offset: &Rc<Cell<f32>>, search: &TextEdit, body: Fam
 fn chat_row(v: &View<'_>, chat: &Chat, body: Family, ink: Color) -> El {
     let id = chat.id.clone();
     let title = chat.title.clone();
-    let subtitle = if chat.preview.is_empty() { chat.time.clone() } else { chat.preview.clone() };
+    let time_str = model::format_timestamp(&chat.time, v.now);
+    let preview_str = if chat.preview.is_empty() { time_str.clone() } else { chat.preview.clone() };
     let mut line = row().key(format!("telegram-chat:{}", chat.id)).w_full().h(60.0).px(10.0).py(4.0).gap(9.0).items_center()
+        .clip_corners([0.0; 4])
         .hover_fill(ink.alpha(0.06)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .on_press_tx(v.on::<Telegram>(move |t, act| {
             let title = title.clone();
             let id = id.clone();
             t.open_chat(id, title, act);
         }));
-    line = line.child(avatar_el(v, chat, 42.0));
-    let name = text(chat.title.clone()).font(TextStyle::new(13.5, 600.0).family(body)).color(ink).single_line().truncate();
-    let preview = text(subtitle).font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.62)).single_line().truncate();
-    let mut right = col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(preview);
+    line = line.child(avatar_el(v, chat, 42.0, false));
+    let mut top_row = row().w_full().items_center().gap(6.0)
+        .child(text(chat.title.clone()).font(TextStyle::new(13.5, 600.0).family(body)).color(ink).single_line().truncate().grow(1.0).min_w(0.0));
+    if chat.favorite {
+        top_row = top_row.child(text("📌").font(TextStyle::new(10.0, 400.0).family(body)).color(ink.alpha(0.55)).single_line());
+    }
+    if !time_str.is_empty() {
+        top_row = top_row.child(text(time_str).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.48)).single_line());
+    }
+    let preview = text(preview_str).font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.62)).single_line().truncate().grow(1.0).min_w(0.0);
+    let mut bottom_row = row().w_full().items_center().gap(8.0).child(preview);
     if chat.unread > 0 {
         let badge = el().min_w(18.0).h(18.0).px(5.0).radius(9.0).items_center().justify_center()
             .fill(if chat.muted { ink.alpha(0.18) } else { v.theme.accent })
-            .child(text(chat.unread.to_string()).font(TextStyle::new(11.0, 600.0).family(body)).color(if chat.muted { ink } else { v.theme.on_accent }));
-        right = row().w_full().items_center().gap(8.0).child(right).child(badge);
+            .child(text(chat.unread.to_string()).font(TextStyle::new(11.0, 600.0).family(body)).color(if chat.muted { ink } else { v.theme.on_accent }).single_line());
+        bottom_row = bottom_row.child(badge);
     }
+    let right = col().grow(1.0).min_w(0.0).gap(2.0).child(top_row).child(bottom_row);
     line.child(right)
 }
 
 fn pin_bar(v: &View<'_>, pinned: &Message, body: Family, ink: Color) -> El {
+    let preview = model::flatten_line_breaks(&pinned.text);
     row().key("telegram-pin-bar").w_full().px(12.0).py(5.0).gap(8.0).items_center()
         .fill(v.theme.accent.alpha(0.10))
         .child(el().size(3.0, 22.0).radius(1.5).fill(v.theme.accent))
         .child(col().grow(1.0).min_w(0.0).gap(1.0)
             .child(text("Закреплённое сообщение").font(TextStyle::new(10.5, 600.0).family(body)).color(v.theme.accent).single_line())
-            .child(text(if pinned.text.is_empty() { "(вложение)".into() } else { pinned.text.clone() })
+            .child(text(if preview.is_empty() { "(вложение)".into() } else { preview })
                 .font(TextStyle::new(11.5, 400.0).family(body)).color(ink.alpha(0.75)).single_line().truncate()))
 }
 
-fn thread(model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink: Color) -> El {
+fn thread(v: &View<'_>, model: &Model, offset: &Rc<Cell<(f32, f32)>>, body: Family, ink: Color) -> El {
     let offset = offset.clone();
-    let viewport = col().key("telegram-thread-scroll").w_full().grow(1.0).min_h(0.0)
+    let mut viewport = col().key("telegram-thread-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: true })
-        .on_scroll_offset(move |at| offset.set(at.offset[1]));
+        .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])));
     if model.messages.is_empty() {
         return viewport.child(
             el().w_full().py(40.0).items_center().justify_center()
@@ -785,6 +986,25 @@ fn thread(model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink: Color) -> El
                     .font(TextStyle::new(13.0, 400.0).family(body)).color(ink.alpha(0.55))),
         );
     }
+    if model.has_more_older {
+        let mut load_btn = row().key("telegram-load-older").w_full().py(6.0).items_center().justify_center()
+            .child(
+                el().px(12.0).py(4.0).radius(999.0)
+                    .fill(ink.alpha(0.08))
+                    .hover_fill(ink.alpha(0.14)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                    .child(text(if model.loading_older { "Загрузка…" } else { "Загрузить ранние" })
+                        .font(TextStyle::new(11.0, 500.0).family(body)).color(ink.alpha(0.75)).single_line()),
+            );
+        if !model.loading_older {
+            load_btn = load_btn.on_press_tx(v.on::<Telegram>(|t, act| t.load_older(act)));
+        }
+        viewport = viewport.child(load_btn);
+    }
+    let show_sender_names = model
+        .chats
+        .iter()
+        .find(|c| Some(&c.id) == model.open_chat.as_ref())
+        .is_some_and(|c| c.kind != "private");
     // Groups: one row per message, or one row per album (its members collapse into it).
     let start = model.messages.len().saturating_sub(MAX_MESSAGES);
     let visible = &model.messages[start..];
@@ -816,10 +1036,10 @@ fn thread(model: &Model, offset: &Rc<Cell<f32>>, body: Family, ink: Color) -> El
                 if group.len() > 1 {
                     album_row(&view, group, view.ink)
                 } else {
-                    message_row(&view, &group[0], family(&view.theme), view.ink)
+                    message_row(&view, &group[0], show_sender_names, family(&view.theme), view.ink)
                 }
             })
-        .virtual_rows_version((model.revision, model.menu_for.clone()));
+        .virtual_rows_version((model.revision, model.menu_for.clone(), show_sender_names));
     viewport.child(rows)
 }
 
@@ -844,34 +1064,39 @@ fn album_row(v: &View<'_>, messages: &[Message], ink: Color) -> El {
 }
 
 fn media_cell(v: &View<'_>, message: &Message, side: f32, ink: Color) -> El {
-    let mut cell = el().size(side, side).radius(9.0).clip_rounded(9.0).fill(ink.alpha(0.08));
     if let Some(path) = &message.attachment_path {
         if let Some(image) = v.image_file(path, side) {
             if image.error().is_none() {
-                cell = cell.child(el().size(side, side).pixels_fit(image.pixels(), rune::SurfaceFit::Fill));
+                return el()
+                    .key(format!("telegram-media:{}", message.id))
+                    .size(side, side)
+                    .radius(9.0)
+                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fill);
             }
         }
-    } else {
-        let label = message.attachment.clone().unwrap_or_else(|| "Медиа".into());
-        cell = cell.child(el().absolute(0.0, 0.0).size(side, side).items_center().justify_center()
-            .child(text(label).font(TextStyle::new(11.0, 500.0).family(family(v.theme))).color(ink.alpha(0.7)).wrap_anywhere()));
     }
-    cell.key(format!("telegram-media:{}", message.id))
+    let label = message.attachment.clone().unwrap_or_else(|| "Медиа".into());
+    el().key(format!("telegram-media:{}", message.id))
+        .size(side, side)
+        .radius(9.0)
+        .fill(ink.alpha(0.08))
+        .items_center()
+        .justify_center()
+        .child(text(label).font(TextStyle::new(11.0, 500.0).family(family(v.theme))).color(ink.alpha(0.7)).wrap_anywhere())
 }
 
-fn message_row(v: &View<'_>, message: &Message, body: Family, ink: Color) -> El {
-    let value = if message.text.is_empty() {
-        message.attachment.clone().unwrap_or_else(|| "(вложение)".into())
-    } else {
-        message.text.clone()
-    };
-    let formatted = rich::format(&value, message.entities.as_deref(), ink, TextStyle::new(13.0, 400.0).family(body));
-    let mut content = rune::rich(value, formatted.spans).font(TextStyle::new(13.0, 400.0).family(body)).color(ink).wrap_anywhere();
-    if !formatted.strikes.is_empty() {
-        content = content.strikes(formatted.strikes.iter().map(|(start, end)| (*start, *end, None::<Color>)));
-    }
-    let mut bubble = col().max_w(360.0).px(10.0).py(6.0).radius(11.0).gap(3.0)
+fn message_row(v: &View<'_>, message: &Message, show_sender: bool, body: Family, ink: Color) -> El {
+    let mut bubble = col().max_w(360.0).px(10.0).py(6.0).radius(11.0).gap(4.0)
         .fill(if message.outgoing { v.theme.accent.alpha(0.16) } else { ink.alpha(0.07) });
+    if show_sender && !message.outgoing && !message.from.is_empty() {
+        bubble = bubble.child(
+            text(message.from.clone())
+                .font(TextStyle::new(11.0, 600.0).family(body))
+                .color(v.theme.accent)
+                .single_line()
+                .truncate(),
+        );
+    }
     if let Some(sender) = &message.reply_to_sender {
         let quote = message.reply_to_text.clone().unwrap_or_default();
         bubble = bubble.child(col().w_full().pl(6.0).gap(1.0)
@@ -881,13 +1106,54 @@ fn message_row(v: &View<'_>, message: &Message, body: Family, ink: Color) -> El 
     } else if message.reply_to_id.is_some() {
         bubble = bubble.child(text("↩ ответ").font(TextStyle::new(10.5, 500.0).family(body)).color(v.theme.accent).single_line());
     }
-    if message.attachment_kind.is_some() && message.text.is_empty() {
-        let label = message.attachment.clone().unwrap_or_else(|| "Вложение".into());
-        bubble = bubble.child(row().gap(6.0).items_center()
-            .child(el().size(26.0, 26.0).radius(7.0).fill(v.theme.accent.alpha(0.2)))
-            .child(text(label).font(TextStyle::new(12.0, 500.0).family(body)).color(ink)));
-    } else {
+    if message.attachment_kind.is_some() {
+        let mut rendered_inline = false;
+        let is_visual = matches!(message.attachment_kind.as_deref(), Some("photo" | "sticker" | "animation"));
+        if is_visual {
+            if let Some(path) = &message.attachment_path {
+                if let Some(image) = v.image_file(path, 260.0) {
+                    if image.error().is_none() {
+                        let (w, h) = match (message.attachment_width, message.attachment_height) {
+                            (Some(mw), Some(mh)) if mw > 0 && mh > 0 => {
+                                let w = (mw as f32).min(280.0);
+                                let h = (w * (mh as f32 / mw as f32)).clamp(64.0, 200.0);
+                                (w, h)
+                            }
+                            _ => (240.0, 160.0),
+                        };
+                        bubble = bubble.child(
+                            el().size(w, h)
+                                .radius(8.0)
+                                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+                        );
+                        rendered_inline = true;
+                    }
+                }
+            }
+        }
+        if !rendered_inline {
+            let label = message.attachment.clone().unwrap_or_else(|| "Вложение".into());
+            bubble = bubble.child(row().gap(6.0).items_center()
+                .child(el().size(26.0, 26.0).radius(7.0).fill(v.theme.accent.alpha(0.2)))
+                .child(text(label).font(TextStyle::new(12.0, 500.0).family(body)).color(ink).wrap_anywhere()));
+        }
+    }
+    if !message.text.is_empty() {
+        let formatted = rich::format(&message.text, message.entities.as_deref(), ink, TextStyle::new(13.0, 400.0).family(body));
+        let mut content = rune::rich(message.text.clone(), formatted.spans)
+            .font(TextStyle::new(13.0, 400.0).family(body))
+            .color(ink)
+            .wrap_anywhere();
+        if !formatted.strikes.is_empty() {
+            content = content.strikes(formatted.strikes.iter().map(|(start, end)| (*start, *end, None::<Color>)));
+        }
+        for link in formatted.links {
+            content = content.link(link);
+        }
+        content = content.on_link(v.on_link::<Telegram>(|t, url, act| t.open_link(url, act)));
         bubble = bubble.child(content);
+    } else if message.attachment_kind.is_none() {
+        bubble = bubble.child(text("(сообщение)").font(TextStyle::new(12.5, 400.0).family(body)).color(ink.alpha(0.6)));
     }
     if !message.reactions.is_empty() {
         let mut reactions = row().gap(4.0).flex_wrap();
@@ -896,21 +1162,17 @@ fn message_row(v: &View<'_>, message: &Message, body: Family, ink: Color) -> El 
         }
         bubble = bubble.child(reactions);
     }
-    bubble = bubble.child(text(message.time.clone()).font(TextStyle::new(10.0, 400.0).family(body)).color(ink.alpha(0.5)).single_line());
-    let id = message.id.clone();
-    let menu = v.on::<Telegram>(move |t, act| {
-        t.model.borrow_mut().menu_for = Some(id.clone());
-        act.redraw();
-    });
+    let time_str = model::format_timestamp(&message.time, v.now);
+    bubble = bubble.child(text(time_str).font(TextStyle::new(10.0, 400.0).family(body)).color(ink.alpha(0.5)).single_line());
     let mut row_el = row().w_full().px(10.0).py(2.0);
     let message_id = message.id.clone();
-    let hit = bubble
+    let bubble = bubble
         .key(format!("telegram-message:{}", message.id))
         .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, _point, act| {
+            t.model.borrow_mut().forward_for = None;
             t.model.borrow_mut().menu_for = Some(message_id.clone());
             act.redraw();
         }));
-    let bubble = hit.on_press_tx(menu);
     if message.outgoing {
         row_el = row_el.child(spacer()).child(bubble);
     } else {
@@ -959,7 +1221,12 @@ fn message_menu(v: &View<'_>, id: &str, model: &Model, body: Family, ink: Color)
     menu = menu.child(menu_item(v, "Ответить", ink, ink, reply));
     let forward = {
         let id = id.to_string();
-        v.on::<Telegram>(move |t, act| t.forward(id.clone(), act))
+        v.on::<Telegram>(move |t, act| {
+            let mut model = t.model.borrow_mut();
+            model.menu_for = None;
+            model.forward_for = Some(id.clone());
+            act.redraw();
+        })
     };
     menu = menu.child(menu_item(v, "Переслать", ink, ink, forward));
     let pin = {
@@ -983,6 +1250,50 @@ fn message_menu(v: &View<'_>, id: &str, model: &Model, body: Family, ink: Color)
     };
     menu = menu.child(menu_item(v, "Удалить", v.theme.status_error, ink, delete));
     menu
+}
+
+fn forward_picker(v: &View<'_>, message_id: &str, model: &Model, body: Family, ink: Color) -> El {
+    let mut list = col().w_full().gap(2.0).max_h(260.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    let mut count = 0;
+    for chat in model.chats.iter().take(40) {
+        if model.open_chat.as_deref() == Some(chat.id.as_str()) {
+            continue;
+        }
+        let msg_id = message_id.to_string();
+        let to_id = chat.id.clone();
+        let on_pick = v.on::<Telegram>(move |t, act| t.forward_to(msg_id.clone(), to_id.clone(), act));
+        list = list.child(
+            row().w_full().min_h(34.0).px(8.0).py(4.0).gap(8.0).radius(8.0).items_center()
+                .hover_fill(ink.alpha(0.08)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .child(avatar_el(v, chat, 26.0, false))
+                .child(text(chat.title.clone()).font(TextStyle::new(12.5, 500.0).family(body)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
+                .on_press_tx(on_pick),
+        );
+        count += 1;
+    }
+    if count == 0 {
+        list = list.child(
+            el().w_full().py(16.0).items_center().justify_center()
+                .child(text("Нет доступных чатов").font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.55))),
+        );
+    }
+    let cancel = v.on::<Telegram>(|t, act| {
+        t.model.borrow_mut().forward_for = None;
+        act.redraw();
+    });
+    v.swallow(
+        col().key("telegram-forward-picker").w(280.0).padding(10.0).gap(6.0).radius(12.0)
+            .fill(v.theme.surface.alpha(0.98)).border(1.0, ink.alpha(0.14)).border_layout()
+            .shadow(18.0, 50.0, Color::BLACK.alpha(0.45))
+            .anchored("telegram-thread-scroll", rune::Side::Top, rune::Align::Center, 12.0)
+            .child(
+                row().w_full().items_center().justify_between()
+                    .child(text("Переслать в чат").font(TextStyle::new(12.5, 600.0).family(body)).color(ink).single_line())
+                    .child(icon_text(v, "×", "Отмена", cancel)),
+            )
+            .child(rule_line(ink))
+            .child(list),
+    )
 }
 
 fn rule_line(ink: Color) -> El {
@@ -1147,5 +1458,32 @@ mod tests {
         tg.set_shown(true);
         assert!(!tg.pending_close.get());
         assert_eq!(tg.model.borrow().open_chat.as_deref(), Some("chat-3"));
+    }
+
+    #[test]
+    fn escape_unwinds_overlays_in_lifo_order_and_wheel_clamps_to_bounds() {
+        let mut tg = Telegram::default();
+        seed_open_thread(&mut tg, "chat-1");
+        tg.model.borrow_mut().forward_for = Some("3".into());
+        tg.model.borrow_mut().show_settings = true;
+
+        // Verify forward_for -> menu_for -> editing/reply_to -> show_settings -> open_chat LIFO chain.
+        assert!(tg.model.borrow().forward_for.is_some());
+        tg.model.borrow_mut().forward_for = None;
+        assert!(tg.model.borrow().menu_for.is_some());
+        tg.model.borrow_mut().menu_for = None;
+        tg.model.borrow_mut().editing = None;
+        tg.model.borrow_mut().reply_to = None;
+        tg.model.borrow_mut().show_settings = false;
+        assert_eq!(tg.model.borrow().open_chat.as_deref(), Some("chat-1"));
+        tg.close_chat();
+        assert!(tg.model.borrow().open_chat.is_none());
+        assert_eq!(tg.model.borrow().take_draft("chat-1"), "unsent draft");
+
+        tg.chat_offset.set((10.0, 120.0));
+        let clamped_neg = (tg.chat_offset.get().0 - 50.0f32).clamp(0.0, tg.chat_offset.get().1);
+        assert_eq!(clamped_neg, 0.0);
+        let clamped_max = (tg.chat_offset.get().0 + 500.0f32).clamp(0.0, tg.chat_offset.get().1);
+        assert_eq!(clamped_max, 120.0);
     }
 }

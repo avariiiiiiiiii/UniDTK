@@ -400,10 +400,33 @@ pub fn choose_color(initial: [u8; 3]) -> Option<[u8; 3]> {
     Some([(value & 0xFF) as u8, ((value >> 8) & 0xFF) as u8, ((value >> 16) & 0xFF) as u8])
 }
 
+static ONLINE_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ONLINE_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONLINE_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Refreshes the cached online state on a background thread so UI renders never block on WinInet.
+pub fn refresh_online_async() {
+    if ONLINE_REFRESHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("unidtk-online".into())
+        .spawn(|| {
+            let mut flags = windows::Win32::Networking::WinInet::INTERNET_CONNECTION(0);
+            let ok = unsafe { windows::Win32::Networking::WinInet::InternetGetConnectedState(&mut flags, 0).is_ok() };
+            ONLINE_CACHE.store(ok, std::sync::atomic::Ordering::Release);
+            ONLINE_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+        })
+        .is_err()
+    {
+        ONLINE_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// `navigator.onLine`: whether Windows has a connection that can reach the network.
 pub fn is_online() -> bool {
-    let mut flags = windows::Win32::Networking::WinInet::INTERNET_CONNECTION(0);
-    unsafe { windows::Win32::Networking::WinInet::InternetGetConnectedState(&mut flags, 0).is_ok() }
+    ONLINE_INIT.call_once(refresh_online_async);
+    ONLINE_CACHE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Physical pixels per point of the primary display; call after [`ensure_dpi_awareness`].

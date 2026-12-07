@@ -241,6 +241,26 @@ impl LocalTime {
         }
     }
 
+    /// Converts Unix epoch seconds to the machine's local calendar date and clock time.
+    pub fn from_unix_secs(unix_secs: i64) -> Option<LocalTime> {
+        use chrono::{Datelike, Offset, TimeZone, Timelike};
+        let dt = chrono::Local.timestamp_opt(unix_secs, 0).single()?;
+        let offset_secs = dt.offset().fix().local_minus_utc();
+        Some(LocalTime {
+            year: dt.year(),
+            month: dt.month(),
+            day: dt.day(),
+            weekday: dt.weekday().num_days_from_sunday() as u8,
+            h: dt.hour(),
+            m: dt.minute(),
+            s: dt.second(),
+            nanos: 0,
+            unix_secs,
+            offset_secs,
+            is_dst: false,
+        })
+    }
+
     /// Seconds until the next whole second, and a few milliseconds more so a wake lands after
     /// the boundary, not before it.
     pub fn to_next_second(&self) -> f64 {
@@ -251,16 +271,24 @@ impl LocalTime {
     /// `toLocaleString('default', { month: 'long' })` names it ("ноябрь"); Russian when
     /// Windows gives none.
     pub fn month_name(&self) -> String {
+        use std::sync::OnceLock;
         use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SMONTHNAME1};
         const RUSSIAN: [&str; 12] = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+        static MONTHS: OnceLock<[String; 12]> = OnceLock::new();
+        let months = MONTHS.get_or_init(|| {
+            let lang = u32::from(unsafe { GetUserDefaultUILanguage() });
+            std::array::from_fn(|idx| {
+                let mut buffer = [0u16; 80];
+                // LOCALE_SMONTHNAME1..12 are consecutive.
+                let written = unsafe { GetLocaleInfoW(lang, LOCALE_SMONTHNAME1 + idx as u32, Some(&mut buffer)) };
+                match written {
+                    n if n > 1 => String::from_utf16_lossy(&buffer[..n as usize - 1]),
+                    _ => RUSSIAN[idx].to_string(),
+                }
+            })
+        });
         let month = self.month.clamp(1, 12);
-        let mut buffer = [0u16; 80];
-        // LOCALE_SMONTHNAME1..12 are consecutive.
-        let written = unsafe { GetLocaleInfoW(u32::from(GetUserDefaultUILanguage()), LOCALE_SMONTHNAME1 + month - 1, Some(&mut buffer)) };
-        match written {
-            n if n > 1 => String::from_utf16_lossy(&buffer[..n as usize - 1]),
-            _ => RUSSIAN[month as usize - 1].to_string(),
-        }
+        months[month as usize - 1].clone()
     }
 
     /// Seconds until the next whole minute, likewise.

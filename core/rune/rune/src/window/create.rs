@@ -227,10 +227,11 @@ impl<S: 'static> Host<S> {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let native = Native::default();
+        let created_at = Instant::now();
         self.win = Some(Win {
             a11y,
             native,
-            first_frame: FirstFrame::opened(Instant::now()),
+            first_frame: FirstFrame::opened(created_at),
             surface: Some(surface),
             config,
             surface_ok: true,
@@ -244,6 +245,9 @@ impl<S: 'static> Host<S> {
             presented: None,
             #[cfg(target_os = "windows")]
             steady: Steady::Rest,
+            last_activity: created_at,
+            idle_trimmed: false,
+            prewarm: Prewarm::Waiting,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(Instant::now()); }
@@ -372,7 +376,11 @@ impl<S: 'static> Host<S> {
         }
         match self.reattach() {
             Ok(()) => {
-                if let Some(w) = self.win.as_mut() { w.backoff_step(BackoffEvent::Lapsed); }
+                if let Some(w) = self.win.as_mut() {
+                    w.backoff_step(BackoffEvent::Lapsed);
+                    w.prewarm = Prewarm::Waiting;
+                    w.note_activity(now);
+                }
                 true
             }
             Err(error) => match self.win.as_ref().and_then(|w| w.surface_retries.retry(now)) {

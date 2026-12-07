@@ -164,6 +164,9 @@ impl SettingsStore {
         let _guard = self.lock()?;
         if self.subscriptions()?.0 == expected {
             let mut settings = self.read_or_import()?;
+            if settings.last_tag.as_deref() == Some(key.as_str()) {
+                return Ok(());
+            }
             settings.last_tag = Some(key);
             self.write_record(&settings)?;
         }

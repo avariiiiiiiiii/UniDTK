@@ -792,9 +792,9 @@ impl<S: 'static> Runtime<S> {
                     let wrap = spec.wrap.then_some(w * scale);
                     let mut layout = self.text.layout_for_spec(spec, scale, wrap, line_alignment(spec));
                     let mut elided = None;
-                    if spec.truncate && layout.full_width() > w * scale + 0.5 {
+                    if spec.truncate && (layout.full_width() > w * scale + 0.5 || layout.len() > 1) {
                         let (cut, e) = truncated(&mut self.text, spec, scale, w * scale);
-                        (layout, elided) = (cut, Some(e));
+                        (layout, elided) = (cut, e);
                     }
                     old.text_layout = Some(layout);
                     old.elided = elided;

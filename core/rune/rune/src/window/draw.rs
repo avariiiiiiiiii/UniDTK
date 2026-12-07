@@ -170,14 +170,14 @@ impl<S: 'static> Host<S> {
         #[cfg(target_os = "macos")]
         let quiet = quiet && shown.is_none() && !l.native.materials.native();
         let built = if quiet {
-            let now = Instant::now();
+            let build_start = Instant::now();
             self.rt.window_resting = true;
-            let (animating, dt) = self.clock.advance(&mut self.rt, target.unwrap_or(now), false);
+            let (animating, dt) = self.clock.advance(&mut self.rt, target.unwrap_or(build_start), false);
             let rt = &mut self.rt;
             #[cfg(target_os = "macos")]
-            let next_tick = if deferred { l.native.pacing.as_ref().map(|p| p.tick_after(now)) } else { l.next_tick(now) };
+            let next_tick = if deferred { l.native.pacing.as_ref().map(|p| p.tick_after(build_start)) } else { l.next_tick(build_start) };
             #[cfg(not(target_os = "macos"))]
-            let next_tick = l.next_tick(now);
+            let next_tick = l.next_tick(build_start);
             if renderer.srgb_blend() == rt.srgb_blend()
                 && l.presented.as_ref().is_some_and(|p| p.unchanged(rt, &l.config, animating, next_tick)) {
                 sync_platform(l, rt, &mut self.secure_input, &mut self.ime_allowed, &self.clipboard);
@@ -187,7 +187,7 @@ impl<S: 'static> Host<S> {
                 self.frame_reports.unchanged(target);
                 return;
             }
-            Some((animating, dt, now))
+            Some((animating, dt, build_start.elapsed()))
         } else {
             None
         };
@@ -221,7 +221,7 @@ impl<S: 'static> Host<S> {
         let mut drawable = l.native.present.as_ref().and(self.present_log.as_ref()).and_then(|log| log.acquired());
         #[cfg(not(target_os = "macos"))]
         let drawable = None;
-        let now = built.map_or_else(Instant::now, |(_, _, now)| now);
+        let now = Instant::now();
         if self.trace.is_none() && let Some(path) = &self.args.trace {
             let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |hz| hz as f64 / 1000.0);
             #[cfg(target_os = "macos")]
@@ -296,7 +296,7 @@ impl<S: 'static> Host<S> {
         drop(shown);
         l.backoff_step(BackoffEvent::Presented);
         if hidden { l.hidden_pace.rendered(now); }
-        let update_ms = now.elapsed().as_secs_f64() * 1000.0;
+        let update_ms = now.elapsed().as_secs_f64() * 1000.0 + built.map_or(0.0, |(_, _, d)| d.as_secs_f64() * 1000.0);
         #[cfg(feature = "frame-profile")]
         let fp_built = fp_start.map(|_| crate::frame::live_log::Stamp::now());
         sync_platform(l, rt, &mut self.secure_input, &mut self.ime_allowed, &self.clipboard);
@@ -334,10 +334,6 @@ impl<S: 'static> Host<S> {
         #[cfg(feature = "frame-profile")]
         let fp_encoded = fp_start.map(|_| crate::frame::live_log::Stamp::now());
         renderer.submit(&gpu.queue, enc);
-        // The last frame of a motion: nothing will reuse a spare layer target or transient
-        // staging/backdrop resources soon. `wgpu` keeps resources the submitted frame reads until
-        // the GPU is done with them.
-        if !animating { renderer.release_idle_resources(); }
         #[cfg(feature = "frame-profile")]
         let fp_submitted = fp_start.map(|_| crate::frame::live_log::Stamp::now());
         crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
@@ -347,12 +343,6 @@ impl<S: 'static> Host<S> {
         l.native.materials.present(&rt.materials, rt.env.scale, || gpu.queue.present(frame));
         #[cfg(not(target_os = "macos"))]
         gpu.queue.present(frame);
-        if !animating {
-            rt.text.trim_idle();
-            rt.images.trim_idle();
-            renderer.sync_trimmed_atlases(&gpu.device, &mut rt.text.atlas, &rt.images);
-            let _ = gpu.device.poll(wgpu::PollType::Poll);
-        }
         crate::marks::presented();
         crate::render::gpu_events::presented();
         #[cfg(feature = "frame-profile")]
@@ -414,13 +404,29 @@ impl<S: 'static> Host<S> {
         // link going; without one its timer waits a frame in `wake_deadline`.
         let next_tick = l.next_tick(now).filter(|_| !hidden);
         let rests = !hidden && !(self.trace.is_some() && self.args.frames.is_some());
+        let quiet_timer_only = built.is_some() && !animating && self.frame_move.is_none() && rt.window_frame.is_none();
+        #[cfg(target_os = "windows")]
+        let was_held_frame = l.steady.held_frame();
+        #[cfg(not(target_os = "windows"))]
+        let was_held_frame = false;
+        if animating || (!quiet_timer_only && !was_held_frame) {
+            l.note_activity(now);
+        }
+        if l.prewarm == Prewarm::Waiting && l.first_frame.ready() {
+            l.prewarm = Prewarm::Scheduled { step: 0, at: now + Duration::from_millis(450) };
+        }
         #[cfg(feature = "frame-profile")]
         #[allow(unused_mut)]
         let mut fp_steady = 0u16;
         #[cfg(target_os = "windows")]
         {
-            // A frame the run alone asked for changes nothing unless it draws something new.
-            let changed = !l.steady.held_frame() || (!composed(self.comp.as_deref()) && !l.presented.as_ref().is_some_and(|p| p.same(rt, &l.config)));
+            // A frame the run alone asked for changes nothing unless it draws something new;
+            // quiet periodic widget timer ticks (e.g. 1s clock updates) must not start 60 Hz Steady runs.
+            let changed = if quiet_timer_only && !l.steady.held_frame() {
+                false
+            } else {
+                !l.steady.held_frame() || (!composed(self.comp.as_deref()) && !l.presented.as_ref().is_some_and(|p| p.same(rt, &l.config)))
+            };
             #[cfg(feature = "frame-profile")]
             { fp_steady |= u16::from(l.steady.held_frame()) << 8 | u16::from(changed) << 9; }
             let event = if hidden { SteadyEvent::Ends } else { SteadyEvent::Drew { changed, focused: rt.has_window_focus(), now } };
@@ -477,6 +483,25 @@ impl<S: 'static> Host<S> {
             let shown = if self.rt.fit.take_held() { 0.0 } else { crate::frame::clock::RESUME_STEP };
             self.take_frame_request(self.frame_secs(frame_time) - shown, true);
         }
+        if !animating && self.idle {
+            self.trim_idle_if_due(now);
+        }
+    }
+
+    /// Trims transient GPU pools, staging buffers, and overflow atlas pages once `IDLE_TRIM_COOLDOWN`
+    /// has elapsed since genuine user/animation activity.
+    pub(super) fn trim_idle_if_due(&mut self, now: Instant) {
+        let Some(w) = &mut self.win else { return };
+        if w.idle_trimmed || now < w.last_activity + IDLE_TRIM_COOLDOWN {
+            return;
+        }
+        let Some((gpu, renderer)) = self.gpu.as_mut() else { return };
+        renderer.release_idle_resources();
+        self.rt.text.trim_idle();
+        self.rt.images.trim_idle();
+        renderer.sync_trimmed_atlases(&gpu.device, &mut self.rt.text.atlas, &self.rt.images);
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        w.idle_trimmed = true;
     }
 }
 

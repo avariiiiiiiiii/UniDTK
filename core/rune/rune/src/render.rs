@@ -1089,6 +1089,30 @@ impl Renderer {
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps);
         self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {});
     }
+
+    /// Prewarms one deferred optional effect/blur pipeline step during post-reveal idle time.
+    /// Returns `true` while further steps remain.
+    pub(crate) fn prewarm_step(&mut self, device: &wgpu::Device, step: u8) -> bool {
+        match step {
+            0 => {
+                self.check_features(device, |f| f == breaker::Feature::Isolation);
+                true
+            }
+            1 => {
+                self.check_features(device, |f| f == breaker::Feature::LayerBlur);
+                true
+            }
+            2 => {
+                self.check_features(device, |f| f == breaker::Feature::PlusLighter);
+                true
+            }
+            3 => {
+                self.prewarm_backdrop_blur_pipelines(device);
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 /// How far a corner of radius `radius` reaches along each edge. Radii are signed: a negative

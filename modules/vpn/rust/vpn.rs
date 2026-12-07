@@ -109,7 +109,14 @@ const TUN_NAME: &str = "wallpaper-tun";
 /// only declares its state, and telegram subscribes to the event: Cargo no longer
 /// lets them depend on each other.
 fn publish_vpn_state() {
-    unidtk_api::emit("vpn", json!({ "connected": is_connected() }));
+    unidtk_api::emit(
+        "vpn",
+        json!({
+            "connected": is_connected(),
+            "connecting": is_connecting(),
+            "auto_connect": auto_connect_on(),
+        }),
+    );
 }
 
 // unidtk.exe itself must stay unelevated (see build.rs for why —
@@ -156,6 +163,74 @@ fn stop_cutoff_path() -> std::path::PathBuf {
 /// from a previous one's.
 fn stop_done_path() -> std::path::PathBuf {
     data_dir().join("vpn_stop.done")
+}
+
+/// Boot pre-start authorization manifest shared with `vpn-helper.exe boot-start`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VpnBootManifest {
+    enabled: bool,
+    #[serde(default)]
+    server_key: String,
+    #[serde(default)]
+    tun_literal: String,
+}
+
+fn vpn_boot_path() -> std::path::PathBuf {
+    data_dir().join("vpn_boot.json")
+}
+
+fn read_vpn_boot_manifest_at(path: &std::path::Path) -> Option<VpnBootManifest> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_vpn_boot_manifest_at(path: &std::path::Path, manifest: &VpnBootManifest) -> Result<(), String> {
+    if read_vpn_boot_manifest_at(path).as_ref() == Some(manifest) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(manifest).map_err(|e| format!("serialize vpn_boot: {e}"))?;
+    std::fs::write(path, body).map_err(|e| format!("write vpn_boot: {e}"))
+}
+
+fn manifest_matches_server(manifest: &VpnBootManifest, server_key: &str) -> bool {
+    manifest.enabled
+        && !server_key.is_empty()
+        && manifest.server_key == server_key
+        && !manifest.tun_literal.is_empty()
+}
+
+fn sync_vpn_boot_manifest_at(
+    path: &std::path::Path,
+    enabled: bool,
+    server_key: &str,
+    tun_literal_override: Option<&str>,
+) {
+    let existing = read_vpn_boot_manifest_at(path).unwrap_or_default();
+    let tun_literal = match tun_literal_override {
+        Some(tun) => tun.to_string(),
+        None if existing.server_key == server_key && !server_key.is_empty() => existing.tun_literal,
+        None => String::new(),
+    };
+    let next = VpnBootManifest {
+        enabled,
+        server_key: server_key.to_string(),
+        tun_literal,
+    };
+    if let Err(error) = write_vpn_boot_manifest_at(path, &next) {
+        unidtk_api::log(format!("vpn: could not sync vpn_boot.json: {error}"));
+    }
+}
+
+fn remembered_server_key_from(settings: &VpnSettings) -> String {
+    settings
+        .last_tag
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!settings.default_tag.is_empty()).then(|| settings.default_tag.clone()))
+        .unwrap_or_default()
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
@@ -371,6 +446,7 @@ impl RuntimeInner {
             }
             let epoch = CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
             self.connecting = true;
+            CONNECTING.store(true, std::sync::atomic::Ordering::SeqCst);
             self.last_error = None;
             self.proxy_latency_ms = None;
             self.proxy_error = None;
@@ -1093,6 +1169,7 @@ static MANUAL_DISCONNECT: std::sync::atomic::AtomicBool =
 // VpnRuntime — telegram.rs's managed "vless" proxy uses it to hand Telegram
 // traffic over to the VPN TUN (TDLib "no proxy") while the VPN is up.
 static CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // One process-lifecycle operation at a time: a connect's bring-up, a disconnect's
 // stop, the watchdog's cleanup, a server check and a shutdown. They share the stop
@@ -1115,6 +1192,11 @@ static FETCH: Mutex<()> = Mutex::new(());
 /// True while the wallpaper VPN tunnel is considered up.
 pub fn is_connected() -> bool {
     CONNECTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True while the VPN is actively bringing up or adopting a tunnel.
+pub fn is_connecting() -> bool {
+    CONNECTING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(windows)]
@@ -2013,10 +2095,11 @@ fn ensure_binaries_present() -> Result<(), String> {
 struct BringUpResult {
     latency_ms: Option<u32>,
     /// Started near the top of `bring_up()` (in parallel with stop/start), not
-    /// yet joined. `connect()` joins it on its own detached post-commit
-    /// thread so the lookup — and the fresh post-connect lookup it's compared
-    /// against — can never delay the `connected = true` commit.
-    pre_ip_handle: std::thread::JoinHandle<Result<String, String>>,
+    /// yet joined (`None` when adopting an already-running boot-started core).
+    /// `connect_internal()` joins it on its own detached post-commit thread so
+    /// egress comparison never delays `connected = true`.
+    pre_ip_handle: Option<std::thread::JoinHandle<Result<String, String>>>,
+    adopted: bool,
 }
 
 /// Fire the elevated stop task (falls back to `schtasks /end` if the helper
@@ -2115,14 +2198,105 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
     }
 }
 
+/// Adopts an already-running `sing-box.exe` pre-started at Windows boot when
+/// `vpn_boot.json` matches `server.key`, both TUN (`TUN_NAME` with the manifest's
+/// literal) and SOCKS are active, and `probe_vpn_transport()` confirms end-to-end
+/// connectivity. Returns `None` (invalidating a stale manifest when needed) so the
+/// caller falls back cleanly to a stop + fresh start.
+fn try_adopt_running_core(
+    server: &VpnServer,
+    epoch: u64,
+    deadline: Instant,
+) -> Option<Result<BringUpResult, String>> {
+    let manifest_path = vpn_boot_path();
+    let Some(manifest) = read_vpn_boot_manifest_at(&manifest_path) else {
+        unidtk_api::log("vpn: adopt skipped (vpn_boot.json missing or unreadable)");
+        return None;
+    };
+    if !manifest_matches_server(&manifest, &server.key) {
+        unidtk_api::log(format!(
+            "vpn: adopt skipped (manifest mismatch: enabled={} manifest_key={:?} wanted_key={:?} tun={:?})",
+            manifest.enabled, manifest.server_key, server.key, manifest.tun_literal
+        ));
+        if !manifest.tun_literal.is_empty() {
+            sync_vpn_boot_manifest_at(&manifest_path, manifest.enabled, &server.key, Some(""));
+        }
+        return None;
+    }
+    if !singbox_config_path().exists() {
+        unidtk_api::log("vpn: adopt skipped (singbox_config.json missing)");
+        return None;
+    }
+    if !any_vpn_core_running() {
+        unidtk_api::log("vpn: adopt skipped (no running sing-box core)");
+        return None;
+    }
+    match active_happ_tun_present() {
+        Ok(true) => {
+            return Some(Err(
+                "Happ VPN/TUN is active; disconnect Happ before starting wallpaper VPN".into(),
+            ));
+        }
+        Ok(false) => {}
+        Err(error) => return Some(Err(error)),
+    }
+    let tun_up = interface_is_connected(TUN_NAME).unwrap_or(false)
+        && interface_has_address(TUN_NAME, &manifest.tun_literal);
+    let socks_up = port_is_open(SOCKS_PORT);
+    if !tun_up || !socks_up {
+        unidtk_api::log(format!(
+            "vpn: adopt skipped (tun_up={tun_up} socks_up={socks_up} tun={})",
+            manifest.tun_literal
+        ));
+        return None;
+    }
+
+    let now = Instant::now();
+    let probe_deadline = deadline
+        .max(now + PROBE_MIN_WINDOW)
+        .min(now + PROBE_BUDGET);
+    match probe_vpn_transport(probe_deadline) {
+        Ok(latency_ms) => {
+            if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                unidtk_api::log("vpn: adopted connect superseded after probe; stopping core");
+                let nonce = perform_stop();
+                let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
+                return Some(Err("VPN was disconnected while connecting".into()));
+            }
+            unidtk_api::log(format!(
+                "vpn: adopted boot-started sing-box core (tag={} tun={} latency={}ms)",
+                server.tag, manifest.tun_literal, latency_ms
+            ));
+            Some(Ok(BringUpResult {
+                latency_ms: Some(latency_ms),
+                pre_ip_handle: None,
+                adopted: true,
+            }))
+        }
+        Err(error) => {
+            if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                unidtk_api::log("vpn: adopted connect superseded during failed probe; stopping core");
+                let nonce = perform_stop();
+                let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
+                return Some(Err("VPN was disconnected while connecting".into()));
+            }
+            unidtk_api::log(format!(
+                "vpn: adopted core probe failed ({error}); invalidating manifest and restarting cleanly"
+            ));
+            sync_vpn_boot_manifest_at(&manifest_path, manifest.enabled, &server.key, Some(""));
+            None
+        }
+    }
+}
+
 /// Bring the tunnel up for `server`. Runs entirely WITHOUT holding the runtime
 /// mutex — the long port/TUN waits and HTTP probe (tens of seconds worst case)
 /// must not block `status()`/`select_server()` polling on the same lock.
 fn bring_up(
     server: &VpnServer,
     epoch: u64,
-    dial_lookup: DialLookup,
     deadline: Instant,
+    allow_adopt: bool,
 ) -> Result<BringUpResult, String> {
     ensure_binaries_present()?;
     let superseded = || CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch;
@@ -2134,12 +2308,22 @@ fn bring_up(
         let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
         message.to_string()
     };
-    unidtk_api::log(format!("vpn: bring_up tag={}", server.tag));
+    unidtk_api::log(format!("vpn: bring_up tag={} allow_adopt={allow_adopt}", server.tag));
     unidtk_api::log(format!(
         "vpn: core log singbox={} exe={}",
         singbox_log_path().display(),
         singbox_exe().display()
     ));
+
+    if allow_adopt {
+        if let Some(adopted_result) = try_adopt_running_core(server, epoch, deadline) {
+            return adopted_result;
+        }
+    }
+
+    // Start dial resolution and baseline direct-IP lookup here so both overlap
+    // stop/Happ checks (`#538`); IPv4 literals fast-path without spawning a thread.
+    let dial_lookup = begin_dial_resolution(&server.host);
     // Baseline reading — whatever this machine's exit IP is right now (ISP or
     // a still-live previous tunnel). Compared against the "post-connect"
     // reading after the probe; result feeds `ip_unverified` (informational).
@@ -2205,6 +2389,12 @@ fn bring_up(
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
     )
     .map_err(|e| format!("write sing-box config failed: {e}"))?;
+    sync_vpn_boot_manifest_at(
+        &vpn_boot_path(),
+        auto_connect_on(),
+        &server.key,
+        Some(&tun_literal),
+    );
     // Schema validation (`sing-box check`) spawns a full cold copy of the core.
     // Skip it on the happy path; run it in `!tun_ready` only when the spawned core
     // exited prematurely or wrote new log lines.
@@ -2454,7 +2644,8 @@ fn bring_up(
     unidtk_api::log("vpn: bring_up connected OK");
     Ok(BringUpResult {
         latency_ms: Some(latency_ms),
-        pre_ip_handle,
+        pre_ip_handle: Some(pre_ip_handle),
+        adopted: false,
     })
 }
 
@@ -3176,6 +3367,7 @@ pub fn status(runtime: &VpnRuntime) -> VpnStatus {
         unidtk_api::log("vpn: watchdog detected proxy port closed while connected");
         inner.connected = false;
         CONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
         inner.proxy_latency_ms = None;
         inner.proxy_error = None;
         inner.ip_unverified = false;
@@ -3247,6 +3439,15 @@ pub fn connect(
     tag: Option<String>,
     subscription_revision: Option<u64>,
 ) -> Result<(), String> {
+    connect_internal(runtime, tag, subscription_revision, false)
+}
+
+fn connect_internal(
+    runtime: &VpnRuntime,
+    tag: Option<String>,
+    subscription_revision: Option<u64>,
+    allow_adopt: bool,
+) -> Result<(), String> {
     // Hold the lock only long enough to reserve the "connecting" state and
     // snapshot the chosen server; the actual bring-up (tens of seconds of
     // port/TUN waits) then runs unlocked so status polling stays responsive.
@@ -3275,16 +3476,12 @@ pub fn connect(
         };
         (server, epoch)
     };
-
-    // Start dial resolution here and pass the JoinHandle into `bring_up()` so DNS
-    // lookup overlaps `any_vpn_core_running` / `perform_stop` / `active_happ_tun_present`;
-    // IPv4 literals fast-path without spawning a thread (`#538`).
-    let dial_lookup = begin_dial_resolution(&server.host);
+    publish_vpn_state();
 
     // Held to the end: a disconnect or a server check waits for this bring-up (and its
     // cleanup below) instead of running its stop in the middle of it.
     let _lifecycle = lifecycle();
-    let result = bring_up(&server, epoch, dial_lookup, Instant::now() + CONNECT_BUDGET);
+    let result = bring_up(&server, epoch, Instant::now() + CONNECT_BUDGET, allow_adopt);
 
     let mut inner = runtime.inner.lock().unwrap();
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
@@ -3293,6 +3490,7 @@ pub fn connect(
         // brought up after their perform_stop. Re-check idle after dropping
         // the lock only as a best-effort gate: a new connect may have started.
         let should_cleanup = result.is_ok() && !inner.connecting && !inner.connected;
+        CONNECTING.store(inner.connecting, std::sync::atomic::Ordering::SeqCst);
         unidtk_api::log(format!(
             "vpn: connect superseded (epoch changed); cleanup={should_cleanup}"
         ));
@@ -3312,6 +3510,7 @@ pub fn connect(
         };
     }
     inner.connecting = false;
+    CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
     match result {
         Ok(outcome) => {
             inner.connected = true;
@@ -3324,14 +3523,20 @@ pub fn connect(
             // above) until the detached thread below resolves it — this
             // commit must not wait on any IP lookup.
             inner.last_error = None;
-            // Keep the remembered tag ordered with the live selection. A later
-            // subscription change can supersede this preference during bring-up.
-            let remember = settings_store.remember_connected(snapshot.revision, server.key.clone());
             MANUAL_DISCONNECT.store(false, std::sync::atomic::Ordering::SeqCst);
+            let adopted = outcome.adopted;
             drop(inner);
             publish_vpn_state();
-            if let Err(error) = remember {
-                unidtk_api::log(format!("vpn: could not remember connected server: {error}"));
+
+            // Keep the remembered tag ordered with the live selection OUTSIDE
+            // `runtime.inner` so synchronous redb writes never block UI status()
+            // polling; skipped on boot-core adoption because it is already saved.
+            if !adopted {
+                if let Err(error) =
+                    settings_store.remember_connected(snapshot.revision, server.key.clone())
+                {
+                    unidtk_api::log(format!("vpn: could not remember connected server: {error}"));
+                }
             }
 
             // Finish egress verification off the hot path: join the
@@ -3341,43 +3546,44 @@ pub fn connect(
             // if this connect is still the current one (epoch unchanged), so
             // a fast disconnect/reconnect can't have a stale result clobber a
             // newer connection's state.
-            let inner_for_ip = Arc::clone(&runtime.inner);
-            std::thread::spawn(move || {
-                let pre_ip = outcome
-                    .pre_ip_handle
-                    .join()
-                    .unwrap_or_else(|_| Err("pre-connect IP lookup thread panicked".into()));
-                let post_ip = fetch_public_ip_via_proxy();
-                match &post_ip {
-                    Ok(ip) => unidtk_api::log(format!("vpn: public ip [post-connect] = {ip}")),
-                    Err(error) => unidtk_api::log(format!(
-                        "vpn: public ip [post-connect] lookup failed: {error}"
-                    )),
-                }
-                let ip_unverified = match (&pre_ip, &post_ip) {
-                    (Ok(pre), Ok(post)) if pre != post => {
-                        unidtk_api::log(format!(
-                            "vpn: public ip changed pre={pre} post={post} (egress verified)"
-                        ));
-                        false
+            if let Some(pre_ip_handle) = outcome.pre_ip_handle {
+                let inner_for_ip = Arc::clone(&runtime.inner);
+                std::thread::spawn(move || {
+                    let pre_ip = pre_ip_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("pre-connect IP lookup thread panicked".into()));
+                    let post_ip = fetch_public_ip_via_proxy();
+                    match &post_ip {
+                        Ok(ip) => unidtk_api::log(format!("vpn: public ip [post-connect] = {ip}")),
+                        Err(error) => unidtk_api::log(format!(
+                            "vpn: public ip [post-connect] lookup failed: {error}"
+                        )),
                     }
-                    (Ok(pre), Ok(post)) => {
-                        unidtk_api::log(format!(
-                            "vpn: public ip UNCHANGED pre={pre} post={post} (egress not confirmed different)"
-                        ));
-                        true
+                    let ip_unverified = match (&pre_ip, &post_ip) {
+                        (Ok(pre), Ok(post)) if pre != post => {
+                            unidtk_api::log(format!(
+                                "vpn: public ip changed pre={pre} post={post} (egress verified)"
+                            ));
+                            false
+                        }
+                        (Ok(pre), Ok(post)) => {
+                            unidtk_api::log(format!(
+                                "vpn: public ip UNCHANGED pre={pre} post={post} (egress not confirmed different)"
+                            ));
+                            true
+                        }
+                        (pre, post) => {
+                            unidtk_api::log(format!(
+                                "vpn: public ip comparison inconclusive pre={pre:?} post={post:?}"
+                            ));
+                            true
+                        }
+                    };
+                    if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+                        inner_for_ip.lock().unwrap().ip_unverified = ip_unverified;
                     }
-                    (pre, post) => {
-                        unidtk_api::log(format!(
-                            "vpn: public ip comparison inconclusive pre={pre:?} post={post:?}"
-                        ));
-                        true
-                    }
-                };
-                if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch {
-                    inner_for_ip.lock().unwrap().ip_unverified = ip_unverified;
-                }
-            });
+                });
+            }
 
             Ok(())
         }
@@ -3402,6 +3608,7 @@ pub fn disconnect(runtime: &VpnRuntime) {
         let mut inner = runtime.inner.lock().unwrap();
         inner.connected = false;
         inner.connecting = false;
+        CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
         inner.proxy_latency_ms = None;
         inner.proxy_error = None;
         inner.ip_unverified = false;
@@ -3443,7 +3650,9 @@ pub fn select_server(runtime: &VpnRuntime, tag: String) -> Result<(), String> {
         drop(inner);
         connect(runtime, Some(tag), None)
     } else {
-        inner.selected_tag = Some(tag);
+        inner.selected_tag = Some(tag.clone());
+        drop(inner);
+        sync_vpn_boot_manifest_at(&vpn_boot_path(), auto_connect_on(), &tag, None);
         Ok(())
     }
 }
@@ -3470,6 +3679,7 @@ pub fn shutdown_and_wait(runtime: &VpnRuntime, budget: Duration) -> bool {
         in_flight = inner.connecting || inner.connected;
         inner.connected = false;
         inner.connecting = false;
+        CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
         inner.proxy_latency_ms = None;
         inner.proxy_error = None;
         inner.ip_unverified = false;
@@ -3621,7 +3831,7 @@ pub fn auto_connect_on_startup(runtime: VpnRuntime) {
                 return;
             }
             unidtk_api::log(format!("vpn: auto-connect attempt {attempt} -> {remembered:?}"));
-            match connect(&runtime, None, None) {
+            match connect_internal(&runtime, None, None, attempt == 1) {
                 Ok(()) => {
                     unidtk_api::log("vpn: auto-connect succeeded");
                     return;
@@ -3749,9 +3959,17 @@ impl unidtk_api::Module for VpnModule {
             Err(error) => unidtk_api::log(format!("vpn: {error}")),
         }
         if !ctx.enabled() {
+            sync_vpn_boot_manifest_at(&vpn_boot_path(), false, "", None);
+            publish_vpn_state();
             unidtk_api::log("vpn: disabled — auto-connect not started");
             return Ok(());
         }
+        let boot_server_key = load_settings()
+            .ok()
+            .map(|settings| remembered_server_key_from(&settings))
+            .unwrap_or_default();
+        sync_vpn_boot_manifest_at(&vpn_boot_path(), auto_connect_on(), &boot_server_key, None);
+        publish_vpn_state();
         auto_connect_on_startup(self.runtime.clone());
         Ok(())
     }
@@ -3796,8 +4014,20 @@ impl unidtk_api::Module for VpnModule {
         }
     }
 
-    /// A subscription removed under a live or starting tunnel takes the tunnel with it.
+    /// Keeps `vpn_boot.json` and the `"vpn"` event stream synced with `auto_connect`,
+    /// and tears down any live tunnel whose subscription was removed.
     fn setting_changed(&self, key: &str, _version: u64) {
+        if key == "auto_connect" {
+            let server_key = {
+                let inner = self.runtime.inner.lock().unwrap();
+                inner.selected_tag.clone()
+            }
+            .or_else(|| load_settings().ok().map(|s| remembered_server_key_from(&s)))
+            .unwrap_or_default();
+            sync_vpn_boot_manifest_at(&vpn_boot_path(), auto_connect_on(), &server_key, None);
+            publish_vpn_state();
+            return;
+        }
         if key != "subscriptions" {
             return;
         }
@@ -4601,5 +4831,42 @@ mod settings_contract_tests {
             super::auto_connect_wait_host(&[], "sub1/Edge2", "https://zestful.bond/sub"),
             "zestful.bond"
         );
+    }
+
+    #[test]
+    fn vpn_boot_manifest_sync_matching_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "unidtk-vpn-boot-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vpn_boot.json");
+
+        super::sync_vpn_boot_manifest_at(&path, true, "sub1/alpha", Some("172.19.0.1"));
+        let manifest = super::read_vpn_boot_manifest_at(&path).unwrap();
+        assert!(super::manifest_matches_server(&manifest, "sub1/alpha"));
+        assert!(!super::manifest_matches_server(&manifest, "sub1/beta"));
+
+        // Toggling auto_connect off disables matching without wiping server/tun;
+        // toggling back on preserves the still-matching singbox config metadata.
+        super::sync_vpn_boot_manifest_at(&path, false, "sub1/alpha", None);
+        let disabled = super::read_vpn_boot_manifest_at(&path).unwrap();
+        assert!(!disabled.enabled);
+        assert!(!super::manifest_matches_server(&disabled, "sub1/alpha"));
+        assert_eq!(disabled.tun_literal, "172.19.0.1");
+
+        super::sync_vpn_boot_manifest_at(&path, true, "sub1/alpha", None);
+        let re_enabled = super::read_vpn_boot_manifest_at(&path).unwrap();
+        assert!(super::manifest_matches_server(&re_enabled, "sub1/alpha"));
+
+        // Switching selected server clears tun_literal so boot-start refuses a
+        // stale singbox_config.json written for the old server.
+        super::sync_vpn_boot_manifest_at(&path, true, "sub1/beta", None);
+        let switched = super::read_vpn_boot_manifest_at(&path).unwrap();
+        assert_eq!(switched.server_key, "sub1/beta");
+        assert!(switched.tun_literal.is_empty());
+        assert!(!super::manifest_matches_server(&switched, "sub1/beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

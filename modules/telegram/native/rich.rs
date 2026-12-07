@@ -33,7 +33,7 @@ fn link_url(entity: &Value, raw: &str) -> Option<String> {
             if value.is_empty() {
                 return None;
             }
-            if value.starts_with("http://") || value.starts_with("https://") {
+            if value.starts_with("http://") || value.starts_with("https://") || value.starts_with("tg://") {
                 Some(value.to_string())
             } else if value.split_once(':').is_some_and(|(scheme, _)| !scheme.is_empty()) {
                 // javascript:, data:, … are never navigable.
@@ -124,8 +124,10 @@ mod tests {
         let entities = vec![
             json!({ "kind": "url", "offset": 0, "length": 10, "url": "example.test" }),
             json!({ "kind": "url", "offset": 11, "length": 12, "url": "javascript:alert(1)" }),
+            json!({ "kind": "textUrl", "offset": 24, "length": 4, "url": "tg://resolve?domain=unidtk" }),
         ];
-        let formatted = format("example.test javascript:alert(1)", Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
-        assert_eq!(formatted.links.len(), 1, "only the http(s) link is navigable");
+        let formatted = format("example.test javascript:alert(1) open", Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
+        assert_eq!(formatted.links.len(), 2, "http(s) and tg:// links are navigable; script scheme refused");
+        assert_eq!(link_url(&entities[2], "open").as_deref(), Some("tg://resolve?domain=unidtk"));
     }
 }

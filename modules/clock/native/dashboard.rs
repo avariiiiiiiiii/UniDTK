@@ -28,6 +28,16 @@ fn style(theme_stack: &str, size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).family(Theme::family(theme_stack)).lh_normal()
 }
 
+/// Height and week count for `.dash-calendar` without allocating element nodes.
+pub fn calendar_metrics(time: ClockTime, theme: &Theme) -> (usize, f32, f32) {
+    const PAD: f32 = 12.0;
+    const GAP: f32 = 4.0;
+    let line = 9.6 * Theme::normal_line(theme.font_body);
+    let weeks = theme_cells(time) / 7;
+    let height = 2.0 + 2.0 * PAD + 11.2 * Theme::normal_line(theme.font_display) + 8.0 + (weeks as f32 + 1.0) * (line + 4.0) + weeks as f32 * GAP;
+    (weeks, line, height)
+}
+
 /// The dashboard's month: `.dash-calendar` as `renderClockDashboard` fills it.
 pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, f32) {
     const PAD: f32 = 12.0;
@@ -36,7 +46,7 @@ pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, 
     let inner = width - 2.0 * PAD - 2.0;
     let cell = (inner - 6.0 * GAP) / 7.0;
     let body = |size: f32, weight: f32| style(theme.font_body, size, weight);
-    let line = 9.6 * Theme::normal_line(theme.font_body);
+    let (weeks, line, height) = calendar_metrics(time, theme);
     let cells: Vec<El> = (0..theme_cells(time))
         .map(|index| {
             let day = index as i64 - first_weekday(time) as i64 + 1;
@@ -54,7 +64,6 @@ pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, 
             }
         })
         .collect();
-    let weeks = cells.len() / 7;
     let mut rows = col().gap(GAP).child(
         row().gap(GAP).children(NAMES.iter().map(|name| {
             col().w(cell).h(line + 4.0).items_center().child(text(*name).font(body(9.6, 600.0)).color(ink.alpha(0.3)))
@@ -66,7 +75,6 @@ pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, 
     }
     // `toLocaleString('default', { month: 'long' })`, upper-cased as `.cal-header` shows it.
     let header = text(time.month_name().to_uppercase()).font(style(theme.font_display, 11.2, 400.0)).color(theme.accent).align(Align::Center);
-    let height = 2.0 + 2.0 * PAD + 11.2 * Theme::normal_line(theme.font_display) + 8.0 + (weeks as f32 + 1.0) * (line + 4.0) + weeks as f32 * GAP;
     let out = col()
         .w(width)
         .h(height)

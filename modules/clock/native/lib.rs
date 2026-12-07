@@ -58,13 +58,13 @@ struct Dash {
 }
 
 impl Dash {
-    fn of(v: &View<'_>) -> (Dash, El, f32) {
+    fn of(v: &View<'_>) -> (Dash, f32) {
         let content_w = v.frame.w - 2.0 - 32.0;
         let left = (content_w - 20.0) * 1.2 / 2.2;
         let right = content_w - 20.0 - left;
-        let (calendar, calendar_h) = dashboard::calendar(v.now, v.theme, v.ink, right);
+        let (_, _, calendar_h) = dashboard::calendar_metrics(v.now, v.theme);
         let right_h = calendar_h + 15.0 + 50.0;
-        (Dash { content_x: 17.0, content_w, layout_y: 23.0, left, right, row_h: right_h.max(240.0) }, calendar, right_h)
+        (Dash { content_x: 17.0, content_w, layout_y: 23.0, left, right, row_h: right_h.max(240.0) }, right_h)
     }
 
     /// `.dash-clock`: 180 px with 10 px of padding, centred in the left column.
@@ -92,9 +92,15 @@ impl Widget for Clock {
         let moving = v.open || v.progress > 0.0;
         let mut out = el().absolute(0.0, 0.0).size(v.frame.w, v.frame.h);
         let frame = if moving {
-            let (dash, calendar, right_h) = Dash::of(v);
+            let (dash, right_h) = Dash::of(v);
             let to = dash.face_frame();
             let at = v.fly(Placement { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, Placement { x: to.x, y: to.y, w: to.w, h: to.h });
+            let (cal_now, cal_theme, cal_ink, cal_w) = (v.now, v.theme, v.ink, dash.right);
+            let calendar = rune::memo(
+                format!("clock-cal:{}", v.id),
+                (cal_now.year, cal_now.month, cal_now.day, v.theme_rev, cal_ink, cal_w.to_bits()),
+                || dashboard::calendar(cal_now, cal_theme, cal_ink, cal_w).0,
+            );
             // The calendar and the badge sit in the box; the clip reveals them.
             out = out.child(
                 col().absolute(dash.content_x + dash.left + 20.0, dash.layout_y + (dash.row_h - right_h) / 2.0)
@@ -111,7 +117,7 @@ impl Widget for Clock {
     }
 
     fn surface(&self, v: &View<'_>) -> Option<Surface> {
-        let (dash, _, _) = Dash::of(&v.with_frame(Placement { w: 400.0, h: 420.0, ..v.frame }));
+        let (dash, _) = Dash::of(&v.with_frame(Placement { w: 400.0, h: 420.0, ..v.frame }));
         // Adaptive like a folder: the box is the dashboard's own content (its top offset and
         // the face/calendar row), plus whatever the shell adds for a nested widget's zone.
         // A fixed 400 x 420 left the zone's 147 px blank when nothing was nested and could

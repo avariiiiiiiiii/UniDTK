@@ -358,9 +358,9 @@ pub(super) fn lay_out_text(text: &mut TextSystem, n: &mut Node, w: f32, scale: f
     let wrap = spec.wrap.then_some(w * scale);
     let mut layout = text.layout_for_spec(spec, scale, wrap, line_alignment(spec));
     let mut elided = None;
-    if spec.truncate && layout.full_width() > w * scale + 0.5 {
+    if spec.truncate && (layout.full_width() > w * scale + 0.5 || layout.len() > 1) {
         let (cut, e) = truncated(text, spec, scale, w * scale);
-        (layout, elided) = (cut, Some(e));
+        (layout, elided) = (cut, e);
     } else if let Some((cut, e)) = clamped(text, spec, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }

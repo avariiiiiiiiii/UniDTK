@@ -6,6 +6,18 @@ use super::*;
 /// hidden or its drawable never arrives. A covered or occluded window doesn't wait for it.
 pub(super) const READY_FALLBACK: Duration = Duration::from_secs(1);
 
+/// Genuine inactivity cooldown before trimming transient GPU pools, staging buffers, and
+/// overflow glyph/image atlas pages so brief widget close/reopen cycles stay warm.
+pub(super) const IDLE_TRIM_COOLDOWN: Duration = Duration::from_secs(12);
+
+/// Deferred post-reveal pipeline prewarm schedule for optional layer/blur shaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prewarm {
+    Waiting,
+    Scheduled { step: u8, at: Instant },
+    Done,
+}
+
 /// What a frame does about a surface that can't draw (`Host::replace_lost_surface`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SurfaceStep {
@@ -88,11 +100,23 @@ pub(super) struct Win {
     /// The window's steady run after a change (`STEADY`).
     #[cfg(target_os = "windows")]
     pub(super) steady: Steady,
+    /// Last user/animation/non-quiet activity timestamp for deferred idle trimming.
+    pub(super) last_activity: Instant,
+    /// Whether transient GPU/atlas caches have already been trimmed since `last_activity`.
+    pub(super) idle_trimmed: bool,
+    /// Deferred post-reveal GPU pipeline prewarm state.
+    pub(super) prewarm: Prewarm,
     /// Its next frame (`redraw`).
     pub(super) redraw: std::cell::Cell<Redraw>,
 }
 
 impl Win {
+    /// Marks genuine activity so idle resource trimming waits another `IDLE_TRIM_COOLDOWN`.
+    pub(super) fn note_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.idle_trimmed = false;
+    }
+
     /// Asks for a frame: now, or at the turn's end while the window paints (`Redraw`).
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub(super) fn request_redraw(&self) { self.redraw_step(RedrawEvent::Ask(Instant::now())); }

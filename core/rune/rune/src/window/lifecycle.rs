@@ -216,6 +216,9 @@ impl<S: 'static> Host<S> {
         let answered = quiet && ((!stale_before && self.rt.needs_commit()) || self.rt.has_pending_input());
         if quiet { self.clipboard.flush(&mut self.rt); }
         let (changed, quiet) = (changed || answered, quiet && !answered);
+        if !quiet && let Some(w) = &mut self.win {
+            w.note_activity(Instant::now());
+        }
         // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,
         // paced (`refresh_hidden`). A covered or minimised one runs them without asking for a
         // frame it wouldn't draw.

@@ -105,6 +105,8 @@ pub struct Host {
     pub(crate) toasts: Toasts<Host>,
     /// The theme record shown while the menu edits it, before the kernel has it.
     pub(crate) draft: Option<Value>,
+    /// Monotonic revision bumped whenever the effective theme changes (`theme_rev` on `View`).
+    pub(crate) theme_rev: u64,
     pub(crate) arrange: Option<Arrange>,
     /// After arrange mode ends, the desk takes no press for one motion step.
     pub(crate) settling_until: Option<Instant>,
@@ -173,6 +175,7 @@ impl Host {
             menu: Menu::default(),
             toasts: Toasts::default(),
             draft: None,
+            theme_rev: 0,
             arrange: None,
             settling_until: None,
             left_drafts: None,
@@ -190,6 +193,7 @@ impl Host {
             backdrop_for: None,
             backdrop_making: false,
         };
+        crate::desktop_host::refresh_online_async();
         host.refresh_grain();
         host
     }
@@ -228,6 +232,7 @@ impl Host {
         // revision of a new kernel run.
         let mut moved = false;
         if self.layout.as_ref().map_or(true, |known| layout.supersedes(known)) {
+            let prev_theme = self.theme();
             moved = self.layout.as_ref().is_none_or(|known| {
                 ["positions", "hidden", "nested", "instances"].iter().any(|key| known.config.get(*key) != layout.config.get(*key))
             });
@@ -245,7 +250,11 @@ impl Host {
             self.layout = Some(layout);
             // The theme shown (a draft still being edited wins over the stored one) times
             // every motion, the morph's as the hover's.
-            self.motion = self.theme().motion();
+            let next_theme = self.theme();
+            if next_theme != prev_theme {
+                self.theme_rev = self.theme_rev.wrapping_add(1);
+            }
+            self.motion = next_theme.motion();
             if new_run {
                 // Only lists from this kernel run may complete the startup snapshot.
                 if !matches!(self.startup_data, StartupData::Released) {
@@ -434,6 +443,7 @@ impl Host {
         View {
             id,
             theme,
+            theme_rev: self.theme_rev,
             motion: &self.motion,
             now: self.time,
             canvas: self.canvas,
@@ -1044,6 +1054,9 @@ impl Host {
     /// full-screen window and a redraw presents all of it (`r[shell.redraw-on-change]`).
     pub(crate) fn deliver_event(&mut self, event: &str, payload: &Value, snapshot: bool, tx: &mut Tx) -> bool {
         self.sticky.insert(event.to_string(), payload.clone());
+        if matches!(event, "network-changed" | "vpn") {
+            crate::desktop_host::refresh_online_async();
+        }
         let ids: Vec<String> = self.widgets.iter().filter(|(_, slot)| slot.ty.events.contains(&event)).map(|(id, _)| id.clone()).collect();
         let mut redraw = false;
         for id in ids {
@@ -1198,6 +1211,7 @@ impl MenuHost for Host {
 
     fn preview_theme(&mut self, record: Value) {
         self.draft = Some(record);
+        self.theme_rev = self.theme_rev.wrapping_add(1);
         self.motion = self.theme().motion();
         self.refresh_grain();
         self.refresh_backdrop();
@@ -2071,9 +2085,6 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     } else if state.morphing || menu_dropped || state.morphs.len() != before {
         // The last frame: a closed surface leaves the tree or settles back on its tile.
-        if let Some(images) = &state.images {
-            images.trim_idle();
-        }
         tx.instant();
         changed = true;
     }

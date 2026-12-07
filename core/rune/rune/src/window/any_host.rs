@@ -39,6 +39,8 @@ impl<S: 'static> AnyHost for Host<S> {
             .chain(win.and_then(Win::cloak_deadline))
             .chain(win.and_then(|w| w.backoff.deadline()))
             .chain(win.filter(|_| shown.is_none()).and_then(|w| w.hidden_pace.deadline()))
+            .chain(win.filter(|w| !w.idle_trimmed && self.idle && !self.rt.needs_commit() && self.gpu.is_some()).map(|w| w.last_activity + IDLE_TRIM_COOLDOWN))
+            .chain(win.filter(|_| self.idle && !self.rt.needs_commit() && self.gpu.is_some()).and_then(|w| match w.prewarm { Prewarm::Scheduled { at, .. } => Some(at), _ => None }))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .min()
@@ -187,6 +189,22 @@ impl<S: 'static> Host<S> {
         }
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(Instant::now()) {
             w.request_redraw();
+        }
+        if self.idle && !self.rt.needs_commit() && self.gpu.is_some() {
+            let now = Instant::now();
+            if let Some(w) = self.win.as_mut()
+                && let Prewarm::Scheduled { step, at } = w.prewarm
+                && at <= now
+                && let Some((gpu, renderer)) = self.gpu.as_mut()
+            {
+                let more = renderer.prewarm_step(&gpu.device, step);
+                w.prewarm = if more {
+                    Prewarm::Scheduled { step: step + 1, at: Instant::now() + Duration::from_millis(50) }
+                } else {
+                    Prewarm::Done
+                };
+            }
+            self.trim_idle_if_due(now);
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll)
             && timer_deadline(&self.rt).is_some_and(|deadline| deadline <= Instant::now())

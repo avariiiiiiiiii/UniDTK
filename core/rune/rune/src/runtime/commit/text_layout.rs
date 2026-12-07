@@ -199,18 +199,49 @@ fn spec_elide_keys(spec: &TextSpec, scale: f32, mode: u8, param: usize, max_w: f
     Some((shape, crate::text::elide_key(shape, mode, param, max_w, align, blocks)))
 }
 
+/// Flattens ASCII line breaks (`\r`, `\n`) into single spaces while preserving UTF-8 byte indices
+/// 1-to-1 so `Elision` byte offsets and `spans` remain aligned with `spec.content`.
+fn flatten_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes: Vec<u8> = s
+        .as_bytes()
+        .iter()
+        .map(|&b| if b == b'\n' || b == b'\r' { b' ' } else { b })
+        .collect();
+    std::borrow::Cow::Owned(String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8"))
+}
+
 /// `spec`'s content cut to fit `max_w` device px with an ellipsis, keeping as many whole
 /// graphemes as fit at the start, the end or both ends (half each) as its `elide` says.
+/// Line breaks (`\r`, `\n`) are flattened to spaces so truncated text always stays one line.
 /// Whitespace graphemes beside the ellipsis are dropped whole.
-pub(super) fn truncated(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w: f32) -> (Rc<Layout<Ink>>, Elision) {
+pub(super) fn truncated(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w: f32) -> (Rc<Layout<Ink>>, Option<Elision>) {
     use unicode_segmentation::UnicodeSegmentation;
     let keys = spec_elide_keys(spec, scale, 0, spec.elide as usize, max_w, parley::Alignment::Start);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
-        return (hit.layout, Elision { head: hit.head, tail: hit.tail });
+        let elided = (hit.head < hit.tail).then_some(Elision { head: hit.head, tail: hit.tail });
+        return (hit.layout, elided);
     }
-    let content = spec.content.as_str();
+    let flat = flatten_line_breaks(spec.content.as_str());
+    let content = flat.as_ref();
+    if matches!(flat, std::borrow::Cow::Owned(_)) {
+        let uncut = text.layout_cut(spec, content, &spec.spans, scale, None, parley::Alignment::Start, !spec.redacted);
+        if uncut.full_width() <= max_w + 0.5 && uncut.len() <= 1 {
+            if let Some((shape, key)) = keys {
+                text.insert_elision(
+                    key,
+                    shape,
+                    content.len(),
+                    crate::text::CachedElision { layout: uncut.clone(), head: content.len(), tail: content.len() },
+                );
+            }
+            return (uncut, None);
+        }
+    }
     let bounds: Vec<usize> = content.grapheme_indices(true).map(|(i, _)| i).chain([content.len()]).collect();
     let n = bounds.len() - 1;
     let blank = |g: usize| content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
@@ -246,7 +277,7 @@ pub(super) fn truncated(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_
         let mid = (lo + hi).div_ceil(2);
         let e = cut(mid);
         let l = make(text, e);
-        if l.full_width() <= max_w + 0.5 {
+        if l.full_width() <= max_w + 0.5 && l.len() <= 1 {
             lo = mid;
             best = Some((mid, l, e));
         } else {
@@ -268,7 +299,7 @@ pub(super) fn truncated(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_
             crate::text::CachedElision { layout: layout.clone(), head: e.head, tail: e.tail },
         );
     }
-    (layout, e)
+    (layout, Some(e))
 }
 
 /// Drops the text layouts of the last commit's nodes this pass flattened again (`nodes`, laid
@@ -469,4 +500,51 @@ pub(super) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w:
         );
     }
     Some((layout, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Env, Runtime, col, el::text};
+
+    #[test]
+    fn truncate_flattens_line_breaks_across_all_elide_modes() {
+        let flat = flatten_line_breaks("alpha\nbeta\r\ngamma");
+        assert_eq!(flat.as_ref(), "alpha beta  gamma");
+        assert_eq!(flat.len(), "alpha\nbeta\r\ngamma".len());
+
+        let sample = "First line\nSecond line\r\nThird very long line for clipping";
+        for mode in [0u8, 1, 2] {
+            let mut rt = Runtime::new(
+                mode,
+                |&m, _| {
+                    let t = match m {
+                        0 => text(sample).truncate(),
+                        1 => text(sample).truncate_middle(),
+                        _ => text(sample).truncate_head(),
+                    };
+                    col().w(120.0).child(t.key("msg"))
+                },
+                (120.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let node = rt.nodes.iter().find(|n| n.key.as_deref() == Some("msg")).unwrap();
+            let layout = node.text_layout.as_ref().unwrap();
+            assert_eq!(layout.len(), 1, "mode {mode} must keep a single line");
+            assert!(node.elided.is_some(), "long multiline text must elide");
+        }
+
+        // Short multiline string that fits horizontally after flattening must stay 1 line without ellipsis.
+        let mut rt = Runtime::new(
+            (),
+            |_, _| col().w(300.0).child(text("Hi\nthere").truncate().key("short")),
+            (300.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let node = rt.nodes.iter().find(|n| n.key.as_deref() == Some("short")).unwrap();
+        assert_eq!(node.text_layout.as_ref().unwrap().len(), 1);
+        assert!(node.elided.is_none());
+    }
 }

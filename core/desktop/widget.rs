@@ -264,6 +264,8 @@ pub struct View<'a> {
     /// Its desk id.
     pub id: &'a str,
     pub theme: &'a Theme,
+    /// Monotonic counter bumped whenever the effective `theme` changes, for `rune::memo`.
+    pub theme_rev: u64,
     pub motion: &'a Motion,
     pub now: LocalTime,
     pub canvas: (f32, f32),
@@ -398,6 +400,14 @@ impl<'a> View<'a> {
     pub fn edit<W: Widget>(&self, field: fn(&mut W) -> &mut TextEdit) -> impl Fn(&mut Host) -> &mut TextEdit + 'static {
         let id = self.id.to_string();
         move |host: &mut Host| host.widget_field::<W>(&id, field)
+    }
+
+    /// Binds a text link press (`El::on_link`) to this widget.
+    pub fn on_link<W: Widget>(&self, f: impl Fn(&mut W, &str, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, &str, &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, url: &str, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, url, act));
+        }
     }
 
     /// An element that swallows presses, so a press on a widget's own controls does not reach

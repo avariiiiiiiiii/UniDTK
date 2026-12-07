@@ -466,113 +466,132 @@ impl Vpn {
         servers
     }
 
-    /// The panel and its height, `width` wide; `nested` is the compact form inside a host.
-    fn panel(&self, v: &View<'_>, width: f32, nested: bool) -> (El, f32) {
-        let theme = v.theme;
-        let ink = v.ink;
-        let key = format!("{}:{}", if nested { "nested" } else { "card" }, v.id);
-        let on = self.pending.unwrap_or_else(|| self.connected());
-        let status = self.status.as_ref();
-        let label = match status {
-            Some(s) if s["connecting"] == true => "VPN: подключение…",
-            Some(s) if s["connected"] == true => "VPN: включён",
-            _ => "VPN: выключен",
-        };
-        let shield = v.svg(r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 6v6c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6l-8-4Z" /></svg>"#, 16.0, if self.connected() { theme.status_ok } else { ink.alpha(0.4) });
-        let icon = col().size(28.0, 28.0).radius(14.0).items_center().justify_center()
-            .fill(if self.connected() { theme.status_ok.alpha(0.1) } else { theme.bg_elevated.alpha(0.06) })
-            .child(shield);
-        let line = status.map(server_line).unwrap_or_else(|| "—".into());
-        let busy = self.busy;
-        let top = row().w_full().h(28.0).gap(10.0).items_center()
-            .child(icon)
-            .child(
-                col().grow(1.0).min_w(0.0)
-                    .child(text(label.to_uppercase()).font(accent(theme, 10.4)).color(ink.alpha(0.8)).single_line())
-                    .child(text(line).font(body(theme, 10.4)).color(ink.alpha(0.4)).single_line().truncate()),
-            )
-            // Off stays pressable: with an empty or expired server list the tunnel is still
-            // the thing to switch off (`vpn_connect` accepts no key and takes the selected
-            // one, so "no servers" must not lock the switch).
-            .child(switch(v, format!("hit:vpn-toggle:{key}"), on, busy || self.loading || self.refreshing || (!on && self.subscription_revision.is_none()), |vpn: &mut Vpn, act| {
-                let next = !vpn.pending.unwrap_or_else(|| vpn.connected());
-                vpn.toggle(next, act);
-            }));
-
-        let (picker_label, picker_enabled) = self.picker_label();
-        let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(28.0).pl(8.0).pr(10.0).py(5.0).gap(6.0).radius(8.0).items_center().justify_between()
-            .fill(theme.bg_elevated.alpha(0.05)).border(1.0, theme.bg_elevated.alpha(0.08)).border_layout()
-            .opacity(if picker_enabled { 1.0 } else { 0.55 })
-            .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
-            .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8)).single_line());
-        let revision = self.subscription_revision;
-        if picker_enabled {
-            button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
-                if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
-                    return;
-                }
-                // No servers but the provider's words: the list opens on them.
-                let only_notes = vpn.servers.as_ref().is_some_and(Vec::is_empty) && vpn.groups.iter().any(|g| g.notes().next().is_some());
-                if !only_notes && (vpn.failed || vpn.servers.as_ref().map_or(true, Vec::is_empty)) {
-                    if revision.is_some() {
-                        vpn.load_servers(act);
-                    } else {
-                        vpn.failed = false;
-                        vpn.refresh(act);
-                    }
-                    return;
-                }
-                vpn.menu = !vpn.menu;
-                act.redraw();
-            }));
-        }
-        let picker = el().w_full().child(button);
-
-        // The reason a connect or a disconnect gave, when it gave one (`#538`): the
-        // kernel has carried `vpn_status.error` all along and no panel drew it, so a
-        // refused connect flipped the switch back in silence. Two lines at most,
-        // broken anywhere (the message names an adapter as often as a server), so
-        // the row can never grow past the space the panel reserved for it.
-        let error = status.and_then(status_error);
+    /// The panel height, `width` wide; `nested` is the compact form inside a host.
+    fn panel_height(&self, theme: &Theme, width: f32, nested: bool) -> f32 {
+        let error = self.status.as_ref().and_then(status_error);
         let error_style = body(theme, 10.4);
         let error_width = width - if nested { 0.0 } else { 28.0 };
         let error_height = error.as_deref().map_or(0.0, |message| {
             let (_, measured) = rune::text::measure(message, &[], error_style, Some(error_width.max(1.0)));
             measured.min(2.0 * 12.6)
         });
-        let notice = error.as_ref().map(|message| {
-            el().w_full().child(
-                text(message)
-                    .font(error_style)
-                    .color(theme.status_error)
-                    .max_lines(2)
-                    .wrap_anywhere(),
-            )
-        });
-
-        let auto = row().w_full().pt(2.0).h(22.0).items_center().justify_between()
-            .child(text("АВТО").font(accent(theme, 9.6).tracking(0.48)).color(ink.alpha(0.5)))
-            .child(switch(v, format!("hit:vpn-auto:{key}"), self.auto_on(), self.auto_pending.is_some(), |vpn: &mut Vpn, act| {
-                let next = !vpn.auto_on();
-                vpn.set_auto(next, act);
-            }));
-
-        // `vpnPanel.addEventListener("click", e => e.stopPropagation())`: a press on the panel
-        // does not fold the card it is in.
-        let mut dash = v.swallow(col().key(format!("vpn-panel:{key}")).w(width).gap(8.0).radius(14.0).border(1.0, theme.bg_elevated.alpha(0.05)).border_layout()
-            .child(top).child(picker));
-        if let Some(notice) = notice {
-            dash = dash.child(notice);
-        }
-        dash = dash.child(auto);
         let mut height = 2.0 + 28.0 + 8.0 + 28.0 + 8.0 + 22.0;
         if error.is_some() {
             height += 8.0 + error_height;
         }
         if !nested {
-            dash = dash.px(14.0).py(10.0).fill(theme.bg_elevated.alpha(0.03)).mt(14.0);
             height += 20.0 + 14.0;
         }
+        height
+    }
+
+    /// The panel and its height, `width` wide; `nested` is the compact form inside a host.
+    fn panel(&self, v: &View<'_>, width: f32, nested: bool) -> (El, f32) {
+        let height = self.panel_height(v.theme, width, nested);
+        let key = format!("{}:{}", if nested { "nested" } else { "card" }, v.id);
+        let on = self.pending.unwrap_or_else(|| self.connected());
+        let connected = self.connected();
+        let connecting = self.connecting();
+        let status = self.status.as_ref();
+        let line = status.map(server_line).unwrap_or_else(|| "—".into());
+        let error = status.and_then(status_error);
+        let (picker_label, picker_enabled) = self.picker_label();
+        let auto_on = self.auto_on();
+        let auto_pending = self.auto_pending.is_some();
+        let version = (
+            (v.theme_rev, v.ink, width.to_bits(), nested, self.subscription_revision),
+            (on, connected, connecting, picker_enabled, self.busy, self.loading, self.refreshing, auto_on, auto_pending),
+            (line.clone(), picker_label.clone(), error.clone()),
+        );
+        let dash = rune::memo(format!("vpn-panel:{key}"), version, move || {
+            let theme = v.theme;
+            let ink = v.ink;
+            let label = if connecting {
+                "VPN: подключение…"
+            } else if connected {
+                "VPN: включён"
+            } else {
+                "VPN: выключен"
+            };
+            let shield = v.svg(r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 6v6c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6l-8-4Z" /></svg>"#, 16.0, if connected { theme.status_ok } else { ink.alpha(0.4) });
+            let icon = col().size(28.0, 28.0).radius(14.0).items_center().justify_center()
+                .fill(if connected { theme.status_ok.alpha(0.1) } else { theme.bg_elevated.alpha(0.06) })
+                .child(shield);
+            let busy = self.busy;
+            let top = row().w_full().h(28.0).gap(10.0).items_center()
+                .child(icon)
+                .child(
+                    col().grow(1.0).min_w(0.0)
+                        .child(text(label.to_uppercase()).font(accent(theme, 10.4)).color(ink.alpha(0.8)).single_line())
+                        .child(text(line).font(body(theme, 10.4)).color(ink.alpha(0.4)).single_line().truncate()),
+                )
+                // Off stays pressable: with an empty or expired server list the tunnel is still
+                // the thing to switch off (`vpn_connect` accepts no key and takes the selected
+                // one, so "no servers" must not lock the switch).
+                .child(switch(v, format!("hit:vpn-toggle:{key}"), on, busy || self.loading || self.refreshing || (!on && self.subscription_revision.is_none()), |vpn: &mut Vpn, act| {
+                    let next = !vpn.pending.unwrap_or_else(|| vpn.connected());
+                    vpn.toggle(next, act);
+                }));
+
+            let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(28.0).pl(8.0).pr(10.0).py(5.0).gap(6.0).radius(8.0).items_center().justify_between()
+                .fill(theme.bg_elevated.alpha(0.05)).border(1.0, theme.bg_elevated.alpha(0.08)).border_layout()
+                .opacity(if picker_enabled { 1.0 } else { 0.55 })
+                .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
+                .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8)).single_line());
+            let revision = self.subscription_revision;
+            if picker_enabled {
+                button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
+                    if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
+                        return;
+                    }
+                    // No servers but the provider's words: the list opens on them.
+                    let only_notes = vpn.servers.as_ref().is_some_and(Vec::is_empty) && vpn.groups.iter().any(|g| g.notes().next().is_some());
+                    if !only_notes && (vpn.failed || vpn.servers.as_ref().map_or(true, Vec::is_empty)) {
+                        if revision.is_some() {
+                            vpn.load_servers(act);
+                        } else {
+                            vpn.failed = false;
+                            vpn.refresh(act);
+                        }
+                        return;
+                    }
+                    vpn.menu = !vpn.menu;
+                    act.redraw();
+                }));
+            }
+            let picker = el().w_full().child(button);
+
+            let notice = error.as_ref().map(|message| {
+                let error_style = body(theme, 10.4);
+                el().w_full().child(
+                    text(message)
+                        .font(error_style)
+                        .color(theme.status_error)
+                        .max_lines(2)
+                        .wrap_anywhere(),
+                )
+            });
+
+            let auto = row().w_full().pt(2.0).h(22.0).items_center().justify_between()
+                .child(text("АВТО").font(accent(theme, 9.6).tracking(0.48)).color(ink.alpha(0.5)))
+                .child(switch(v, format!("hit:vpn-auto:{key}"), auto_on, auto_pending, |vpn: &mut Vpn, act| {
+                    let next = !vpn.auto_on();
+                    vpn.set_auto(next, act);
+                }));
+
+            // `vpnPanel.addEventListener("click", e => e.stopPropagation())`: a press on the panel
+            // does not fold the card it is in.
+            let mut dash = v.swallow(col().key(format!("vpn-panel:{key}")).w(width).gap(8.0).radius(14.0).border(1.0, theme.bg_elevated.alpha(0.05)).border_layout()
+                .child(top).child(picker));
+            if let Some(notice) = notice {
+                dash = dash.child(notice);
+            }
+            dash = dash.child(auto);
+            if !nested {
+                dash = dash.px(14.0).py(10.0).fill(theme.bg_elevated.alpha(0.03)).mt(14.0);
+            }
+            dash
+        });
         (dash, height)
     }
 
@@ -723,7 +742,7 @@ impl Widget for Vpn {
     fn surface(&self, v: &View<'_>) -> Option<Surface> {
         // The panel is a header card's body: its content plus the header's chrome (the same
         // 80 the shell used to add for every `Body`).
-        Some(Surface { size: SurfaceSize::Body(self.panel(v, v.frame.w - 2.0 - 32.0, false).1 + 80.0), nest: None })
+        Some(Surface { size: SurfaceSize::Body(self.panel_height(v.theme, v.frame.w - 2.0 - 32.0, false) + 80.0), nest: None })
     }
 
     fn compact(&self, v: &View<'_>) -> Option<(El, f32)> {

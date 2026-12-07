@@ -223,3 +223,25 @@ fn malformed_storage_cannot_be_overwritten_with_defaults_or_legacy_data() {
     );
     assert_eq!(fs::read_to_string(dir.settings_path()).unwrap(), "{}");
 }
+
+#[test]
+fn remember_connected_is_a_noop_when_last_tag_matches() {
+    let dir = LegacyDir::new();
+    let db = Arc::new(InMemoryModuleDb::new());
+    db.kv_set(SETTINGS, br#"{"default_tag":"","last_tag":"sub1/alpha"}"#)
+        .unwrap();
+    let declared = declared();
+    declared
+        .set("subscriptions", serde_json::json!(["https://first.example/"]), None)
+        .unwrap();
+    let store = SettingsStore::new(Arc::new(RejectWrites(db.clone())), dir.0.clone());
+    store.declare(declared);
+
+    // Matching tag: skips write_record, so RejectWrites does not fail.
+    store
+        .remember_connected(1, "sub1/alpha".into())
+        .expect("matching last_tag must not trigger a write transaction");
+
+    // Different tag: attempts write_record and surfaces RejectWrites error.
+    assert!(store.remember_connected(1, "sub1/beta".into()).is_err());
+}
