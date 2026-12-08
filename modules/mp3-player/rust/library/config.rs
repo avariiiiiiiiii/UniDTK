@@ -11,7 +11,6 @@ pub struct AppConfig {
     pub yt_dlp_path: String,
     pub cookies_browser: String,
     pub sync_parallelism: usize,
-    pub mpv_path: String,
     /// When true, existing playlists are re-synced against their YouTube/YTM
     /// source URLs in the background (new tracks download, removed ones drop).
     #[serde(default = "default_auto_sync_enabled")]
@@ -181,9 +180,6 @@ impl AppConfig {
         if self.sync_parallelism == 0 {
             self.sync_parallelism = 3;
         }
-        if self.mpv_path.trim().is_empty() {
-            self.mpv_path = "mpv.exe".to_string();
-        }
         if self.auto_sync_interval_hours <= 0.0 {
             self.auto_sync_interval_hours = default_auto_sync_interval_hours();
         }
@@ -216,7 +212,6 @@ impl AppConfig {
             yt_dlp_path: "yt-dlp.exe".to_string(),
             cookies_browser: "chrome".to_string(),
             sync_parallelism: 3,
-            mpv_path: "mpv.exe".to_string(),
             auto_sync_enabled: default_auto_sync_enabled(),
             auto_sync_interval_hours: default_auto_sync_interval_hours(),
             ai_dj_enabled: default_ai_dj_enabled(),
@@ -252,7 +247,6 @@ fn parse_config(input: &str, mut config: AppConfig) -> AppConfig {
                     config.sync_parallelism = n;
                 }
             }
-            "mpv_path" => config.mpv_path = value,
             "auto_sync_enabled" => {
                 config.auto_sync_enabled = matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -315,7 +309,6 @@ fn format_config(config: &AppConfig) -> String {
          yt_dlp_path = '{}'\n\
          cookies_browser = '{}'\n\
          sync_parallelism = {}\n\
-         mpv_path = '{}'\n\
          # Background refresh of local playlists against their YouTube/YTM sources\n\
          auto_sync_enabled = {}\n\
          auto_sync_interval_hours = {}\n\
@@ -330,7 +323,6 @@ fn format_config(config: &AppConfig) -> String {
         toml_literal(&config.yt_dlp_path),
         toml_literal(&config.cookies_browser),
         config.sync_parallelism,
-        toml_literal(&config.mpv_path),
         if config.auto_sync_enabled {
             "true"
         } else {
@@ -446,7 +438,6 @@ fn known_binary_locations(name: &str) -> Vec<PathBuf> {
     }
 
     let app_dirs = match name.to_ascii_lowercase().as_str() {
-        "mpv.exe" | "mpv.com" => ["MPV Player", "mpv", "mpv.net"].as_slice(),
         "yt-dlp.exe" => ["yt-dlp"].as_slice(),
         _ => [].as_slice(),
     };
@@ -515,5 +506,27 @@ mod store_tests {
         );
         assert_eq!(on_disk.sync_parallelism, store.get().sync_parallelism);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_with_mpv_path_deserializes_cleanly() {
+        let dir = std::env::temp_dir().join("mp3_config_legacy_test");
+        let parsed = parse_config(
+            "library_dir = 'C:\\Music'\nmpv_path = 'C:\\Tools\\mpv.exe'\nsync_parallelism = 4\n",
+            AppConfig::for_test(dir.clone()),
+        );
+        assert_eq!(parsed.library_dir, "C:\\Music");
+        assert_eq!(parsed.sync_parallelism, 4);
+
+        let json = r#"{
+            "library_dir": "C:\\Music",
+            "yt_dlp_path": "yt-dlp.exe",
+            "cookies_browser": "chrome",
+            "sync_parallelism": 5,
+            "mpv_path": "mpv.exe"
+        }"#;
+        let from_json: AppConfig = serde_json::from_str(json).expect("legacy json");
+        assert_eq!(from_json.library_dir, "C:\\Music");
+        assert_eq!(from_json.sync_parallelism, 5);
     }
 }

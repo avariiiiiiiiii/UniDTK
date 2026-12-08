@@ -19,7 +19,7 @@ The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. `.car
 
 Each step below is a stage in `build_cmd` in [opt/cli/main.rs](../../opt/cli/main.rs).
 
-**Step 0. Stop the app.** `build_cmd` calls `stop_cmd()`, which is described in 13.2. The running app holds DLLs such as `tdjson.dll` and `libmpv-2.dll`. Replacing a file in use gives `os error 32`, so the app must be stopped first.
+**Step 0. Stop the app.** `build_cmd` calls `stop_cmd()`, which is described in 13.2. The running app (including `unidtk-desktop.exe` and any running `unidtk-tg-worker.exe`) holds DLLs such as `tdjson.dll` and `onnxruntime.dll`. Replacing a file in use gives `os error 32`, so the app must be stopped first.
 
 **Step 1. Set the running CLI aside.** The `udtk.exe` that runs the build is in `target\release`, and cargo must relink it. Windows will not overwrite a running executable. So the command renames its own file to `udtk.exe.held`. It deletes any old `.held` file first.
 
@@ -27,7 +27,7 @@ Each step below is a stage in `build_cmd` in [opt/cli/main.rs](../../opt/cli/mai
 
 **Step 3. Remove the set-aside copy.** After a successful build, cargo has written a fresh `udtk.exe` at the canonical path. The `.held` copy is deleted, so that the installer packs the new CLI and not the old one.
 
-**Step 4. Copy the runtime library.** `opt/libmpv/libmpv-2.dll` is copied to `target\release`. It is compared by SHA-256 first, and an unchanged copy is left alone, because a large DLL is often held for a moment by a virus scanner. If the source is missing and no copy exists, the command fails with `... is missing and target/release has no copy`.
+**Step 4. Copy the runtime library.** Any stale `target\release\libmpv-2.dll` is removed (`mp3-player` now decodes in pure Rust via `symphonia` + `cpal`), and `opt/onnxruntime/onnxruntime.dll` is copied to `target\release` when its SHA-256 differs.
 
 **Step 5. Prune stale resources.** `prune_stale_resources` removes entries in `target\release\modules` and `target\release\folders` that no longer exist in the sources. A module removed from the sources would otherwise show a second widget card. Each removal is logged as `pruned stale resource: ...`.
 
@@ -41,7 +41,7 @@ Each step below is a stage in `build_cmd` in [opt/cli/main.rs](../../opt/cli/mai
 - If the installer returns `740` (`ERROR_ELEVATION_REQUIRED`, because a per-machine install needs administrator rights), the command runs the installer again with `Start-Process ... -Verb RunAs -Wait`. On the author's machine UAC is off, so this succeeds without a prompt.
 - Because NSIS can skip a locked file and still exit 0, the command does not trust the exit code alone. It waits up to **60 seconds** until `C:\Program Files\UniDTK\unidtk.exe` exists with the same size as `target\release\unidtk.exe`. Otherwise it fails with `installer ran but installed unidtk.exe is missing or wrong size`.
 
-**Step 9. Verify by hashes.** For `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, and `libmpv-2.dll`, the command computes the SHA-256 of the installed copy and of the copy in `target\release`, using `certutil -hashfile`. A difference, or an empty hash, fails with `<name> did not update after install`. This is the proof that the installed files are the new ones.
+**Step 9. Verify by hashes.** For `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-tg-worker.exe`, `onnxruntime.dll`, `wintun.dll`, and `unidtk-vpn-core.exe`, the command computes the SHA-256 of the installed copy and of the copy in `target\release`. A difference, or an empty hash, fails with `<name> did not update after install`. This is the proof that the installed files are the new ones.
 
 **Step 10. Restart and check over IPC.** The command starts the task with `schtasks /run /tn UniDTK`. Task Scheduler refuses to start the task from a shell that runs at medium integrity (a token filtered by UAC). When that happens, the command starts `C:\Program Files\UniDTK\unidtk.exe` directly, with the same working directory, and notes it in the output: `restart: task start denied (medium-integrity shell) — spawned the app directly`. Then it sends `ping` every 400 ms for up to **30 seconds**. If the app does not answer, the command fails with `app did not answer on IPC within 30s after install`.
 

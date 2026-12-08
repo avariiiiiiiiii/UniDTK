@@ -669,8 +669,10 @@ fn publish_region(inspector: &Inspector) -> Result<(), String> {
     }
     let window = inspector.window.lock().ok().and_then(|g| g.clone());
     inspector.snapshot.lock().map_err(|e| e.to_string())?.region = region;
-    if let Some(w) = window {
-        w.recheck_occlusion();
+    if !inspector.window_shown.load(Ordering::Acquire) {
+        if let Some(w) = window {
+            w.recheck_occlusion();
+        }
     }
     // What a region change costs the UI thread (the set and the occlusion check after it), to
     // tell it apart from the gaps between frames (`frame_gap_ms`).

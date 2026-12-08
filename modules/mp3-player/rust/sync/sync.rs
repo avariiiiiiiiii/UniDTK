@@ -623,7 +623,7 @@ impl SyncManager {
         command
             .kill_on_drop(true)
             .arg("-f")
-            .arg("bestaudio[ext=m4a]/bestaudio")
+            .arg("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=aac]/bestaudio")
             .arg("--cookies-from-browser")
             .arg(config.cookies_browser)
             .arg("--extractor-args")
@@ -717,6 +717,7 @@ impl SyncManager {
                     let value = serde_json::from_str::<Value>(trimmed)
                         .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
                     if let Some(track) = extract_track(&value, &library_dir) {
+                        let track = transcode_unsupported_audio_to_m4a(track).await;
                         if let Some(slots) = positions.remove(&track.id) {
                             self.db.append_synced_track(playlist, &track)?;
                             completed += slots.len() as i64;
@@ -1709,6 +1710,89 @@ fn extract_track(value: &Value, library_dir: &Path) -> Option<DownloadedTrack> {
         filesize,
         thumbnail_path,
     })
+}
+
+/// Pure-Rust `symphonia` supports AAC/MP4/MP3/FLAC/Vorbis/ALAC/WAV, not Opus/WebM.
+/// When `yt-dlp` falls back to `.opus` or `.webm`, transcode it to AAC `.m4a`
+/// via `ffmpeg.exe` so downloaded tracks remain directly playable.
+async fn transcode_unsupported_audio_to_m4a(mut track: DownloadedTrack) -> DownloadedTrack {
+    let src_path = Path::new(&track.path);
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("opus" | "webm")) {
+        return track;
+    }
+
+    let target_m4a = src_path.with_extension("m4a");
+    let Some(stem) = src_path.file_stem().and_then(|s| s.to_str()) else {
+        return track;
+    };
+    let tmp_m4a = src_path.with_file_name(format!("{stem}.tmp.m4a"));
+    let _ = fs::remove_file(&tmp_m4a);
+
+    let mut command = Command::new("ffmpeg.exe");
+    apply_headless_flags(&mut command);
+    command
+        .kill_on_drop(true)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src_path)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-f",
+            "ipod",
+            "-y",
+        ])
+        .arg(&tmp_m4a)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(120), command.output()).await;
+    match outcome {
+        Ok(Ok(output)) if output.status.success() && file_size(&tmp_m4a).is_some_and(|s| s > 0) => {
+            if let Err(err) = fs::rename(&tmp_m4a, &target_m4a) {
+                unidtk_api::log(format!("sync: ffmpeg rename to m4a failed: {err}"));
+                let _ = fs::remove_file(&tmp_m4a);
+                return track;
+            }
+            let _ = fs::remove_file(src_path);
+            track.path = target_m4a.to_string_lossy().into_owned();
+            track.ext = Some("m4a".to_string());
+            track.filesize = file_size(&target_m4a);
+            track.thumbnail_path = find_thumbnail_for(&target_m4a).or(track.thumbnail_path);
+            track
+        }
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            unidtk_api::log(format!(
+                "sync: ffmpeg transcode fallback failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+            let _ = fs::remove_file(&tmp_m4a);
+            track
+        }
+        Ok(Err(err)) => {
+            unidtk_api::log(format!("sync: ffmpeg.exe unavailable for opus/webm fallback: {err}"));
+            let _ = fs::remove_file(&tmp_m4a);
+            track
+        }
+        Err(_) => {
+            unidtk_api::log("sync: ffmpeg transcode fallback timed out");
+            let _ = fs::remove_file(&tmp_m4a);
+            track
+        }
+    }
 }
 
 fn locate_download_by_id(library_dir: &Path, id: &str) -> Option<String> {

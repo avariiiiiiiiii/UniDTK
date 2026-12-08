@@ -51,7 +51,10 @@ impl Renderer {
                 (bgl, layout, shader, pipeline)
             }
         };
-        let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
+        let atlas_view = atlas.create_view(&Default::default());
+        let stand_in_view = stand_in.create_view(&Default::default());
+        let outline_view = uber.outlines().map(|t| t.create_view(&Default::default()));
+        let bind_group = Self::bind_group_views(device, &bgl, &globals, outline_view.as_ref(), &atlas_view, &stand_in_view, None);
         let capacity = 256;
         let instances = Self::instance_buffer(device, capacity);
         let spring_instances = properties.map_or(0, |(_, ids)| ids.len());
@@ -68,10 +71,13 @@ impl Renderer {
             bind_layout: bgl,
             globals,
             atlas,
+            atlas_view,
             uber,
+            outline_view,
             lcd: variant::Lcd::Unbuilt,
             lcd_frame: false,
             stand_in,
+            stand_in_view,
             atlas_pages: Vec::new(),
             images: Vec::new(),
             image_batches: Vec::new(),
@@ -157,10 +163,22 @@ impl Renderer {
         let atlas_view = atlas.create_view(&Default::default());
         let image_view = images.create_view(&Default::default());
         let outline_view = outlines.map(|t| t.create_view(&Default::default()));
+        Self::bind_group_views(device, layout, globals, outline_view.as_ref(), &atlas_view, &image_view, target)
+    }
+
+    pub(super) fn bind_group_views(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        outline_view: Option<&wgpu::TextureView>,
+        atlas_view: &wgpu::TextureView,
+        image_view: &wgpu::TextureView,
+        target: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(image_view) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: target.unwrap_or(globals),
                 offset: if target.is_some() { 0 } else { u64::from(device.limits().min_uniform_buffer_offset_alignment).max(32) },
@@ -168,7 +186,7 @@ impl Renderer {
             }) },
         ];
         // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
-        if let Some(view) = &outline_view {
+        if let Some(view) = outline_view {
             entries.push(wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) });
         }
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })

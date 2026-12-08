@@ -53,7 +53,8 @@ pub struct UniDtkDatabase {
 }
 
 /// Bound redb's page cache so the kernel does not grow toward redb's 1 GiB default.
-const DATA_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Tuned to the actual ~4 MiB database size to keep idle Private Commit tight.
+const DATA_CACHE_BYTES: usize = 1536 * 1024;
 
 impl UniDtkDatabase {
     /// Open or create the database.

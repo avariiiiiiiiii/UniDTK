@@ -146,10 +146,50 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Cross-session exclusive lock file (`FILE_SHARE_NONE`) serializing
+/// `boot-start` (Session 0 `SYSTEM`), `start`, and `stop` (elevated user
+/// session). Released automatically by Windows when dropped or terminated.
+#[cfg(windows)]
+fn acquire_helper_lock(dir: &Path, budget: Duration) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock_path = dir.join("vpn_helper.lock");
+    let deadline = Instant::now() + budget;
+    loop {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(file) => return Some(file),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_helper_lock(_dir: &Path, _budget: Duration) -> Option<()> {
+    Some(())
+}
+
 /// Spawn sing-box detached and remember its PID. Exits immediately: the core
 /// must outlive this helper (exactly like the old VBS launch), and a resident
 /// helper would keep the `UniDTKSingbox` task "running" forever.
 fn start_in(dir: &Path) -> i32 {
+    let logs = logs_dir_for(dir);
+    if !safe_dir(dir, dir) || !safe_dir(dir, &logs) {
+        helper_log_in(dir, "start: the data directory is a link; refusing to start an elevated core");
+        return 1;
+    }
+    let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+    start_in_locked(dir, &logs)
+}
+
+fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
     let exe = singbox_exe();
     let config = dir.join("singbox_config.json");
     if !exe.exists() {
@@ -160,12 +200,14 @@ fn start_in(dir: &Path) -> i32 {
         helper_log_in(dir, "start: singbox_config.json missing");
         return 1;
     }
-    // The core runs elevated and writes its log into the user's data directory.
-    let logs = logs_dir_for(dir);
-    if !safe_dir(dir, dir) || !safe_dir(dir, &logs) {
-        helper_log_in(dir, "start: the data directory is a link; refusing to start an elevated core");
-        return 1;
+    // Check whether the core is already running BEFORE rotating its log files.
+    if let Some(pid) = read_pid(dir) {
+        if process_is_singbox(pid) {
+            helper_log_in(dir, &format!("start: sing-box pid {pid} already running"));
+            return 0;
+        }
     }
+
     rotate(&dir.join("singbox.log"), CORE_LOG_LIMIT);
     let stderr_path = logs.join("singbox_stderr.log");
     rotate(&stderr_path, LOG_LIMIT);
@@ -176,13 +218,6 @@ fn start_in(dir: &Path) -> i32 {
         .open(&stderr_path)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-
-    if let Some(pid) = read_pid(dir) {
-        if process_is_singbox(pid) {
-            helper_log_in(dir, &format!("start: sing-box pid {pid} already running"));
-            return 0;
-        }
-    }
 
     // Ensure the Windows Firewall inbound TCP allow rule exists for the `system`
     // TUN stack's loopback forwarder. Handled here (in the short-lived elevated
@@ -213,14 +248,16 @@ fn start_in(dir: &Path) -> i32 {
 
 /// Boot-time pre-start (`SYSTEM` `<BootTrigger>`): checks `vpn_boot.json` and
 /// `singbox_config.json`, waits up to 45 s for a usable non-virtual IPv4 default
-/// route via Win32 IP Helper, then launches `sing-box.exe` before user logon.
+/// route via Win32 IP Helper, then re-checks the manifest + running PID under
+/// the cross-session helper lock before launching `sing-box.exe`.
 /// Exits `0` cleanly when boot pre-start is disabled or no WAN appears within 45 s.
 fn boot_start(dir: &Path) -> i32 {
     let manifest_path = dir.join("vpn_boot.json");
-    let Ok(manifest_text) = std::fs::read_to_string(&manifest_path) else {
-        return 0;
+    let read_manifest = || -> Option<VpnBootManifest> {
+        let text = std::fs::read_to_string(&manifest_path).ok()?;
+        serde_json::from_str::<VpnBootManifest>(&text).ok()
     };
-    let Ok(manifest) = serde_json::from_str::<VpnBootManifest>(&manifest_text) else {
+    let Some(manifest) = read_manifest() else {
         return 0;
     };
     if !manifest.enabled || manifest.server_key.is_empty() || manifest.tun_literal.is_empty() {
@@ -246,15 +283,42 @@ fn boot_start(dir: &Path) -> i32 {
     let started = Instant::now();
     loop {
         if has_ipv4_default_route() {
+            let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+            // Re-validate manifest and live core AFTER waiting: the user may have
+            // logged on, disabled auto-connect, switched servers, or already started
+            // sing-box while we were waiting for WAN.
+            let Some(current) = read_manifest() else {
+                helper_log_in(dir, "boot-start: vpn_boot.json disappeared while waiting; skipping");
+                return 0;
+            };
+            if !current.enabled
+                || current.server_key != manifest.server_key
+                || current.tun_literal.is_empty()
+            {
+                helper_log_in(
+                    dir,
+                    "boot-start: vpn_boot.json changed or disabled while waiting; skipping",
+                );
+                return 0;
+            }
+            if let Some(pid) = read_pid(dir) {
+                if process_is_singbox(pid) {
+                    helper_log_in(
+                        dir,
+                        &format!("boot-start: sing-box pid {pid} already started during wait"),
+                    );
+                    return 0;
+                }
+            }
             helper_log_in(
                 dir,
                 &format!(
                     "boot-start: IPv4 route ready after {}ms; starting server_key={}",
                     started.elapsed().as_millis(),
-                    manifest.server_key
+                    current.server_key
                 ),
             );
-            return start_in(dir);
+            return start_in_locked(dir, &logs);
         }
         if Instant::now() >= deadline {
             helper_log_in(
@@ -275,7 +339,8 @@ fn stop_in(dir: &Path) -> i32 {
         helper_log_in(dir, "stop: the data directory is a link; refusing to write its markers");
         return 1;
     }
-    enable_debug_privilege();
+    let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+    enable_debug_privilege(dir);
     let request = std::fs::read_to_string(dir.join("vpn_stop.cutoff")).unwrap_or_default();
     let mut lines = request.lines().map(str::trim);
     let nonce = lines.next().unwrap_or_default().to_string();
@@ -293,13 +358,21 @@ fn stop_in(dir: &Path) -> i32 {
     }
 
     if let Some(pid) = read_pid(dir) {
-        if process_is_singbox(pid) {
-            match terminate(pid) {
-                Ok(()) => helper_log_in(dir, &format!("stop: terminated sing-box pid {pid}")),
-                Err(error) => helper_log_in(dir, &format!("stop: could not terminate sing-box pid {pid}: {error}")),
+        match terminate_matching_process(pid, |path| {
+            path.ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME)
+        }) {
+            Ok(TerminateOutcome::Terminated) => {
+                helper_log_in(dir, &format!("stop: terminated sing-box pid {pid}"));
             }
-        } else {
-            helper_log_in(dir, &format!("stop: pid {pid} is not sing-box; not killing"));
+            Ok(TerminateOutcome::AlreadyExited | TerminateOutcome::AlreadyExiting) => {
+                helper_log_in(dir, &format!("stop: sing-box pid {pid} already exited"));
+            }
+            Ok(TerminateOutcome::ImageMismatch) => {
+                helper_log_in(dir, &format!("stop: pid {pid} is not sing-box; not killing"));
+            }
+            Err(error) => {
+                helper_log_in(dir, &format!("stop: could not terminate sing-box pid {pid}: {error}"));
+            }
         }
         let _ = std::fs::remove_file(dir.join("vpn_core.pid"));
     } else {
@@ -462,9 +535,14 @@ fn sweep_orphaned_cores(data: &Path) -> usize {
         let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
         while found {
             let pid = entry.th32ProcessID;
-            if pid != 0 && pid != std::process::id() && process_image_is(pid, &wanted) {
-                match terminate(pid) {
-                    Ok(()) => swept += 1,
+            if pid != 0 && pid != std::process::id() {
+                match terminate_matching_process(pid, |path| path == wanted) {
+                    Ok(TerminateOutcome::Terminated) => swept += 1,
+                    Ok(
+                        TerminateOutcome::ImageMismatch
+                        | TerminateOutcome::AlreadyExited
+                        | TerminateOutcome::AlreadyExiting,
+                    ) => {}
                     Err(error) => {
                         helper_log_in(data, &format!("stop: could not sweep sing-box pid {pid}: {error}"));
                     }
@@ -482,64 +560,54 @@ fn sweep_orphaned_cores(_data: &Path) -> usize {
     0
 }
 
-/// Whether `pid`'s image is exactly the path `wanted` names.
+/// RAII wrapper for a Win32 `HANDLE` so every exit path closes it once.
 #[cfg(windows)]
-fn process_image_is(pid: u32, wanted: &str) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut buffer = [0u16; 1024];
-        let mut size = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        );
-        let _ = CloseHandle(handle);
-        result.is_ok() && String::from_utf16_lossy(&buffer[..size as usize]).to_ascii_lowercase() == wanted
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 
 #[cfg(windows)]
-fn process_is_singbox(pid: u32) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut buffer = [0u16; 1024];
-        let mut size = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
+fn query_image_lower(handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_FORMAT};
+    let mut buffer = [0u16; 1024];
+    let mut size = buffer.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_FORMAT(0),
             windows::core::PWSTR(buffer.as_mut_ptr()),
             &mut size,
-        );
-        let _ = CloseHandle(handle);
-        if result.is_err() {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buffer[..size as usize]);
-        path.to_ascii_lowercase().ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME)
-    }
+        )
+        .is_ok()
+    };
+    ok.then(|| String::from_utf16_lossy(&buffer[..size as usize]).to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+fn process_is_singbox(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Ok(raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let handle = OwnedHandle(raw);
+    query_image_lower(handle.0)
+        .is_some_and(|path| path.ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME))
 }
 
 /// Enables `SeDebugPrivilege` on the helper's token once so an elevated
 /// Administrator `stop` can terminate a `sing-box.exe` started at boot by `SYSTEM`.
 #[cfg(windows)]
-fn enable_debug_privilege() {
+fn enable_debug_privilege(dir: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Foundation::{GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID};
         use windows::Win32::Security::{
             AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
             SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
@@ -547,16 +615,16 @@ fn enable_debug_privilege() {
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         unsafe {
-            let mut token = HANDLE::default();
-            if OpenProcessToken(
+            let mut raw_token = HANDLE::default();
+            if let Err(error) = OpenProcessToken(
                 GetCurrentProcess(),
                 TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut token,
-            )
-            .is_err()
-            {
+                &mut raw_token,
+            ) {
+                helper_log_in(dir, &format!("debug-priv: OpenProcessToken failed: {error}"));
                 return;
             }
+            let token = OwnedHandle(raw_token);
             let mut luid = LUID::default();
             if LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).is_ok() {
                 let tp = TOKEN_PRIVILEGES {
@@ -566,15 +634,29 @@ fn enable_debug_privilege() {
                         Attributes: SE_PRIVILEGE_ENABLED,
                     }],
                 };
-                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+                match AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None) {
+                    Ok(()) => {
+                        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                            helper_log_in(
+                                dir,
+                                "debug-priv: SeDebugPrivilege not assigned to helper token",
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        helper_log_in(
+                            dir,
+                            &format!("debug-priv: AdjustTokenPrivileges failed: {error}"),
+                        );
+                    }
+                }
             }
-            let _ = CloseHandle(token);
         }
     });
 }
 
 #[cfg(not(windows))]
-fn enable_debug_privilege() {}
+fn enable_debug_privilege(_dir: &Path) {}
 
 #[derive(Default)]
 struct AdapterSnapshot {
@@ -728,23 +810,98 @@ fn has_ipv4_default_route() -> bool {
     false
 }
 
-/// Kills `pid`; an error says why it is still running (or never was).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminateOutcome {
+    Terminated,
+    AlreadyExited,
+    AlreadyExiting,
+    ImageMismatch,
+}
+
+/// Verifies `pid`'s executable image and terminates it through ONE handle
+/// (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE`),
+/// closing the PID-reuse window and ensuring `WaitForSingleObject` actually waits.
 #[cfg(windows)]
-fn terminate(pid: u32) -> Result<(), String> {
-    use windows::Win32::Foundation::CloseHandle;
+fn terminate_matching_process<F>(pid: u32, matches_image: F) -> Result<TerminateOutcome, String>
+where
+    F: FnOnce(&str) -> bool,
+{
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE,
+        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
-    enable_debug_privilege();
+    const STILL_ACTIVE_CODE: u32 = 259;
+
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-            .map_err(|error| format!("OpenProcess: {error}"))?;
-        let killed = TerminateProcess(handle, 0).map_err(|error| format!("TerminateProcess: {error}"));
-        // Bounded wait: the caller (elevated task) must not linger, and the
-        // app side re-verifies through the port/TUN checks anyway.
-        let _ = WaitForSingleObject(handle, 2000);
-        let _ = CloseHandle(handle);
-        killed
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let handle = match OpenProcess(access, false, pid) {
+            Ok(raw) => OwnedHandle(raw),
+            Err(open_err) => {
+                // Only surface an error if the PID actually belongs to a still-live
+                // matching image (non-matching system processes are expected to deny access).
+                let Ok(q_raw) = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    false,
+                    pid,
+                ) else {
+                    return Ok(TerminateOutcome::ImageMismatch);
+                };
+                let q_handle = OwnedHandle(q_raw);
+                let Some(path) = query_image_lower(q_handle.0) else {
+                    return Ok(TerminateOutcome::ImageMismatch);
+                };
+                if !matches_image(&path) {
+                    return Ok(TerminateOutcome::ImageMismatch);
+                }
+                let mut exit_code = STILL_ACTIVE_CODE;
+                let exited = WaitForSingleObject(q_handle.0, 0) == WAIT_OBJECT_0
+                    || (GetExitCodeProcess(q_handle.0, &mut exit_code).is_ok()
+                        && exit_code != STILL_ACTIVE_CODE);
+                if exited {
+                    return Ok(TerminateOutcome::AlreadyExited);
+                }
+                return Err(format!("OpenProcess: {open_err}"));
+            }
+        };
+
+        let Some(path) = query_image_lower(handle.0) else {
+            return Ok(TerminateOutcome::ImageMismatch);
+        };
+        if !matches_image(&path) {
+            return Ok(TerminateOutcome::ImageMismatch);
+        }
+
+        let mut exit_code = STILL_ACTIVE_CODE;
+        if WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0
+            || (GetExitCodeProcess(handle.0, &mut exit_code).is_ok()
+                && exit_code != STILL_ACTIVE_CODE)
+        {
+            return Ok(TerminateOutcome::AlreadyExited);
+        }
+
+        match TerminateProcess(handle.0, 0) {
+            Ok(()) => {
+                // Bounded wait: helper must not linger indefinitely; app re-checks TUN/SOCKS.
+                let _ = WaitForSingleObject(handle.0, 2000);
+                Ok(TerminateOutcome::Terminated)
+            }
+            Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // With PROCESS_TERMINATE already granted on `handle`, Windows returns
+                // ERROR_ACCESS_DENIED (from STATUS_PROCESS_IS_TERMINATING) while a
+                // previously killed process is finishing kernel IRP teardown (e.g. Wintun).
+                let _ = WaitForSingleObject(handle.0, 500);
+                Ok(TerminateOutcome::AlreadyExiting)
+            }
+            Err(error) => Err(format!("TerminateProcess: {error}")),
+        }
     }
+}
+
+#[cfg(not(windows))]
+fn terminate_matching_process<F>(_pid: u32, _matches_image: F) -> Result<TerminateOutcome, String>
+where
+    F: FnOnce(&str) -> bool,
+{
+    Ok(TerminateOutcome::ImageMismatch)
 }

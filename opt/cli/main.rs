@@ -1534,20 +1534,9 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     // placeholder so the installer packs the new CLI, not our running copy.
     held_exe.release_for_new_build();
     let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let dll_src = root.join("opt/libmpv/libmpv-2.dll");
     let release_dir = root.join("target/release");
     let _ = std::fs::create_dir_all(&release_dir);
-    if dll_src.exists() {
-        // A big DLL is often held for a moment by a scanner, so an unchanged copy stays.
-        let dll_dst = release_dir.join("libmpv-2.dll");
-        let unchanged = matches!((sha256_of(&dll_dst), sha256_of(&dll_src)), (Ok(a), Ok(b)) if a == b);
-        if !unchanged {
-            std::fs::copy(&dll_src, &dll_dst)
-                .map_err(|e| format!("cannot copy {}: {e}", dll_src.display()))?;
-        }
-    } else if !release_dir.join("libmpv-2.dll").exists() {
-        return Err(format!("{} is missing and target/release has no copy", dll_src.display()));
-    }
+    let _ = std::fs::remove_file(release_dir.join("libmpv-2.dll"));
     let ort_src = root.join("opt/onnxruntime/onnxruntime.dll");
     if ort_src.exists() {
         let ort_dst = release_dir.join("onnxruntime.dll");
@@ -1767,7 +1756,7 @@ fn run_installer_and_verify(
         "udtk.exe",
         "vpn-helper.exe",
         "unidtk-desktop.exe",
-        "libmpv-2.dll",
+        unidtk_api::paths::TG_WORKER_EXE_NAME,
         "onnxruntime.dll",
         "wintun.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
@@ -2169,14 +2158,19 @@ fn build_prewarm_file_list(
         }
     }
 
-    // Warm Telegram/OpenSSL DLLs after the hot desktop/DX12/VPN critical path and
-    // before the lazily opened log database so TDLib init hits warm OS pages.
-    for dll in ["tdjson.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll"] {
-        files.push(install.join(dll));
-    }
-
-    // Defer the log database to the very end: it is opened lazily after desktop reveal.
+    // Defer the log database until after the desktop/DX12/VPN critical path.
     files.push(data_dir.join("unidtk_logs.redb"));
+
+    // Warm the lazy on-demand Telegram worker and its TDLib/OpenSSL DLLs last:
+    // TDLib stays unloaded at boot until the user opens Telegram.
+    for file in [
+        unidtk_api::paths::TG_WORKER_EXE_NAME,
+        "tdjson.dll",
+        "libcrypto-3-x64.dll",
+        "libssl-3-x64.dll",
+    ] {
+        files.push(install.join(file));
+    }
     files
 }
 
@@ -4767,12 +4761,22 @@ mod tests {
         assert_eq!(names[6], "dxgi.dll");
         assert_eq!(names[10], "D3DSCache.dll");
         assert_eq!(names[11], "igd12umd64.dll");
+        let logs_pos = names.iter().position(|n| n == "unidtk_logs.redb").unwrap();
+        let worker_pos = names
+            .iter()
+            .position(|n| n == unidtk_api::paths::TG_WORKER_EXE_NAME)
+            .unwrap();
         let tdjson_pos = names.iter().position(|n| n == "tdjson.dll").unwrap();
         let crypto_pos = names.iter().position(|n| n == "libcrypto-3-x64.dll").unwrap();
         let ssl_pos = names.iter().position(|n| n == "libssl-3-x64.dll").unwrap();
-        let logs_pos = names.iter().position(|n| n == "unidtk_logs.redb").unwrap();
-        assert!(tdjson_pos > 11 && crypto_pos > tdjson_pos && ssl_pos > crypto_pos && logs_pos > ssl_pos);
-        assert_eq!(names.last().map(String::as_str), Some("unidtk_logs.redb"));
+        assert!(
+            logs_pos > 11
+                && worker_pos > logs_pos
+                && tdjson_pos > worker_pos
+                && crypto_pos > tdjson_pos
+                && ssl_pos > crypto_pos
+        );
+        assert_eq!(names.last().map(String::as_str), Some("libssl-3-x64.dll"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -40,6 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub type Rect = RECT;
 pub type Hrgn = HRGN;
 
+/// WinEvent fired when switching between desktops (Lock screen / Win+L, UAC, virtual desktop switch).
+pub const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopAccess {
     Same,
@@ -71,6 +74,9 @@ pub fn should_process_win_event(
     style: Option<u32>,
     is_root: bool,
 ) -> bool {
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        return true;
+    }
     if object != OBJID_WINDOW || child != CHILDID_SELF as i32 {
         return false;
     }
@@ -323,6 +329,7 @@ fn run() {
     };
     let _hooks = [
         hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        hook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
         hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND),
         hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
         hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -353,6 +360,10 @@ impl From<ProbeFound> for Found {
 /// child control destroys (e.g. browser/UI child HWNDs) are ignored so background apps cannot wake
 /// the tracker needlessly.
 unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        pass_event(PassEvent::Moved);
+        return;
+    }
     if hwnd.is_null() { return; }
     // SAFETY: GetWindowLongW and GetAncestor tolerate stale or cross-process handles.
     let style = (event == EVENT_OBJECT_DESTROY).then(|| {
@@ -606,5 +617,16 @@ fn cloaked(hwnd: HWND) -> Option<u32> {
 
 fn taskbar(hwnd: HWND) -> bool {
     window_class(hwnd).as_deref() == Some("Shell_TrayWnd")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_switch_event_is_accepted_even_without_root_hwnd() {
+        assert!(should_process_win_event(EVENT_SYSTEM_DESKTOPSWITCH, 0, 0, None, false));
+        assert!(!should_process_win_event(EVENT_SYSTEM_FOREGROUND, 0, 0, None, false));
+    }
 }
 

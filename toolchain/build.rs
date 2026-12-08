@@ -26,9 +26,9 @@ fn module_icon_path(mod_dir: &Path) -> Option<PathBuf> {
 
 fn copy_native_binaries(target_dir: &Path) {
     let _ = std::fs::remove_file(target_dir.join("DirectML.dll"));
+    let _ = std::fs::remove_file(target_dir.join("libmpv-2.dll"));
     let opt_dirs = [
         Path::new("../opt/tdlib-native/win32-x64"),
-        Path::new("../opt/libmpv"),
         Path::new("../opt/onnxruntime"),
         Path::new("../opt/singbox"),
         Path::new("../opt/byedpi"),
@@ -292,7 +292,6 @@ fn main() {
     embed_dotenv();
     embed_windows_manifest();
     println!("cargo:rerun-if-changed=../opt/tdlib-native/win32-x64");
-    println!("cargo:rerun-if-changed=../opt/libmpv");
     println!("cargo:rerun-if-changed=../opt/onnxruntime");
     println!("cargo:rerun-if-changed=../opt/singbox");
     println!("cargo:rerun-if-changed=../opt/byedpi");

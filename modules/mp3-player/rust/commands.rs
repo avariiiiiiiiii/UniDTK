@@ -28,9 +28,6 @@ pub struct AppState {
     audio: Arc<Mutex<Option<crate::audio::AudioState>>>,
 }
 
-/// mpv IPC pipe of the wallpaper shell: the name belongs to the module; the kernel does not know it.
-const MPV_PIPE: &str = r"\\.\pipe\mpv-wallpaper";
-
 impl AppState {
     /// Build the full state graph (config → library → player/sync/spectrum) from
     /// the context the kernel hands over. The library lives in the module's own
@@ -67,8 +64,7 @@ impl AppState {
         unidtk_api::log(format!(
             "mp3-player: library ready ({tracks} tracks / {playlists} playlists)"
         ));
-        let player =
-            PlayerManager::with_pipe_name(config.clone(), db.clone(), MPV_PIPE.to_string());
+        let player = PlayerManager::new(config.clone(), db.clone());
         // Crossfade is an AI DJ submodule setting: apply the saved value.
         let crossfade = config.get().ai_dj_crossfade_seconds;
         if let Err(error) = player.set_crossfade_duration(crossfade) {
@@ -283,16 +279,6 @@ unidtk_api::module_commands! {
 }
 
 pub static MP3_PLAYER_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
-    unidtk_api::manifest::ModuleDependency {
-        id: "libmpv",
-        description: "libmpv media playback engine DLL",
-        severity: unidtk_api::manifest::DependencySeverity::Mandatory,
-        kind: unidtk_api::manifest::DependencyKind::DynamicLibrary {
-            file_name: "libmpv-2.dll",
-            companions: &[],
-            min_bytes: 10_000_000,
-        },
-    },
     unidtk_api::manifest::ModuleDependency {
         id: "onnxruntime",
         description: "ONNX Runtime CPU DLL (loaded lazily by AI DJ)",

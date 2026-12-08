@@ -24,6 +24,10 @@ path = "../modules/vpn/helper/main.rs"
 name = "unidtk-desktop"
 path = "../core/desktop/main.rs"
 
+[[bin]]
+name = "unidtk-tg-worker"
+path = "../modules/telegram/worker/main.rs"
+
 [build-dependencies]
 serde_json = "1"
 

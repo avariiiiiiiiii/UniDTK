@@ -216,21 +216,27 @@ impl<S: 'static> Host<S> {
         let answered = quiet && ((!stale_before && self.rt.needs_commit()) || self.rt.has_pending_input());
         if quiet { self.clipboard.flush(&mut self.rt); }
         let (changed, quiet) = (changed || answered, quiet && !answered);
-        if !quiet && let Some(w) = &mut self.win {
+        let launcher = self.launcher();
+        let visible = self.life.shown();
+        let suppressed_cover = self.win.as_ref().is_some_and(|w| (!launcher && self.effective_covered()) || w.minimized());
+        let committed = self.rt.has_committed();
+        if !quiet && !(suppressed_cover && committed) && let Some(w) = &mut self.win {
             w.note_activity(Instant::now());
         }
         // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,
-        // paced (`refresh_hidden`). A covered or minimised one runs them without asking for a
-        // frame it wouldn't draw.
-        let launcher = self.launcher();
-        let visible = self.life.shown();
+        // paced (`refresh_hidden`). A covered or minimised one keeps Rust state updated without
+        // requesting frames or resetting idle cooldowns once its initial tree has committed.
         let framed = match self.win.as_ref().filter(|_| drain_frame(launcher, visible, shown, changed, quiet)) {
             None => false,
             Some(_) if launcher && !visible => self.refresh_hidden(),
-            Some(w) if (!launcher && self.effective_covered()) || w.minimized() => {
-                self.covered_frame();
-                self.shell(event_loop);
-                true
+            Some(_) if suppressed_cover => {
+                if !committed {
+                    self.covered_frame();
+                    self.shell(event_loop);
+                    true
+                } else {
+                    false
+                }
             }
             Some(w) => { w.request_redraw(); true }
         };

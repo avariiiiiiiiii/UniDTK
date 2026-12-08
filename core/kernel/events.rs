@@ -196,10 +196,44 @@ pub fn subscribe(sender: crossbeam_channel::Sender<Frame>) -> u64 {
     id
 }
 
+fn recompute_topic_interest(event: &str) {
+    let active = broker()
+        .subscribers
+        .lock()
+        .map(|subs| {
+            subs.iter().any(|(_, sink)| match sink {
+                #[cfg(test)]
+                SubscriberSink::Legacy(_) => false,
+                SubscriberSink::Managed(state) => state
+                    .inner
+                    .lock()
+                    .map(|inner| inner.topics.contains(event))
+                    .unwrap_or(false),
+            })
+        })
+        .unwrap_or(false);
+    unidtk_api::notify_topic_interest(event, active);
+}
+
 /// Removes a subscriber. Called when its connection ends.
 pub fn unsubscribe(id: u64) {
+    let mut dropped_topics: Vec<String> = Vec::new();
     if let Ok(mut subscribers) = broker().subscribers.lock() {
-        subscribers.retain(|(existing, _)| *existing != id);
+        subscribers.retain(|(existing, sink)| {
+            if *existing == id {
+                if let SubscriberSink::Managed(state) = sink {
+                    if let Ok(inner) = state.inner.lock() {
+                        dropped_topics.extend(inner.topics.iter().cloned());
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for topic in dropped_topics {
+        recompute_topic_interest(&topic);
     }
 }
 
@@ -262,34 +296,44 @@ impl Subscription {
     /// Atomically subscribes `event` under the rings lock so catchup and live fan-out
     /// have zero gap or reordering window across concurrent `publish` calls.
     pub fn subscribe_topic(&self, event: &str, since: Option<u64>) -> SubscribeInit {
-        let Ok(rings) = broker().rings.lock() else {
-            return match since {
-                None => SubscribeInit::Snapshot(None),
-                Some(c) => SubscribeInit::Gap { since: c },
+        let init = {
+            let Ok(rings) = broker().rings.lock() else {
+                return match since {
+                    None => SubscribeInit::Snapshot(None),
+                    Some(c) => SubscribeInit::Gap { since: c },
+                };
             };
-        };
-        let init = match since {
-            None => SubscribeInit::Snapshot(rings.get(event).and_then(|ring| ring.back().cloned())),
-            Some(c) => match replay_from_rings(&rings, event, c) {
-                Some(frames) => SubscribeInit::Replay(frames),
-                None => SubscribeInit::Gap { since: c },
-            },
-        };
-        if let Ok(mut inner) = self.state.inner.lock() {
-            inner.topics.insert(event.to_string());
-            if let Some(newest) = rings.get(event).and_then(|r| r.back()).map(|f| f.seq) {
-                inner.last_seq_by_event.insert(event.to_string(), newest);
+            let init = match since {
+                None => SubscribeInit::Snapshot(rings.get(event).and_then(|ring| ring.back().cloned())),
+                Some(c) => match replay_from_rings(&rings, event, c) {
+                    Some(frames) => SubscribeInit::Replay(frames),
+                    None => SubscribeInit::Gap { since: c },
+                },
+            };
+            if let Ok(mut inner) = self.state.inner.lock() {
+                inner.topics.insert(event.to_string());
+                if let Some(newest) = rings.get(event).and_then(|r| r.back()).map(|f| f.seq) {
+                    inner.last_seq_by_event.insert(event.to_string(), newest);
+                }
             }
-        }
+            init
+        };
+        recompute_topic_interest(event);
         init
     }
 
     pub fn unsubscribe_topic(&self, event: &str) {
-        if let Ok(mut inner) = self.state.inner.lock() {
-            inner.topics.remove(event);
+        let removed = if let Ok(mut inner) = self.state.inner.lock() {
+            let r = inner.topics.remove(event);
             inner.stream_frames.retain(|f| f.event != event);
             inner.state_frames.retain(|f| f.event != event);
             inner.gaps.retain(|(ev, _)| ev != event);
+            r
+        } else {
+            false
+        };
+        if removed {
+            recompute_topic_interest(event);
         }
     }
 

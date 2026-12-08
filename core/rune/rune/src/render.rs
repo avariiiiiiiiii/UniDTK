@@ -800,14 +800,17 @@ pub struct Renderer {
     bind_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     atlas: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
     /// Which uber shader draws (`variant::Uber`), with the outline store's texture under Windfoil.
     uber: variant::Uber,
+    outline_view: Option<wgpu::TextureView>,
     /// Windfoil's subpixel pipeline for the window (`variant::Lcd`), and whether this frame's
     /// text draws subpixel masks.
     lcd: variant::Lcd,
     lcd_frame: bool,
     /// The 1×1 image the base bind group holds until the first image page.
     stand_in: wgpu::Texture,
+    stand_in_view: wgpu::TextureView,
     /// Secondary glyph atlas pages (`1..`).
     atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     /// Stable image pages; the initial bind group uses a 1×1 stand-in.

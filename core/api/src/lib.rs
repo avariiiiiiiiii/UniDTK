@@ -196,6 +196,7 @@ pub fn log(message: impl AsRef<str>) {
 
 type EmitFn = dyn Fn(&str, Value) + Send + Sync;
 type Handler = Arc<dyn Fn(Value) + Send + Sync>;
+type InterestHandler = Arc<dyn Fn(bool) + Send + Sync>;
 
 static EMITTER: OnceLock<Box<EmitFn>> = OnceLock::new();
 static BUS: OnceLock<Mutex<Bus>> = OnceLock::new();
@@ -204,6 +205,10 @@ static BUS: OnceLock<Mutex<Bus>> = OnceLock::new();
 struct Bus {
     /// Subscribers keyed by event name.
     handlers: HashMap<String, Vec<Handler>>,
+    /// External UI/WS topic-interest listeners keyed by event name (r[modules.contract-only]).
+    interest_handlers: HashMap<String, Vec<InterestHandler>>,
+    /// Latest known "has >= 1 external subscriber" state per topic.
+    topic_active: HashMap<String, bool>,
     /// The last published value of each event.
     ///
     /// Needed so a module can learn the state without calling back into
@@ -217,6 +222,57 @@ fn bus() -> &'static Mutex<Bus> {
 }
 
 static EMIT_ORDER: Mutex<()> = Mutex::new(());
+
+/// Notify modules whether `event` currently has at least one external UI subscriber.
+/// Runs handlers outside the bus lock and only fires when the boolean state changes.
+pub fn notify_topic_interest(event: &str, has_subscribers: bool) {
+    let handlers = match bus().lock() {
+        Ok(mut b) => {
+            if b.topic_active.get(event).copied() == Some(has_subscribers) {
+                return;
+            }
+            b.topic_active.insert(event.to_string(), has_subscribers);
+            b.interest_handlers.get(event).cloned().unwrap_or_default()
+        }
+        Err(_) => return,
+    };
+    for handler in handlers {
+        handler(has_subscribers);
+    }
+}
+
+/// Register a callback invoked whenever external subscriber presence for `event`
+/// toggles between `0` and `>= 1`. Immediately receives the latest known state if any.
+pub fn on_topic_interest(
+    event: impl Into<String>,
+    handler: impl Fn(bool) + Send + Sync + 'static,
+) {
+    let event = event.into();
+    let handler: InterestHandler = Arc::new(handler);
+    let initial = match bus().lock() {
+        Ok(mut b) => {
+            let current = b.topic_active.get(&event).copied();
+            b.interest_handlers
+                .entry(event)
+                .or_default()
+                .push(Arc::clone(&handler));
+            current
+        }
+        Err(_) => None,
+    };
+    if let Some(active) = initial {
+        handler(active);
+    }
+}
+
+/// Latest reported external-subscriber presence for `event` (`false` if none yet).
+pub fn topic_has_subscribers(event: &str) -> bool {
+    bus()
+        .lock()
+        .ok()
+        .and_then(|b| b.topic_active.get(event).copied())
+        .unwrap_or(false)
+}
 
 /// Install the event transport (Tauri emit). Called only by the core.
 pub fn set_emitter(f: impl Fn(&str, Value) + Send + Sync + 'static) {

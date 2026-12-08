@@ -170,7 +170,7 @@ impl RedbStoreFactory {
     }
 
     fn handle(&self, path: &Path) -> Result<Arc<Database>, String> {
-        const MODULE_STORE_CACHE_BYTES: usize = 2 * 1024 * 1024;
+        const MODULE_STORE_CACHE_BYTES: usize = 512 * 1024;
         let mut guard = self.handles.lock().map_err(|e| e.to_string())?;
         if let Some(db) = guard.get(path) {
             return Ok(Arc::clone(db));

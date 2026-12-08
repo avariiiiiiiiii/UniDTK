@@ -196,7 +196,7 @@ Enabling the AI DJ (`enable_ai_dj`) loads the module's `AiDj` object from the st
 | Random | `ai_dj_play_random`, a random track from the library. |
 | Sequential | `jump_relative(1)`, the next track in the queue. |
 
-The end of a track is found by the end-of-track monitor described in [the libmpv chapter](mp3-player.md) (Step 7). The `AI DJ` button in the native music widget ([modules/mp3-player/native/lib.rs](../../modules/mp3-player/native/lib.rs)) selects the mode.
+The end of a track is found by the end-of-track monitor described in [the playback engine chapter](mp3-player.md). The `AI DJ` button in the native music widget ([modules/mp3-player/native/lib.rs](../../modules/mp3-player/native/lib.rs)) selects the mode.
 
 A crossfade duration is stored in the player state and clamped to 0 to 10 seconds (`set_crossfade_duration`). No playback code reads it. The research's crossfade at a beat-matched point is not implemented.
 

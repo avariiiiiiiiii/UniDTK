@@ -1,3 +1,6 @@
+mod worker_host;
+pub use worker_host::run_worker_stdio;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
@@ -34,10 +37,11 @@ const CHAT_UPDATE_MAX_HOLD: Duration = Duration::from_millis(450);
 const CHAT_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Maximum time the proxy worker waits for a connecting/auto-connect VPN before spawning ByeDPI.
-const VPN_BYEDPI_GRACE: Duration = Duration::from_secs(4);
+/// Raised from 4 s to 8 s so cold Wintun adoption finishes before spawning `ciadpi.exe` needlessly.
+const VPN_BYEDPI_GRACE: Duration = Duration::from_secs(8);
 
 /// Cap in-memory history per chat (oldest→newest Vec; drop from the front).
-const MAX_CACHED_MESSAGES_PER_CHAT: usize = 1000;
+const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
 
 /// Treat in-flight `downloadFile` entries older than this as stale so a lost
 /// `updateFile` (TDLib error, client restart, etc.) cannot block retries forever.
@@ -615,36 +619,179 @@ fn clear_cached_chats(account_id: &str) {
     }
 }
 
-fn restore_cached_chats(inner: &Arc<Mutex<TelegramInner>>) {
-    let Some(db) = TELEGRAM_DB.get() else { return };
-    let account_id = inner.lock().unwrap().active_account_id.clone();
-    let Ok(Some(bytes)) = db.kv_get(&chat_cache_key(&account_id)) else { return };
-    let Ok(snap) = serde_json::from_slice::<CachedChatsSnapshot>(&bytes) else { return };
+static CACHE_RESTORE_GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+fn cache_restore_gate() -> &'static (Mutex<bool>, Condvar) {
+    CACHE_RESTORE_GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn mark_cache_restored() {
+    let (lock, cvar) = cache_restore_gate();
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *done = true;
+    cvar.notify_all();
+}
+
+fn wait_for_cache_restore(budget: Duration) {
+    let (lock, cvar) = cache_restore_gate();
+    let deadline = Instant::now() + budget;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (next, _) = cvar.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+        done = next;
+    }
+}
+
+/// Inserts cached top-50 chats from `redb` without running `Path::exists()` under `inner.lock()`.
+/// Returns `(account_id, account_epoch, avatar_paths)` so missing local files can be pruned
+/// asynchronously on a background thread without blocking cold startup (`tdlib/` may hold GBs).
+fn restore_cached_chats_core(
+    inner: &Arc<Mutex<TelegramInner>>,
+    replace_existing: bool,
+) -> Option<(String, u64, Vec<(String, String)>)> {
+    let db = TELEGRAM_DB.get()?;
+    let (account_id, account_epoch) = {
+        let g = inner.lock().unwrap();
+        (g.active_account_id.clone(), g.account_epoch)
+    };
+    let Ok(Some(bytes)) = db.kv_get(&chat_cache_key(&account_id)) else {
+        return None;
+    };
+    let Ok(snap) = serde_json::from_slice::<CachedChatsSnapshot>(&bytes) else {
+        return None;
+    };
     if snap.account_id != account_id || snap.chats.is_empty() {
+        return None;
+    }
+    let mut avatar_paths: Vec<(String, String)> = Vec::new();
+    let restored = {
+        let mut g = inner.lock().unwrap();
+        if g.active_account_id != account_id
+            || g.account_epoch != account_epoch
+            || (!replace_existing && !g.chats.is_empty())
+        {
+            return None;
+        }
+        if replace_existing {
+            g.chats.clear();
+            g.cached_only_ids.clear();
+            g.chat_titles_by_id.clear();
+        }
+        let mut count = 0usize;
+        for chat in snap.chats.into_iter().take(CHAT_CACHE_LIMIT) {
+            if let Some(ref p) = chat.photo_path {
+                avatar_paths.push((chat.id.clone(), p.clone()));
+            }
+            if let Ok(id) = chat.id.parse::<i64>() {
+                g.chat_titles_by_id.insert(id, chat.title.clone());
+            }
+            g.cached_only_ids.insert(chat.id.clone());
+            g.chats.insert(chat.id.clone(), chat);
+            count += 1;
+        }
+        if count > 0 {
+            g.chats_cached_account = Some(account_id.clone());
+        }
+        count
+    };
+    if restored > 0 {
+        unidtk_api::log(format!("telegram: restored {restored} cached chat(s) from redb"));
+        Some((account_id, account_epoch, avatar_paths))
+    } else {
+        None
+    }
+}
+
+fn prune_missing_cached_avatars(
+    inner: &Arc<Mutex<TelegramInner>>,
+    account_id: String,
+    account_epoch: u64,
+    avatar_paths: Vec<(String, String)>,
+) {
+    if avatar_paths.is_empty() {
         return;
     }
-    let mut g = inner.lock().unwrap();
-    if g.active_account_id != account_id || !g.chats.is_empty() {
+    // Check filesystem completely OUTSIDE `inner.lock()` (cold NTFS MFT on large tdlib dirs).
+    let missing: Vec<String> = avatar_paths
+        .into_iter()
+        .filter(|(_, p)| !std::path::Path::new(p).exists())
+        .map(|(chat_id, _)| chat_id)
+        .collect();
+    if missing.is_empty() {
         return;
     }
-    let mut restored = 0usize;
-    for mut chat in snap.chats.into_iter().take(CHAT_CACHE_LIMIT) {
-        if let Some(ref p) = chat.photo_path {
-            if !std::path::Path::new(p).exists() {
-                chat.photo_path = None;
+    let mut cleared = 0usize;
+    {
+        let mut g = inner.lock().unwrap();
+        if g.active_account_id != account_id || g.account_epoch != account_epoch {
+            return;
+        }
+        for chat_id in missing {
+            if !g.cached_only_ids.contains(&chat_id) {
+                continue;
+            }
+            if let Some(chat) = g.chats.get_mut(&chat_id) {
+                if chat.photo_path.is_some() {
+                    chat.photo_path = None;
+                    cleared += 1;
+                }
             }
         }
-        if let Ok(id) = chat.id.parse::<i64>() {
-            g.chat_titles_by_id.insert(id, chat.title.clone());
+    }
+    if cleared > 0 {
+        unidtk_api::emit("telegram-chat-update", json!({ "source": "cache-prune" }));
+    }
+}
+
+fn restore_cached_chats(inner: &Arc<Mutex<TelegramInner>>) {
+    if let Some((account_id, epoch, paths)) = restore_cached_chats_core(inner, false) {
+        let inner_bg = Arc::clone(inner);
+        let _ = std::thread::Builder::new()
+            .name("tg-avatar-check".into())
+            .spawn(move || prune_missing_cached_avatars(&inner_bg, account_id, epoch, paths));
+    }
+    mark_cache_restored();
+}
+
+fn restore_cached_chats_async(inner: Arc<Mutex<TelegramInner>>) {
+    let inner_bg = Arc::clone(&inner);
+    if std::thread::Builder::new()
+        .name("tg-cache-restore".into())
+        .spawn(move || {
+            let outcome = restore_cached_chats_core(&inner_bg, false);
+            mark_cache_restored();
+            if let Some((account_id, epoch, paths)) = outcome {
+                unidtk_api::emit("telegram-chat-update", json!({ "source": "cache" }));
+                prune_missing_cached_avatars(&inner_bg, account_id, epoch, paths);
+            }
+        })
+        .is_err()
+    {
+        restore_cached_chats(&inner);
+    }
+}
+
+pub(crate) fn reload_cached_chats_into_host(inner: &Arc<Mutex<TelegramInner>>) {
+    let config = load_config();
+    let active = config.active_account_id.unwrap_or_else(|| "default".into());
+    {
+        let mut g = inner.lock().unwrap();
+        if g.active_account_id != active {
+            g.active_account_id = active;
+            g.account_epoch = g.account_epoch.wrapping_add(1);
         }
-        g.cached_only_ids.insert(chat.id.clone());
-        g.chats.insert(chat.id.clone(), chat);
-        restored += 1;
     }
-    if restored > 0 {
-        g.chats_cached_account = Some(account_id);
-        unidtk_api::log(format!("telegram: restored {restored} cached chat(s) from redb"));
+    if let Some((account_id, epoch, paths)) = restore_cached_chats_core(inner, true) {
+        let inner_bg = Arc::clone(inner);
+        let _ = std::thread::Builder::new()
+            .name("tg-avatar-check".into())
+            .spawn(move || prune_missing_cached_avatars(&inner_bg, account_id, epoch, paths));
     }
+    mark_cache_restored();
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -836,6 +983,25 @@ fn proxy_sync_worker() {
             continue;
         }
         let ensure_res = ensure_managed_proxy();
+        // Re-check live VPN & shutdown state AFTER spawning `ciadpi.exe` outside lock:
+        // if VPN came up in the meantime, tear `ciadpi.exe` down immediately so it never leaks.
+        let latest_vpn = {
+            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            current_vpn_grace(&st)
+        };
+        if SHUTTING_DOWN.load(Ordering::SeqCst)
+            || SUSPENDED.load(Ordering::SeqCst)
+            || latest_vpn.connected
+        {
+            stop_managed_proxy();
+            let mut g = inner.lock().unwrap();
+            g.vpn_connected = latest_vpn.connected;
+            if latest_vpn.connected && g.td.is_some() {
+                unidtk_api::log("telegram: vpn came up during byedpi start → disableProxy");
+                let _ = g.send_disable_proxy();
+            }
+            continue;
+        }
         let mut g = inner.lock().unwrap();
         match ensure_res {
             Ok(()) => {
@@ -966,8 +1132,7 @@ fn is_waiting_user_auth(auth_state: &str) -> bool {
     )
 }
 
-fn configured_tdlib_ready() -> bool {
-    let config = load_config();
+pub(crate) fn is_config_tdlib_ready(config: &TelegramConfig) -> bool {
     let api_id = std::env::var("TELEGRAM_API_ID")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -979,6 +1144,10 @@ fn configured_tdlib_ready() -> bool {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| config.api_hash.clone());
     api_id.is_some() && !api_hash.trim().is_empty()
+}
+
+fn configured_tdlib_ready() -> bool {
+    is_config_tdlib_ready(&load_config())
 }
 
 static TD_PRESTART_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -1049,18 +1218,21 @@ pub fn subscribe_vpn_events() {
     });
 }
 
-impl Default for TelegramRuntime {
-    fn default() -> Self {
-        let inner = Arc::new(Mutex::new(TelegramInner::mock()));
-        // First (only) runtime wins; subsequent defaults are tests/no-ops.
+impl TelegramRuntime {
+    fn from_config(config: &TelegramConfig) -> Self {
+        let inner = Arc::new(Mutex::new(TelegramInner::mock_with_config(config)));
         let _ = TELEGRAM_FOR_VPN.set(Arc::clone(&inner));
-        Self {
-            inner,
-        }
+        Self { inner }
     }
 }
 
-struct TelegramInner {
+impl Default for TelegramRuntime {
+    fn default() -> Self {
+        Self::from_config(&load_config())
+    }
+}
+
+pub(crate) struct TelegramInner {
     mode: String,
     authorized: bool,
     auth_state: String,
@@ -1154,12 +1326,21 @@ struct TelegramInner {
     chats_cache_dirty: bool,
     /// Pending coalesced `telegram-chat-update` signal produced while handling an update.
     pending_chat_emit: bool,
+    /// Monotonic counter bumped on every account switch/add to guard async cache pruning against ABA races.
+    account_epoch: u64,
 }
 
 impl TelegramInner {
+    #[allow(dead_code)]
     fn mock() -> Self {
-        let config = load_config();
-        let active_account_id = config.active_account_id.unwrap_or_else(|| "default".into());
+        Self::mock_with_config(&load_config())
+    }
+
+    fn mock_with_config(config: &TelegramConfig) -> Self {
+        let active_account_id = config
+            .active_account_id
+            .clone()
+            .unwrap_or_else(|| "default".into());
         Self {
             mode: "mock".into(),
             authorized: false,
@@ -1207,6 +1388,7 @@ impl TelegramInner {
             cached_only_ids: HashSet::new(),
             chats_cache_dirty: false,
             pending_chat_emit: false,
+            account_epoch: 0,
         }
     }
 
@@ -1953,6 +2135,28 @@ impl TelegramInner {
                         unidtk_api::log(format!(
                             "telegram: proxy enabled id={id} {key} (is_enabled={is_enabled})"
                         ));
+                        // If a queued managed `byedpi` addProxy completed after VPN came up,
+                        // immediately disable it so TDLib routes via TUN (never override a
+                        // user's manual `socks5`/`http` proxy!).
+                        let managed_key = proxy_endpoint_key(
+                            "socks5",
+                            "",
+                            "127.0.0.1",
+                            MANAGED_PROXY_PORT,
+                        );
+                        let is_managed_byedpi = key == managed_key
+                            || normalize_proxy_type(load_config().proxy_type.as_deref()) == "byedpi";
+                        if is_enabled
+                            && is_managed_byedpi
+                            && (self.vpn_connected || vpn_connected_from_contract())
+                        {
+                            self.vpn_connected = true;
+                            stop_managed_proxy();
+                            unidtk_api::log(
+                                "telegram: stale managed byedpi addProxy arrived after VPN up → disableProxy",
+                            );
+                            let _ = self.send_disable_proxy();
+                        }
                     } else {
                         unidtk_api::log("telegram: addProxy reply without a usable proxy record");
                     }
@@ -2644,7 +2848,7 @@ impl TelegramInner {
             }
             return;
         }
-        self.downloading_files.remove(&fid);
+        let was_requested = self.downloading_files.remove(&fid).is_some();
         let path = local
             .and_then(|l| l.get("path"))
             .and_then(Value::as_str)
@@ -2659,7 +2863,7 @@ impl TelegramInner {
         }
         let local_path = path.unwrap();
         let mut chat_matches = 0usize;
-        for chat in self.chats.values_mut() {
+        for chat in self.chats.values_mut().chain(self.archived_chats.values_mut()) {
             if chat.photo_file_id == Some(fid) && chat.photo_path.is_none() {
                 chat.photo_path = Some(local_path.clone());
                 chat_matches += 1;
@@ -2669,6 +2873,7 @@ impl TelegramInner {
         // with a dedicated event (telegram-chat-update only refreshes the chat
         // list, so placeholders would otherwise stay stuck).
         let mut attachment_updates: Vec<(String, String, Option<i64>)> = Vec::new();
+        let mut thumb_matches = 0usize;
         if let Some((chat_id, message_id, thread_id)) = self.attachment_file_owners.remove(&fid) {
             let cache_key = cache_key_for(&chat_id, thread_id);
             if let Some(messages) = self.messages.get_mut(&cache_key) {
@@ -2686,6 +2891,10 @@ impl TelegramInner {
                     msg.attachment_local_path = Some(local_path.clone());
                     let (chat_id, thread_id) = split_message_cache_key(cache_key);
                     attachment_updates.push((chat_id.to_string(), msg.id.clone(), thread_id));
+                }
+                if msg.thumbnail_file_id == Some(fid) && msg.thumbnail_local_path.is_none() {
+                    msg.thumbnail_local_path = Some(local_path.clone());
+                    thumb_matches += 1;
                 }
             }
         }
@@ -2718,7 +2927,12 @@ impl TelegramInner {
                 custom_emoji_matches += 1;
             }
         }
-        if chat_matches == 0 && attachment_count == 0 && custom_emoji_matches == 0 {
+        if was_requested
+            && chat_matches == 0
+            && attachment_count == 0
+            && thumb_matches == 0
+            && custom_emoji_matches == 0
+        {
             unidtk_api::log(format!(
                 "telegram file: file={fid} completed but matched no pending chat, attachment, or emoji"
             ));
@@ -3188,7 +3402,8 @@ unidtk_api::module_commands! {
         write(long) "telegram_restart" "Restart the client" |this| Ok(restart(&this.rt()?));
         write(long) "telegram_save_config" "Save Telegram settings" |this, config: TelegramConfig| save_config(&this.rt()?, config);
         write(long) "telegram_logout" "Sign out" |this| logout(&this.rt()?);
-        write(long) "telegram_download_file" "Download a file and return its path" |this, file_id: i32| download_file(&this.rt()?, file_id);
+        write(long, parallel) "telegram_download_file" "Download a file and return its path" |this, file_id: i32| download_file(&this.rt()?, file_id);
+        write "telegram_set_ui_open" "Notify Telegram whether its panel is open (lazy worker lifecycle)" |this, open: bool| { this.set_ui_open(open); Ok(()) };
         write(long) "telegram_edit_message" "Edit a message" |this, request: TelegramEditMessageRequest| edit_message(&this.rt()?, request);
         write(long) "telegram_delete_messages" "Delete messages" |this, request: TelegramDeleteMessagesRequest| delete_messages(&this.rt()?, request);
         write(long) "telegram_set_reaction" "Set or remove a reaction" |this, request: TelegramReactionRequest| set_reaction(&this.rt()?, request);
@@ -5259,6 +5474,7 @@ pub fn switch_account(
     {
         let mut inner = runtime.inner.lock().unwrap();
         inner.active_account_id = account_id;
+        inner.account_epoch = inner.account_epoch.wrapping_add(1);
         inner.my_user_id = None;
         inner.last_td_load_failure = None;
         inner.chats.clear();
@@ -5323,6 +5539,7 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
     {
         let mut inner = runtime.inner.lock().unwrap();
         inner.active_account_id = new_id;
+        inner.account_epoch = inner.account_epoch.wrapping_add(1);
         inner.my_user_id = None;
         inner.last_td_load_failure = None;
         inner.chats.clear();
@@ -6487,7 +6704,7 @@ fn save_raw_config(config: &TelegramConfig) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
-fn load_config() -> TelegramConfig {
+pub(crate) fn load_config() -> TelegramConfig {
     if let Some(db) = TELEGRAM_DB.get() {
         if let Ok(Some(bytes)) = db.kv_get("config") {
             if let Ok(config) = serde_json::from_slice::<TelegramConfig>(&bytes) {
@@ -6693,12 +6910,18 @@ static DECLARED: OnceLock<Arc<dyn ModuleSettings>> = OnceLock::new();
 
 pub struct TelegramModule {
     runtime: std::sync::Mutex<Option<TelegramRuntime>>,
+    #[cfg(windows)]
+    worker: std::sync::Mutex<Option<Arc<worker_host::WorkerHost>>>,
+    diagnostic: AtomicBool,
 }
 
 impl TelegramModule {
     pub fn new() -> Self {
         Self {
             runtime: std::sync::Mutex::new(None),
+            #[cfg(windows)]
+            worker: std::sync::Mutex::new(None),
+            diagnostic: AtomicBool::new(false),
         }
     }
 
@@ -6708,6 +6931,35 @@ impl TelegramModule {
             .expect("telegram module lock")
             .clone()
             .ok_or_else(|| "telegram is not ready".to_string())
+    }
+
+    #[cfg(windows)]
+    fn worker_host(&self) -> Option<Arc<worker_host::WorkerHost>> {
+        self.worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_ui_open(&self, open: bool) {
+        #[cfg(windows)]
+        if let Some(host) = self.worker_host() {
+            host.set_ui_open(open, configured_tdlib_ready());
+        }
+        #[cfg(not(windows))]
+        let _ = open;
+    }
+
+    fn cached_chats_snapshot(&self) -> Vec<TelegramChat> {
+        wait_for_cache_restore(Duration::from_secs(2));
+        let Ok(rt) = self.rt() else {
+            return Vec::new();
+        };
+        let g = rt.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.chats.is_empty() {
+            return Vec::new();
+        }
+        sorted_chats(g.chats.values().cloned().collect())
     }
 }
 
@@ -6967,28 +7219,76 @@ impl unidtk_api::Module for TelegramModule {
 
     fn init(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
         if ctx.is_diagnostic() {
+            self.diagnostic.store(true, Ordering::Release);
             // In diagnostics mode, check the config from the database without starting the C++ TDLib
             let _cfg = load_config_from_db(&*ctx.db());
             return Ok(());
         }
 
         let _ = TELEGRAM_DB.set(ctx.db());
+        // Read config ONCE for migration, runtime init, and readiness check.
+        let config = load_config();
         // Before the switched-off gate, so a disabled module's setting moves too.
         match ctx.settings() {
             Ok(declared) => {
-                migrate_settings(declared.as_ref());
+                migrate_settings(declared.as_ref(), &config);
                 let _ = DECLARED.set(declared);
             }
             Err(error) => unidtk_api::log(format!("telegram: {error}")),
         }
-        let runtime = TelegramRuntime::default();
+        let runtime = TelegramRuntime::from_config(&config);
+        let ready = is_config_tdlib_ready(&config);
         if !ctx.enabled() {
+            mark_cache_restored();
             unidtk_api::log("telegram: disabled — TDLib runtime kept inert, vpn events not subscribed");
         } else {
-            subscribe_vpn_events();
-            restore_cached_chats(&runtime.inner);
-            if configured_tdlib_ready() {
-                prestart_tdlib_async(Arc::clone(&runtime.inner));
+            #[cfg(windows)]
+            let lazy_exe = (!worker_host::IN_WORKER_PROCESS.load(Ordering::Acquire))
+                .then(worker_host::resolve_worker_exe)
+                .flatten();
+            #[cfg(not(windows))]
+            let lazy_exe: Option<std::path::PathBuf> = None;
+
+            #[cfg(windows)]
+            if let Some(worker_exe) = lazy_exe {
+                {
+                    let mut g = runtime.inner.lock().unwrap();
+                    let phase = if ready { "sleeping" } else { "mock" };
+                    g.mode = if ready { "lazy" } else { "mock" }.into();
+                    g.auth_state = phase.into();
+                    g.connection_state = phase.into();
+                }
+                let host = worker_host::WorkerHost::new(
+                    worker_exe,
+                    ctx.db(),
+                    Arc::clone(&runtime.inner),
+                );
+                let host_vpn = Arc::downgrade(&host);
+                unidtk_api::subscribe("vpn", move |payload| {
+                    if let Some(h) = host_vpn.upgrade() {
+                        h.forward_vpn(payload);
+                    }
+                });
+                *self.worker.lock().expect("telegram worker lock") = Some(host);
+                restore_cached_chats_async(Arc::clone(&runtime.inner));
+                unidtk_api::log(
+                    "telegram: lazy out-of-process worker armed (tdjson deferred until panel opens)",
+                );
+            } else {
+                subscribe_vpn_events();
+                restore_cached_chats_async(Arc::clone(&runtime.inner));
+                if ready {
+                    prestart_tdlib_async(Arc::clone(&runtime.inner));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = lazy_exe;
+                subscribe_vpn_events();
+                restore_cached_chats_async(Arc::clone(&runtime.inner));
+                if ready {
+                    prestart_tdlib_async(Arc::clone(&runtime.inner));
+                }
             }
         }
         *self.runtime.lock().expect("telegram module lock") = Some(runtime);
@@ -6996,16 +7296,41 @@ impl unidtk_api::Module for TelegramModule {
     }
 
     fn begin_shutdown(&self) {
+        if self.diagnostic.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(host) = self.worker_host() {
+            host.shutdown(Duration::from_millis(600));
+            return;
+        }
         begin_shutdown();
     }
 
-    fn shutdown(&self, _budget: std::time::Duration) -> Result<(), String> {
+    fn shutdown(&self, budget: std::time::Duration) -> Result<(), String> {
+        if self.diagnostic.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(host) = self.worker_host() {
+            host.shutdown(budget);
+            return Ok(());
+        }
+        let _ = budget;
         begin_shutdown();
         Ok(())
     }
 
     fn suspend(&self) -> Result<(), String> {
+        if self.diagnostic.load(Ordering::Acquire) {
+            return Ok(());
+        }
         SUSPENDED.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(host) = self.worker_host() {
+            host.stop_graceful(Duration::from_secs(2));
+            return Ok(());
+        }
         stop_managed_proxy();
         if let Some(inner) = TELEGRAM_FOR_VPN.get() {
             shutdown_client(inner);
@@ -7013,9 +7338,13 @@ impl unidtk_api::Module for TelegramModule {
         Ok(())
     }
 
-    /// The runtime stays with the module; pre-starts TDLib again in the background when enabled.
+    /// The runtime stays with the module; in lazy worker mode TDLib remains unloaded until opened.
     fn resume(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
         SUSPENDED.store(false, Ordering::SeqCst);
+        #[cfg(windows)]
+        if self.worker_host().is_some() {
+            return Ok(());
+        }
         subscribe_vpn_events();
         if ctx.enabled() && configured_tdlib_ready() {
             if let Ok(rt) = self.rt() {
@@ -7030,6 +7359,62 @@ impl unidtk_api::Module for TelegramModule {
     }
 
     fn dispatch(&self, cmd: &str, args: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+        #[cfg(windows)]
+        if let Some(host) = self.worker_host() {
+            if !Self::COMMANDS.iter().any(|spec| spec.name == cmd) {
+                return None;
+            }
+            return match cmd {
+                "telegram_set_ui_open" | "telegram_get_config" | "telegram_list_accounts" => {
+                    self.dispatch_command(cmd, args)
+                }
+                "telegram_status" => {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(5)) {
+                        Some(Ok(val))
+                    } else {
+                        Some(serde_json::to_value(host.local_status(None)).map_err(|e| e.to_string()))
+                    }
+                }
+                "telegram_chats" => {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12)) {
+                        Some(Ok(val))
+                    } else {
+                        Some(
+                            serde_json::to_value(self.cached_chats_snapshot())
+                                .map_err(|e| e.to_string()),
+                        )
+                    }
+                }
+                "telegram_chats_archive" => {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12)) {
+                        Some(Ok(val))
+                    } else {
+                        Some(Ok(json!([])))
+                    }
+                }
+                "telegram_close_chat" => {
+                    host.set_open_chat(false);
+                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(5)) {
+                        Some(res)
+                    } else {
+                        Some(Ok(Value::Null))
+                    }
+                }
+                "telegram_save_config" => {
+                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(10)) {
+                        Some(res)
+                    } else {
+                        self.dispatch_command(cmd, args)
+                    }
+                }
+                _ => {
+                    if cmd == "telegram_open_chat" {
+                        host.set_open_chat(true);
+                    }
+                    Some(host.call_rpc(cmd, args))
+                }
+            };
+        }
         self.dispatch_command(cmd, args)
     }
 
@@ -7102,14 +7487,20 @@ impl unidtk_api::Module for TelegramModule {
         }
         if let Err(error) = save_raw_config(&config) {
             unidtk_api::log(format!("telegram: setting '{key}' not saved: {error}"));
+        } else {
+            #[cfg(windows)]
+            if let Some(host) = self.worker_host() {
+                if let Ok(bytes) = serde_json::to_vec(&config) {
+                    host.sync_kv("config", Some(&bytes));
+                }
+            }
         }
     }
 }
 
 /// Moves the legacy `telegram_config.json` values into the contract once each (a stored
 /// version means the field moved, or the person has set it since).
-fn migrate_settings(declared: &dyn ModuleSettings) {
-    let config = load_config();
+fn migrate_settings(declared: &dyn ModuleSettings, config: &TelegramConfig) {
     let mut moved = Vec::new();
     let mut move_value = |key: &str, value: serde_json::Value| match declared.get(key) {
         Ok(current) if current.version == 0 => match declared.set(key, value, Some(0)) {

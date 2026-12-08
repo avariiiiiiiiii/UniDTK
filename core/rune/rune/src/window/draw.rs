@@ -47,6 +47,7 @@ impl<S: 'static> Host<S> {
         l.timer_frame.drawn();
         l.presented = None;
         l.stop_pacing();
+        self.idle = true;
         let shown = self.life.shown();
         l.first_frame.skipped(Instant::now());
         self.land_frame();
@@ -488,20 +489,36 @@ impl<S: 'static> Host<S> {
         }
     }
 
-    /// Trims transient GPU pools, staging buffers, and overflow atlas pages once `IDLE_TRIM_COOLDOWN`
-    /// has elapsed since genuine user/animation activity.
+    /// Trims transient GPU pools, staging buffers, and overflow atlas pages once `SPARE_TRIM_COOLDOWN`
+    /// or `IDLE_TRIM_COOLDOWN` has elapsed since genuine user/animation activity (or while covered).
     pub(super) fn trim_idle_if_due(&mut self, now: Instant) {
+        let covered = !self.launcher() && (self.effective_covered() || self.win.as_ref().is_some_and(Win::minimized));
         let Some(w) = &mut self.win else { return };
-        if w.idle_trimmed || now < w.last_activity + IDLE_TRIM_COOLDOWN {
+        if w.idle_trimmed {
+            return;
+        }
+        let spare_due = !w.spare_trimmed && now >= w.last_activity + SPARE_TRIM_COOLDOWN;
+        let idle_due = now >= w.last_activity + IDLE_TRIM_COOLDOWN;
+        if !spare_due && !idle_due {
             return;
         }
         let Some((gpu, renderer)) = self.gpu.as_mut() else { return };
-        renderer.release_idle_resources();
-        self.rt.text.trim_idle();
-        self.rt.images.trim_idle();
-        renderer.sync_trimmed_atlases(&gpu.device, &mut self.rt.text.atlas, &self.rt.images);
+        if idle_due {
+            if covered {
+                renderer.release_covered_layers();
+            } else {
+                renderer.release_idle_resources();
+            }
+            self.rt.text.trim_idle();
+            self.rt.images.trim_idle();
+            renderer.sync_trimmed_atlases(&gpu.device, &mut self.rt.text.atlas, &self.rt.images);
+            w.spare_trimmed = true;
+            w.idle_trimmed = true;
+        } else {
+            renderer.release_spare_layers();
+            w.spare_trimmed = true;
+        }
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        w.idle_trimmed = true;
     }
 }
 

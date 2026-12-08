@@ -2,10 +2,10 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -16,6 +16,49 @@ const RING_SAMPLES: usize = 4096;
 const FFT_SIZE: usize = 2048;
 /// ~30 Hz analysis — enough for beat reaction without burning CPU.
 const TICK: Duration = Duration::from_millis(33);
+/// Grace window before pausing WASAPI loopback + FFT on 0 `"audio-bands"` subscribers,
+/// so quick Alt+Tab flickers do not churn the COM audio client.
+const PAUSE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+struct InterestGate {
+    active: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl InterestGate {
+    fn new(initial: bool) -> Self {
+        Self {
+            active: AtomicBool::new(initial),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_all();
+    }
+
+    fn wake_all(&self) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_all();
+    }
+
+    /// Blocks with zero wakeups while `!active && !stop`. Returns `false` if `stop` fired.
+    fn wait_until_active(&self, stop: &AtomicBool) -> bool {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.active.load(Ordering::Acquire) && !stop.load(Ordering::Relaxed) {
+            g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        !stop.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Clone, Serialize)]
 struct AudioBands {
@@ -24,8 +67,21 @@ struct AudioBands {
     treble: f32,
 }
 
+fn emit_zero_bands() {
+    unidtk_api::emit(
+        "audio-bands",
+        serde_json::to_value(AudioBands {
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+        })
+        .unwrap_or(serde_json::Value::Null),
+    );
+}
+
 pub struct AudioState {
     stop: Arc<AtomicBool>,
+    gate: Arc<InterestGate>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -34,6 +90,7 @@ impl AudioState {
     /// exit must not wait for the capture thread.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.gate.wake_all();
     }
 
     /// Stops capture and detaches worker handles so dropping `AudioState` on
@@ -57,7 +114,7 @@ impl AudioState {
 
 impl Drop for AudioState {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Ok(mut threads) = self.threads.lock() {
             for thread in threads.drain(..) {
                 let _ = thread.join();
@@ -70,6 +127,17 @@ pub fn start() -> AudioState {
     log_default_output_device();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(InterestGate::new(unidtk_api::topic_has_subscribers(
+        "audio-bands",
+    )));
+    {
+        let gate_hook = Arc::downgrade(&gate);
+        unidtk_api::on_topic_interest("audio-bands", move |active| {
+            if let Some(gate) = gate_hook.upgrade() {
+                gate.set_active(active);
+            }
+        });
+    }
     let ring = Arc::new(Mutex::new(RingBuffer::new(RING_SAMPLES)));
     let sample_rate = Arc::new(AtomicU32::new(48_000));
     let mut threads = Vec::new();
@@ -78,10 +146,11 @@ pub fn start() -> AudioState {
         .name("audio-loopback".to_string())
         .spawn({
             let stop = stop.clone();
+            let gate = gate.clone();
             let ring = ring.clone();
             let sample_rate = sample_rate.clone();
             move || {
-                if let Err(error) = run_capture_loop(ring, sample_rate, stop.clone()) {
+                if let Err(error) = run_capture_loop(ring, sample_rate, stop, gate) {
                     unidtk_api::log(format!("audio: capture stopped: {error}"));
                 }
             }
@@ -92,13 +161,15 @@ pub fn start() -> AudioState {
 
     if let Ok(thread) = thread::Builder::new().name("audio-fft".to_string()).spawn({
         let stop = stop.clone();
-        move || run_fft_loop(ring, sample_rate, stop)
+        let gate = gate.clone();
+        move || run_fft_loop(ring, sample_rate, stop, gate)
     }) {
         threads.push(thread);
     }
 
     AudioState {
         stop,
+        gate,
         threads: Mutex::new(threads),
     }
 }
@@ -160,6 +231,7 @@ fn run_fft_loop(
     ring: Arc<Mutex<RingBuffer>>,
     sample_rate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    gate: Arc<InterestGate>,
 ) {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
@@ -179,8 +251,33 @@ fn run_fft_loop(
     let mut smooth = [0.0f32; 3];
 
     let mut was_active = false;
+    let mut idle_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        if !gate.is_active() {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= PAUSE_DEBOUNCE {
+                if was_active || smooth.iter().any(|&v| v > 0.0) {
+                    smooth = [0.0; 3];
+                    prev = [0.0; 3];
+                    was_active = false;
+                    // Reset state-event snapshot so re-subscribing after uncover
+                    // never replays a stale non-zero visualizer peak.
+                    emit_zero_bands();
+                }
+                if let Ok(mut ring_guard) = ring.lock() {
+                    ring_guard.clear();
+                }
+                if !gate.wait_until_active(&stop) {
+                    return;
+                }
+                idle_since = None;
+                continue;
+            }
+        } else {
+            idle_since = None;
+        }
+
         thread::sleep(TICK);
 
         if let Ok(ring_guard) = ring.lock() {
@@ -298,21 +395,37 @@ fn run_capture_loop(
     ring: Arc<Mutex<RingBuffer>>,
     sample_rate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    gate: Arc<InterestGate>,
 ) -> Result<(), String> {
     // Device unplug / default-output switch invalidates the WASAPI client.
     // Retry instead of killing capture for the rest of the session, and clear
     // the ring so the FFT does not keep re-analyzing a frozen last buffer.
+    // When no UI subscriber listens to `audio-bands` (e.g. covered desktop),
+    // release the WASAPI client and sleep on `gate` with zero wakeups.
     while !stop.load(Ordering::Relaxed) {
-        match windows_loopback::run(ring.clone(), sample_rate.clone(), stop.clone()) {
-            Ok(()) => return Ok(()),
+        if !gate.is_active() {
+            if let Ok(mut ring) = ring.lock() {
+                ring.clear();
+            }
+            if !gate.wait_until_active(&stop) {
+                return Ok(());
+            }
+        }
+        match windows_loopback::run(ring.clone(), sample_rate.clone(), stop.clone(), gate.clone()) {
+            Ok(()) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                // Paused due to 0 subscribers — loop back to park on `gate`.
+            }
             Err(error) => {
                 unidtk_api::log(format!("audio: capture error, retrying: {error}"));
                 if let Ok(mut ring) = ring.lock() {
                     ring.clear();
                 }
                 for _ in 0..20 {
-                    if stop.load(Ordering::Relaxed) {
-                        return Ok(());
+                    if stop.load(Ordering::Relaxed) || !gate.is_active() {
+                        break;
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
@@ -327,8 +440,12 @@ fn run_capture_loop(
     _ring: Arc<Mutex<RingBuffer>>,
     _sample_rate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    gate: Arc<InterestGate>,
 ) -> Result<(), String> {
     while !stop.load(Ordering::Relaxed) {
+        if !gate.wait_until_active(&stop) {
+            return Ok(());
+        }
         thread::sleep(Duration::from_millis(250));
     }
     Ok(())
@@ -336,7 +453,7 @@ fn run_capture_loop(
 
 #[cfg(target_os = "windows")]
 mod windows_loopback {
-    use super::{RingBuffer, TICK};
+    use super::{InterestGate, RingBuffer, PAUSE_DEBOUNCE, TICK};
     use std::{
         ffi::c_void,
         ptr::{addr_of, null_mut},
@@ -346,6 +463,7 @@ mod windows_loopback {
             Arc, Mutex,
         },
         thread,
+        time::Instant,
     };
 
     use windows::{
@@ -391,6 +509,7 @@ mod windows_loopback {
         ring: Arc<Mutex<RingBuffer>>,
         sample_rate: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
+        gate: Arc<InterestGate>,
     ) -> Result<(), String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let initialized = hr.is_ok();
@@ -398,7 +517,7 @@ mod windows_loopback {
             return Err(format!("CoInitializeEx failed: {hr:?}"));
         }
 
-        let result = unsafe { capture_inner(ring, sample_rate, stop) };
+        let result = unsafe { capture_inner(ring, sample_rate, stop, gate) };
         if initialized {
             unsafe { CoUninitialize() };
         }
@@ -409,6 +528,7 @@ mod windows_loopback {
         ring: Arc<Mutex<RingBuffer>>,
         sample_rate: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
+        gate: Arc<InterestGate>,
     ) -> Result<(), String> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -459,7 +579,16 @@ mod windows_loopback {
             .map_err(|e| format!("IAudioClient::Start: {e}"))?;
 
         let mut poll_count: u32 = 0;
+        let mut idle_since: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
+            if !gate.is_active() {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= PAUSE_DEBOUNCE {
+                    break;
+                }
+            } else {
+                idle_since = None;
+            }
             drain_capture_packets(&capture, format, &ring)?;
             thread::sleep(TICK / 5);
 

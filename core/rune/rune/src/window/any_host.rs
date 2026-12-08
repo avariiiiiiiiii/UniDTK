@@ -39,7 +39,7 @@ impl<S: 'static> AnyHost for Host<S> {
             .chain(win.and_then(Win::cloak_deadline))
             .chain(win.and_then(|w| w.backoff.deadline()))
             .chain(win.filter(|_| shown.is_none()).and_then(|w| w.hidden_pace.deadline()))
-            .chain(win.filter(|w| !w.idle_trimmed && self.idle && !self.rt.needs_commit() && self.gpu.is_some()).map(|w| w.last_activity + IDLE_TRIM_COOLDOWN))
+            .chain(win.filter(|_| self.can_trim_idle()).and_then(Win::next_trim_deadline))
             .chain(win.filter(|_| self.idle && !self.rt.needs_commit() && self.gpu.is_some()).and_then(|w| match w.prewarm { Prewarm::Scheduled { at, .. } => Some(at), _ => None }))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
@@ -77,6 +77,12 @@ pub(super) enum Turn {
 }
 
 impl<S: 'static> Host<S> {
+    fn can_trim_idle(&self) -> bool {
+        self.gpu.is_some()
+            && ((!self.launcher() && (self.effective_covered() || self.win.as_ref().is_some_and(Win::minimized)))
+                || (self.idle && !self.rt.needs_commit()))
+    }
+
     /// The loop's turn ends: the frame the window wants next is asked for, and on Windows a
     /// window whose paint the system keeps putting off behind another's paints now (`Redraw`).
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
@@ -204,7 +210,9 @@ impl<S: 'static> Host<S> {
                     Prewarm::Done
                 };
             }
-            self.trim_idle_if_due(now);
+        }
+        if self.can_trim_idle() {
+            self.trim_idle_if_due(Instant::now());
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll)
             && timer_deadline(&self.rt).is_some_and(|deadline| deadline <= Instant::now())

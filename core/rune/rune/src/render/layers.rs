@@ -9,8 +9,8 @@ use std::ops::Range;
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (16 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
-/// What spare layer targets may hold (`Layers::spare`) between animated frames (8 MiB).
-const SPARE_BYTES: u64 = 8 * 1024 * 1024;
+/// What spare layer targets may hold (`Layers::spare`) between animated frames (3 MiB).
+const SPARE_BYTES: u64 = 3 * 1024 * 1024;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 const MAX_CACHE_DIM: u32 = 4096;
 
@@ -233,6 +233,21 @@ impl Renderer {
     /// process's own.
     pub(crate) fn release_spare_layers(&mut self) {
         self.layers.spare.clear();
+    }
+
+    /// Releases spare targets, non-retained active layer targets, backdrop pyramids/buffers, and
+    /// idle upload staging once the window rests covered (`effective_covered`). Retained cache
+    /// targets stay subject to `cache_budget`, and the next `prepare_layers` / `capture_offscreen`
+    /// reallocates active targets cleanly on demand.
+    pub(crate) fn release_covered_layers(&mut self) {
+        self.release_spare_layers();
+        for slot in &mut self.layers.targets {
+            if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                *slot = None;
+            }
+        }
+        self.release_backdrop_resources();
+        self.trim_idle_uploads();
     }
 
     pub fn layer_stats(&self) -> LayerStats {
@@ -517,8 +532,8 @@ impl Renderer {
                     label: Some("layer projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let base = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, Some(&projection));
-                let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, None);
+                let base = Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view, &self.atlas_view, Some(&projection));
+                let composite = Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view, &view, None);
                 self.layers.targets[index] = Some(Target { texture, view, projection,
                     identity: self.layers.allocations + 1, composite_parent: None,
                     quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), image_generation: u64::MAX, blur: None,
@@ -557,7 +572,7 @@ impl Renderer {
             let t = self.layers.targets[index].as_ref().unwrap();
             let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
             if t.composite_parent == parent_identity { continue; }
-            let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture,
+            let composite = Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view, &t.view,
                 parent.map(|p| &self.layers.targets[p].as_ref().unwrap().projection));
             let t = self.layers.targets[index].as_mut().unwrap();
             t.composite = composite;
@@ -659,9 +674,9 @@ impl Renderer {
     /// Makes every target's bind groups again (a new outline texture): the base one here, its
     /// composite and image and glyph pages at the next `prepare_layers`.
     pub(super) fn rebind_layers(&mut self, device: &wgpu::Device) {
-        let (layout, globals, outlines, atlas) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas);
+        let (layout, globals, outline_view, atlas_view) = (&self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view);
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
-            t.base = Self::bind_group(device, layout, globals, outlines, atlas, atlas, Some(&t.projection));
+            t.base = Self::bind_group_views(device, layout, globals, outline_view, atlas_view, atlas_view, Some(&t.projection));
             // No target's identity is 0, so the composite is made again.
             t.composite_parent = Some(0);
             t.image_generation = u64::MAX;
@@ -672,11 +687,15 @@ impl Renderer {
         for t in self.layers.targets.iter_mut().flatten() {
             if t.image_generation == self.layers.image_generation { continue; }
             t.images.clear();
-            t.images.extend(self.images.iter().map(|page| page.as_ref().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, texture, Some(&t.projection)))));
+            t.images.extend(self.images.iter().map(|page| page.as_ref().map(|(texture, _)| {
+                let view = texture.create_view(&Default::default());
+                Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view, &view, Some(&t.projection))
+            })));
             t.glyphs.clear();
-            t.glyphs.extend(self.atlas_pages.iter().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), texture, texture, Some(&t.projection))));
+            t.glyphs.extend(self.atlas_pages.iter().map(|(texture, _)| {
+                let view = texture.create_view(&Default::default());
+                Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &view, &view, Some(&t.projection))
+            }));
             t.image_generation = self.layers.image_generation;
         }
     }
@@ -828,6 +847,6 @@ mod budget_tests {
     fn layer_budgets_and_hdr_format_match_contract() {
         assert_eq!(FORMAT, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(DEFAULT_CACHE_BUDGET, 16 * 1024 * 1024);
-        assert_eq!(SPARE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(SPARE_BYTES, 3 * 1024 * 1024);
     }
 }

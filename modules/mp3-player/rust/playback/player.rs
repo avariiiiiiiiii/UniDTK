@@ -1,28 +1,15 @@
+use super::engine::AudioEngine;
 use crate::{
     ai::ai_dj::AiDj,
     library::config::ConfigStore,
     library::db::{Database, Track},
 };
-use crate::ffi::libmpv::Libmpv;
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-const DEFAULT_MPV_OPTIONS: &[(&str, &str)] = &[
-    ("config", "no"),
-    ("force-window", "no"),
-    ("video", "no"),
-    ("audio-display", "no"),
-    ("gapless-audio", "yes"),
-    ("replaygain", "album"),
-    ("audio-device", "auto"),
-    ("audio-exclusive", "no"),
-    ("ao", "wasapi"),
-    ("keep-open", "yes"),
-];
 
 /// AI DJ playback modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +48,7 @@ pub struct PlayerState {
     pub ai_dj_mode: AiDjMode,
     pub ai_dj_history: Vec<String>,
     pub crossfade_duration: f64,
-    /// Last player error message (mpv spawn failure etc.), cleared on success.
+    /// Last player error message (decode/device failure etc.), cleared on success.
     pub last_error: Option<String>,
     #[serde(default)]
     pub is_playlist_session: bool,
@@ -69,13 +56,11 @@ pub struct PlayerState {
 
 #[derive(Default)]
 struct PlayerInner {
-    /// libmpv handle (None = no active player). Wrapped for Send.
-    mpv: Option<Libmpv>,
-    /// Path to the mpv log file for debugging
-    log_path: Option<std::path::PathBuf>,
+    /// True while a track session is open inside `AudioEngine`.
+    active: bool,
     /// Changes when playback is replaced. A slow earlier load must not replace a newer one.
     generation: u64,
-    /// A new handle is being prepared. EOF cannot be inferred from the temporary empty slot.
+    /// A new track is being prepared. EOF cannot be inferred from the temporary empty slot.
     loading: bool,
 }
 
@@ -93,7 +78,7 @@ struct Announcements {
 #[derive(Default)]
 struct PlayerClock {
     last_tick: Option<Instant>,
-    /// Last time we polled `eof-reached` (rate-limit the auto-advance probe).
+    /// Last time we polled engine EOF (rate-limit the auto-advance probe).
     last_auto_advance_check: Option<Instant>,
     /// Set when an AI DJ auto-advance failed: the same call is not repeated before it.
     auto_advance_backoff_until: Option<Instant>,
@@ -109,10 +94,11 @@ fn backoff_active(until: Option<Instant>, now: Instant) -> bool {
 #[derive(Clone)]
 pub struct PlayerManager {
     inner: Arc<Mutex<PlayerInner>>,
+    engine: Arc<AudioEngine>,
     state: Arc<Mutex<PlayerState>>,
     clock: Arc<Mutex<PlayerClock>>,
     announcements: Arc<Mutex<Announcements>>,
-    /// Kept for future mpv options sourced from config (volume, device, ao).
+    /// Kept for future audio options sourced from config.
     #[allow(dead_code)]
     config: ConfigStore,
     db: Database,
@@ -123,6 +109,7 @@ impl PlayerManager {
     pub fn new(config: ConfigStore, db: Database) -> Self {
         let manager = Self {
             inner: Arc::new(Mutex::new(PlayerInner::default())),
+            engine: Arc::new(AudioEngine::new()),
             state: Arc::new(Mutex::new(PlayerState::default())),
             clock: Arc::new(Mutex::new(PlayerClock {
                 last_tick: None,
@@ -154,12 +141,6 @@ impl PlayerManager {
         manager
     }
 
-    pub fn with_pipe_name(config: ConfigStore, db: Database, _pipe_name: String) -> Self {
-        // libmpv is in-process; the pipe name is not needed for playback control.
-        // Kept for API compatibility (custom mpv IPC pipe for external tools).
-        Self::new(config, db)
-    }
-
     /// Enable AI DJ mode — loads the similarity graph from redb.
     pub fn enable_ai_dj(&self) -> Result<(), String> {
         let mut ai_dj_lock = self.ai_dj.lock().map_err(|e| e.to_string())?;
@@ -173,6 +154,7 @@ impl PlayerManager {
         state.ai_dj_enabled = true;
         drop(state);
         drop(ai_dj_lock);
+        self.engine.queue_next(None);
         if changed {
             self.announce();
         }
@@ -340,10 +322,7 @@ impl PlayerManager {
         self.play_index(&queue_ids, &playable, start_index)
     }
 
-    /// Load one track into mpv (replace mode) and stash the full queue in state.
-    /// Play a track through libmpv. The full queue is stashed in state; libmpv
-    /// plays the single file (audio-only) and reports real time/EOF via events.
-    /// Play a track through libmpv starting at a given position.
+    /// Play a track through the pure-Rust audio engine starting at a given position.
     fn play_index_track_at(
         &self,
         queue_ids: &[String],
@@ -353,60 +332,43 @@ impl PlayerManager {
     ) -> Result<PlayerState, String> {
         let path = track.path.clone();
         let id = track.id.clone();
-        let duration = track
+        let db_duration = track
             .duration_s
             .map(|seconds| seconds as f64)
             .unwrap_or(0.0);
 
-        let volume = {
+        let (volume, ai_dj_enabled) = {
             let state = self.state.lock().expect("player state lock poisoned");
-            state.volume
+            (state.volume, state.ai_dj_enabled)
         };
 
-        // Reserve this replacement before doing slow libmpv work. An older load that finishes
-        // after a newer request must not install its handle over the newer track.
-        let generation = self.begin_mpv_replacement();
+        // Reserve this replacement before probing/opening the file. An older load that finishes
+        // after a newer request must not install its state over the newer track.
+        let generation = self.begin_track_replacement();
 
-        let log_path = std::env::temp_dir().join("qbc-music-mpv.log");
-
-        // Create libmpv handle + apply options.
-        let mut mpv = match self.create_mpv(&log_path) {
-            Ok(m) => m,
+        self.engine.set_volume(volume);
+        self.engine.set_mute(false);
+        let opened = match self.engine.open_track(Path::new(&path), start_seconds) {
+            Ok(info) => info,
             Err(e) => {
-                self.fail_mpv_replacement(generation, &e);
+                self.fail_track_replacement(generation, &e);
                 return Err(e);
             }
         };
+        let duration = if opened.duration_secs > 0.0 {
+            opened.duration_secs
+        } else {
+            db_duration
+        };
 
-        let _ = mpv.set_property_double("volume", volume);
-
-        // Natural playback to EOF without premature truncation
-        let _ = mpv.set_property_str("end", "no");
-
-        if start_seconds > 0.0 && (duration == 0.0 || start_seconds < duration) {
-            let _ = mpv.set_property_str("start", &start_seconds.to_string());
-        }
-
-        // Load the file.
-        if let Err(e) = mpv.command(&["loadfile", &path, "replace"]) {
-            let err_msg = format!("mpv loadfile failed for '{}': {e}. Check the log at {}.", path, log_path.display());
-            self.fail_mpv_replacement(generation, &err_msg);
-            return Err(err_msg);
-        }
-        let _ = mpv.set_property_double("volume", volume);
-        let _ = mpv.set_property_flag("mute", false);
-
-        // Publish handle and its matching track while holding both locks: a status sample
-        // cannot read the new handle against the old track (or the converse).
+        // Publish active session and its matching track while holding both locks: a status
+        // sample cannot read the new session against the old track (or the converse).
         {
             let mut inner = self.inner.lock().expect("player inner lock poisoned");
             if inner.generation != generation {
-                drop(inner);
-                drop(mpv);
                 return Err("playback was replaced while this track was loading".into());
             }
-            inner.mpv = Some(mpv);
-            inner.log_path = Some(log_path);
+            inner.active = true;
             inner.loading = false;
             let mut state = self.state.lock().expect("player state lock poisoned");
             state.running = true;
@@ -419,9 +381,32 @@ impl PlayerManager {
             state.status = "playing".to_string();
             state.last_error = None;
         }
+        self.queue_next_gapless_for_index(queue_ids, index, ai_dj_enabled);
         let _ = self.db.record_play(track.id.as_str());
         self.mark_clock_running();
         Ok(self.announce())
+    }
+
+    fn queue_next_gapless_for_index(
+        &self,
+        queue_ids: &[String],
+        index: usize,
+        ai_dj_enabled: bool,
+    ) {
+        if ai_dj_enabled {
+            self.engine.queue_next(None);
+            return;
+        }
+        if let Some(next_id) = queue_ids.get(index + 1) {
+            if let Ok(Some(next_track)) = self.db.get_track(next_id) {
+                let next_path = Path::new(&next_track.path);
+                if next_path.exists() {
+                    self.engine.queue_next(Some(next_path));
+                    return;
+                }
+            }
+        }
+        self.engine.queue_next(None);
     }
 
     fn play_index_track(
@@ -433,7 +418,7 @@ impl PlayerManager {
         self.play_index_track_at(queue_ids, index, track, 0.0)
     }
 
-    /// Load one track into mpv (replace mode) and stash the full queue in state.
+    /// Load one track and stash the full queue in state.
     fn play_index(
         &self,
         queue_ids: &[String],
@@ -497,19 +482,13 @@ impl PlayerManager {
         };
 
         if !paused {
-            // Check if mpv is actively loaded and playing
-            let mpv_alive = {
+            // Check if the audio engine currently holds a live track (not idle / not EOF).
+            let engine_alive = {
                 let inner = self.inner.lock().expect("player inner lock poisoned");
-                if let Some(mpv) = inner.mpv.as_ref() {
-                    let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
-                    let eof = mpv.get_property_flag("eof-reached").unwrap_or(false);
-                    !idle && !eof
-                } else {
-                    false
-                }
+                inner.active && self.engine.is_active()
             };
 
-            if !mpv_alive {
+            if !engine_alive {
                 // If we have a current track and it exists on disk, start/resume it
                 if let Some(id) = &current_id {
                     if let Ok(Some(track)) = self.db.get_track(id) {
@@ -549,10 +528,10 @@ impl PlayerManager {
                 }
                 return Err("No tracks in queue or library to play".to_string());
             } else {
-                self.resume_mpv();
+                self.engine.set_paused(false);
             }
         } else {
-            self.pause_mpv();
+            self.engine.set_paused(true);
         }
 
         {
@@ -569,7 +548,6 @@ impl PlayerManager {
     }
 
     pub fn seek(&self, seconds: f64) -> Result<PlayerState, String> {
-        // Real seek via libmpv.
         let seconds = seconds.max(0.0);
         let (current_id, current_idx, queue, is_running) = {
             let state = self.state.lock().expect("player state lock poisoned");
@@ -581,22 +559,17 @@ impl PlayerManager {
             )
         };
 
-        let mut mpv_seek_ok = false;
-        {
-            let mut inner = self.inner.lock().expect("player inner lock poisoned");
-            if let Some(mpv) = inner.mpv.as_mut() {
-                let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
-                let eof = mpv.get_property_flag("eof-reached").unwrap_or(false);
-                if !idle && !eof {
-                    let s = format!("{}", seconds);
-                    if mpv.command(&["seek", &s, "absolute"]).is_ok() {
-                        mpv_seek_ok = true;
-                    }
-                }
-            }
-        }
+        let engine_alive = {
+            let inner = self.inner.lock().expect("player inner lock poisoned");
+            inner.active && self.engine.is_active()
+        };
+        let seek_ok = if engine_alive {
+            self.engine.seek(seconds).is_ok()
+        } else {
+            false
+        };
 
-        if !mpv_seek_ok && is_running {
+        if !seek_ok && is_running {
             if let Some(id) = &current_id {
                 if let Ok(Some(track)) = self.db.get_track(id) {
                     if Path::new(&track.path).exists() {
@@ -621,13 +594,7 @@ impl PlayerManager {
             let mut state = self.state.lock().expect("player state lock poisoned");
             state.volume = volume;
         }
-        // Apply volume live to running libmpv.
-        {
-            let mut inner = self.inner.lock().expect("player inner lock poisoned");
-            if let Some(mpv) = inner.mpv.as_mut() {
-                let _ = mpv.set_property_double("volume", volume);
-            }
-        }
+        self.engine.set_volume(volume);
         Ok(self.announce())
     }
 
@@ -779,16 +746,16 @@ impl PlayerManager {
         state
     }
 
-    /// A single coherent sample of the handle and track. The lock order is
-    /// announcements -> inner -> state -> clock; handle installation uses inner -> state.
+    /// A single coherent sample of the engine and track. The lock order is
+    /// announcements -> inner -> state -> clock; state updates use inner -> state.
     fn sample(&self) -> PlayerState {
         let inner = self.inner.lock().expect("player inner lock poisoned");
-        let (real_pos, real_dur) = match inner.mpv.as_ref() {
-            Some(mpv) => (
-                mpv.get_property_double("time-pos").ok(),
-                mpv.get_property_double("duration").ok(),
-            ),
-            None => (None, None),
+        let (real_pos, real_dur) = if inner.active && !inner.loading {
+            let pos = self.engine.position_secs();
+            let dur = self.engine.duration_secs();
+            (Some(pos), (dur > 0.0).then_some(dur))
+        } else {
+            (None, None)
         };
 
         let mut state = self.state.lock().expect("player state lock poisoned");
@@ -822,6 +789,56 @@ impl PlayerManager {
         state.clone()
     }
 
+    /// Apply any completed gapless track transition reported by `AudioEngine` so queue state
+    /// and subscribers match the track currently audible at the output.
+    fn sync_gapless_transitions(&self) {
+        let transitions = self.engine.take_gapless_transitions();
+        if transitions.is_empty() {
+            return;
+        }
+        let mut last_applied: Option<(Vec<String>, usize, String, bool)> = None;
+        {
+            let inner = self.inner.lock().expect("player inner lock poisoned");
+            if inner.loading || !inner.active {
+                return;
+            }
+            let mut state = self.state.lock().expect("player state lock poisoned");
+            if !state.running || state.paused {
+                return;
+            }
+            for tr in transitions {
+                let next_idx = state.current_index.unwrap_or(0) + 1;
+                if let Some(next_id) = state.queue.get(next_idx).cloned() {
+                    if let Some(prev_id) = state.current_track_id.clone() {
+                        let _ = self.db.record_play(&prev_id);
+                    }
+                    state.current_index = Some(next_idx);
+                    state.current_track_id = Some(next_id.clone());
+                    state.time_pos = 0.0;
+                    if tr.duration_secs > 0.0 {
+                        state.duration = tr.duration_secs;
+                    }
+                    state.ai_dj_history.push(next_id.clone());
+                    if state.ai_dj_history.len() > 50 {
+                        state.ai_dj_history.remove(0);
+                    }
+                    last_applied = Some((
+                        state.queue.clone(),
+                        next_idx,
+                        next_id,
+                        state.ai_dj_enabled,
+                    ));
+                }
+            }
+        }
+        if let Some((queue_ids, idx, next_id, ai_dj_enabled)) = last_applied {
+            let _ = self.db.record_play(&next_id);
+            self.queue_next_gapless_for_index(&queue_ids, idx, ai_dj_enabled);
+            self.mark_clock_running();
+            self.announce();
+        }
+    }
+
     /// If the current track reached EOF, advance to the next track (or stop
     /// cleanly at the end of the queue). Rate-limited to ~2 Hz. No state lock
     /// is held on entry; this method locks internally as needed.
@@ -840,7 +857,9 @@ impl PlayerManager {
             }
         }
 
-        // Take the handle and its track together. A replacement's temporary empty handle
+        self.sync_gapless_transitions();
+
+        // Take the active flag and its track together. A replacement's temporary empty slot
         // is not EOF, and a slow probe of an older generation must not stop a newer track.
         let (generation, eof, queue_len, cur, cur_id, mode, ai_dj_enabled) = {
             let inner = self.inner.lock().expect("player inner lock poisoned");
@@ -848,9 +867,10 @@ impl PlayerManager {
             if inner.loading || !s.running || s.paused || s.current_track_id.is_none() {
                 return;
             }
-            let eof = match inner.mpv.as_ref() {
-                Some(mpv) => mpv.get_property_flag("eof-reached").unwrap_or(false),
-                None => true,
+            let eof = if inner.active {
+                self.engine.is_eof()
+            } else {
+                true
             };
             (inner.generation, eof, s.queue.len(), s.current_index.unwrap_or(0),
                 s.current_track_id.clone(), s.ai_dj_mode, s.ai_dj_enabled)
@@ -915,9 +935,9 @@ impl PlayerManager {
         }
     }
 
-    /// Commits end-of-queue only if the probe still refers to the current handle and track.
+    /// Commits end-of-queue only if the probe still refers to the current session and track.
     fn finish_eof(&self, generation: u64, track_id: Option<&str>) -> bool {
-        let previous = {
+        let should_stop = {
             let mut inner = self.inner.lock().expect("player inner lock poisoned");
             let mut state = self.state.lock().expect("player state lock poisoned");
             if inner.loading || inner.generation != generation || !state.running || state.paused
@@ -931,11 +951,11 @@ impl PlayerManager {
             state.status = "stopped".to_string();
             state.current_track_id = None;
             inner.generation = inner.generation.wrapping_add(1);
-            inner.log_path = None;
-            inner.mpv.take()
+            inner.active = false;
+            true
         };
-        if let Some(mut mpv) = previous {
-            let _ = mpv.command(&["stop"]);
+        if should_stop {
+            self.engine.stop();
         }
         self.mark_clock_paused();
         self.announce();
@@ -945,7 +965,7 @@ impl PlayerManager {
     /// Check if the current track has finished playing and auto-advance via AI DJ.
     /// Returns true if auto-advance was triggered.
     pub fn check_track_finished(&self) -> Result<bool, String> {
-        let (ai_dj_enabled, mpv_running) = {
+        let (ai_dj_enabled, engine_running) = {
             let state = self.state.lock().expect("player state lock poisoned");
             (
                 state.ai_dj_enabled,
@@ -953,22 +973,21 @@ impl PlayerManager {
             )
         };
 
-        if !ai_dj_enabled || !mpv_running {
+        if !ai_dj_enabled || !engine_running {
             return Ok(false);
         }
 
-        // Check if libmpv reached EOF (track finished).
-        let mpv_finished = {
+        // Check if the audio engine reached EOF (track finished).
+        let finished = {
             let inner = self.inner.lock().expect("player inner lock poisoned");
-            match inner.mpv.as_ref() {
-                Some(mpv) => mpv
-                    .get_property_flag("eof-reached")
-                    .unwrap_or(false),
-                None => true, // No handle = track finished
+            if inner.active {
+                self.engine.is_eof()
+            } else {
+                true
             }
         };
 
-        if mpv_finished {
+        if finished {
             self.maybe_auto_advance_eof();
             return Ok(true);
         }
@@ -1005,44 +1024,27 @@ impl PlayerManager {
         self.play_index_track_at(&queue, target_idx, track, 0.0)
     }
 
-    /// Kill the current mpv process (if any).
-    /// Create a libmpv handle, apply default options + logging.
-    fn create_mpv(&self, log_path: &std::path::Path) -> Result<Libmpv, String> {
-        let mut mpv = Libmpv::new().map_err(|e| format!("mpv create failed: {e}"))?;
-        // Apply default options.
-        for (key, value) in DEFAULT_MPV_OPTIONS {
-            mpv.set_option(key, value).map_err(|e| {
-                format!("mpv set option {key}={value} failed: {e}")
-            })?;
-        }
-        // Log file for debugging.
-        let _ = mpv.set_option("log-file", &log_path.to_string_lossy());
-        Ok(mpv)
-    }
-
-    fn begin_mpv_replacement(&self) -> u64 {
-        let (generation, previous) = {
+    fn begin_track_replacement(&self) -> u64 {
+        let generation = {
             let mut inner = self.inner.lock().expect("player inner lock poisoned");
             inner.generation = inner.generation.wrapping_add(1);
             inner.loading = true;
-            inner.log_path = None;
-            (inner.generation, inner.mpv.take())
+            inner.active = false;
+            inner.generation
         };
-        if let Some(mut mpv) = previous {
-            let _ = mpv.command(&["stop"]);
-            // Destruction may wait for libmpv threads, so do not hold the player lock.
-            drop(mpv);
-        }
+        // Stop old output outside the lock so worker/driver sync never stalls lock holders.
+        self.engine.stop();
         generation
     }
 
-    fn fail_mpv_replacement(&self, generation: u64, error: &str) {
+    fn fail_track_replacement(&self, generation: u64, error: &str) {
         {
             let mut inner = self.inner.lock().expect("player inner lock poisoned");
             if inner.generation != generation {
                 return;
             }
             inner.loading = false;
+            inner.active = false;
             let mut state = self.state.lock().expect("player state lock poisoned");
             state.running = false;
             state.status = "error".to_string();
@@ -1050,22 +1052,6 @@ impl PlayerManager {
         }
         self.mark_clock_paused();
         self.announce();
-    }
-
-    fn pause_mpv(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(mpv) = inner.mpv.as_mut() {
-                let _ = mpv.set_property_flag("pause", true);
-            }
-        }
-    }
-
-    fn resume_mpv(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(mpv) = inner.mpv.as_mut() {
-                let _ = mpv.set_property_flag("pause", false);
-            }
-        }
     }
 
     fn mark_clock_running(&self) {
@@ -1183,7 +1169,7 @@ mod tests {
         .expect("upsert_track");
 
         let pm = PlayerManager::new(ConfigStore::load_or_default(), db);
-        // In the test environment mpv may fail to open the file (missing DLL or broken content),
+        // In the test environment opening fails cleanly on invalid/non-audio bytes,
         // so the session-start record must be written before playback is started.
         let _ = pm.load_queue(vec!["start_id".to_string()], 0);
 
@@ -1283,11 +1269,11 @@ mod tests {
         assert!(player.state.lock().unwrap().running);
 
         // Starting a replacement sets `loading = true` and advances generation; EOF is rejected.
-        let replacement_gen = player.begin_mpv_replacement();
+        let replacement_gen = player.begin_track_replacement();
         assert_ne!(replacement_gen, generation);
         assert!(!player.finish_eof(generation, Some("track-a")));
         assert!(!player.finish_eof(replacement_gen, Some("track-a")));
-        // While loading, status() must not mistake the empty mpv slot for EOF.
+        // While loading, status() must not mistake the cleared active slot for EOF.
         assert!(player.status().running);
 
         // Clearing `loading` lets a matching generation commit EOF cleanly and advance revision.

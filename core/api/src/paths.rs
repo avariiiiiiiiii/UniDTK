@@ -94,6 +94,9 @@ pub fn vpn_helper_exe() -> PathBuf {
     install_dir().join("vpn-helper.exe")
 }
 
+/// Out-of-process lazy TDLib worker executable name (next to `unidtk.exe`).
+pub const TG_WORKER_EXE_NAME: &str = "unidtk-tg-worker.exe";
+
 /// Passive view of the data directory path WITHOUT calling create_dir_all or migration.
 /// Used by diagnostics to honor the Zero Disk Pollution rule.
 pub fn data_dir_view() -> PathBuf {
@@ -122,7 +125,6 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
             "opt",
             "opt/singbox",
             "opt/byedpi",
-            "opt/libmpv",
             "opt/onnxruntime",
             "opt/tdlib-native/win32-x64",
         ] {

@@ -42,16 +42,18 @@ impl Renderer {
 
     /// Every bind group again, for a new shader or outline texture.
     pub(super) fn rebind_all(&mut self, device: &wgpu::Device) {
-        let outlines = self.uber.outlines();
-        self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, None);
+        self.outline_view = self.uber.outlines().map(|t| t.create_view(&Default::default()));
+        let outline_view = self.outline_view.as_ref();
+        self.bind_group = Self::bind_group_views(device, &self.bind_layout, &self.globals, outline_view, &self.atlas_view, &self.stand_in_view, None);
         for page in 0..self.atlas_pages.len() {
-            let texture = &self.atlas_pages[page].0;
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, texture, texture, None);
+            let view = self.atlas_pages[page].0.create_view(&Default::default());
+            let bind = Self::bind_group_views(device, &self.bind_layout, &self.globals, outline_view, &view, &view, None);
             self.atlas_pages[page].1 = bind;
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, None);
+            let view = texture.create_view(&Default::default());
+            let bind = Self::bind_group_views(device, &self.bind_layout, &self.globals, outline_view, &self.atlas_view, &view, None);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.rebind_layers(device);

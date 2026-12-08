@@ -8,6 +8,7 @@ mod model;
 mod rich;
 
 use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -44,9 +45,55 @@ fn make(_: &Init<'_>) -> Box<dyn Widget> {
 }
 
 const READ_WAIT: Duration = Duration::from_secs(12);
+const LAZY_READ_WAIT: Duration = Duration::from_secs(25);
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(20);
 const SEND_WAIT: Duration = Duration::from_secs(15);
 const MAX_CHATS: usize = 120;
+const MAX_DOWNLOAD_IN_FLIGHT: usize = 2;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "🔥", "😂", "😮", "🙏"];
+
+#[derive(Default)]
+struct DownloadQueue {
+    pending: VecDeque<(u64, String, i32)>,
+    in_flight: usize,
+    generation: u64,
+}
+
+impl DownloadQueue {
+    fn clear_for_chat(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+    }
+
+    fn enqueue(&mut self, requested: &HashSet<i32>, msg_id: &str, file_id: i32) {
+        if requested.contains(&file_id) || self.pending.iter().any(|(_, _, fid)| *fid == file_id) {
+            return;
+        }
+        self.pending.push_back((self.generation, msg_id.to_string(), file_id));
+    }
+
+    fn pop_ready(&mut self, requested: &mut HashSet<i32>) -> Option<(u64, String, i32)> {
+        while self.in_flight < MAX_DOWNLOAD_IN_FLIGHT {
+            let (gen, msg_id, fid) = self.pending.pop_front()?;
+            if gen != self.generation {
+                continue;
+            }
+            if !requested.insert(fid) {
+                continue;
+            }
+            self.in_flight += 1;
+            return Some((gen, msg_id, fid));
+        }
+        None
+    }
+
+    fn finish(&mut self, requested: &mut HashSet<i32>, fid: i32, ok: bool) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if !ok {
+            requested.remove(&fid);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Telegram {
@@ -62,6 +109,12 @@ struct Telegram {
     sending: bool,
     /// A message action is in flight; the menu hides until it answers.
     busy: bool,
+    /// Bounded client-side queue (`<= 2` in-flight) for `telegram_download_file`.
+    downloads: DownloadQueue,
+    /// Last `telegram_set_ui_open` state sent to the backend (idempotent).
+    ui_open_sent: Cell<Option<bool>>,
+    /// Pending 1-shot retry for `open_chat` if the initial read failed while worker was starting.
+    pending_open_retry: Option<(String, String)>,
     /// True while the panel body is visible (`v.open || v.progress > 0.0`).
     panel_rendered: Cell<bool>,
     /// Deferred thread clear while the exit morph shrinks the panel down to its strip.
@@ -105,23 +158,56 @@ impl Telegram {
         });
     }
 
-    fn queue_missing_downloads(&self, act: &mut Act<'_>) {
-        let mut model = self.model.borrow_mut();
-        let m = &mut *model;
-        let mut to_download = Vec::new();
-        for msg in &m.messages {
-            let visual = matches!(msg.attachment_kind.as_deref(), Some("photo" | "sticker" | "animation"));
-            if visual && msg.attachment_path.is_none() {
-                if let Some(fid) = msg.attachment_file_id {
-                    if m.download_requested.insert(fid) {
-                        to_download.push(fid);
+    fn notify_ui_open(&self, open: bool, act: &mut Act<'_>) {
+        if self.ui_open_sent.get() != Some(open) {
+            self.ui_open_sent.set(Some(open));
+            act.send("telegram_set_ui_open", json!({ "open": open }));
+        }
+    }
+
+    fn queue_missing_downloads(&mut self, act: &mut Act<'_>) {
+        {
+            let model = self.model.borrow();
+            for msg in &model.messages {
+                let visual = matches!(msg.attachment_kind.as_deref(), Some("photo" | "sticker" | "animation"));
+                if visual && msg.attachment_path.is_none() {
+                    if let Some(fid) = msg.attachment_file_id {
+                        self.downloads.enqueue(&model.download_requested, &msg.id, fid);
                     }
                 }
             }
         }
-        drop(model);
-        for fid in to_download {
-            act.send("telegram_download_file", json!({ "fileId": fid }));
+        self.pump_download_queue(act);
+    }
+
+    fn pump_download_queue(&mut self, act: &mut Act<'_>) {
+        loop {
+            let next = {
+                let mut model = self.model.borrow_mut();
+                self.downloads.pop_ready(&mut model.download_requested)
+            };
+            let Some((gen, msg_id, fid)) = next else { break };
+            act.call_within::<Telegram>(
+                "telegram_download_file",
+                json!({ "fileId": fid }),
+                DOWNLOAD_WAIT,
+                move |t, result, act| {
+                    let ok = match result {
+                        Ok(val) => {
+                            if gen == t.downloads.generation {
+                                let path = val.as_str().unwrap_or_default();
+                                if !path.is_empty() && t.model.borrow_mut().set_attachment_path(Some(&msg_id), path) {
+                                    act.redraw();
+                                }
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    t.downloads.finish(&mut t.model.borrow_mut().download_requested, fid, ok);
+                    t.pump_download_queue(act);
+                },
+            );
         }
     }
 
@@ -152,8 +238,17 @@ impl Telegram {
     }
 
     fn open_chat(&mut self, id: String, title: String, act: &mut Act<'_>) {
+        self.notify_ui_open(true, act);
+        let lazy_booting = self.model.borrow().is_lazy_booting();
+        let timeout = if lazy_booting { LAZY_READ_WAIT } else { READ_WAIT };
+        self.open_chat_inner(id, title, timeout, lazy_booting, act);
+    }
+
+    fn open_chat_inner(&mut self, id: String, title: String, timeout: Duration, allow_retry: bool, act: &mut Act<'_>) {
         let request = self.next_request();
         self.pending_close.set(false);
+        self.pending_open_retry = None;
+        self.downloads.clear_for_chat();
         let prev_chat = self.model.borrow().open_chat.clone();
         let switched_chat = prev_chat.as_deref() != Some(id.as_str());
         if switched_chat {
@@ -185,12 +280,14 @@ impl Telegram {
         }
         act.send("telegram_open_chat", json!({ "chatId": id.clone() }));
         let chat_id_for_reply = id.clone();
-        act.call_within::<Telegram>("telegram_messages", json!({ "chatId": id.clone() }), READ_WAIT, move |t, result, act| {
+        let retry_title = title;
+        act.call_within::<Telegram>("telegram_messages", json!({ "chatId": id.clone() }), timeout, move |t, result, act| {
             if t.view_request != request {
                 return;
             }
             match result {
                 Ok(value) => {
+                    t.pending_open_retry = None;
                     t.model.borrow_mut().take_messages(&value);
                     t.queue_missing_downloads(act);
                     t.mark_read_if_needed(&chat_id_for_reply, false, act);
@@ -200,6 +297,11 @@ impl Telegram {
                     let mut model = t.model.borrow_mut();
                     model.loading_messages = false;
                     model.error = Some(error);
+                    let same_chat = model.open_chat.as_deref() == Some(chat_id_for_reply.as_str());
+                    drop(model);
+                    if allow_retry && same_chat {
+                        t.pending_open_retry = Some((chat_id_for_reply, retry_title));
+                    }
                 }
             }
             act.redraw();
@@ -339,6 +441,8 @@ impl Telegram {
 
     fn close_chat(&mut self) {
         self.view_request += 1;
+        self.pending_open_retry = None;
+        self.downloads.clear_for_chat();
         self.pending_close.set(false);
         self.clear_draft_pending.set(false);
         {
@@ -376,6 +480,8 @@ impl Telegram {
             // Defer clearing until the exit morph finishes so the closing frame keeps the
             // open thread instead of flashing the chat list.
             self.view_request += 1;
+            self.pending_open_retry = None;
+            self.downloads.clear_for_chat();
             self.pending_close.set(true);
             self.clear_draft_pending.set(!self.draft.text.is_empty());
         } else {
@@ -501,7 +607,8 @@ impl Widget for Telegram {
         Some(out)
     }
 
-    fn shown(&mut self, visible: bool, _act: &mut Act<'_>) {
+    fn shown(&mut self, visible: bool, act: &mut Act<'_>) {
+        self.notify_ui_open(visible, act);
         self.set_shown(visible);
     }
 
@@ -530,7 +637,17 @@ impl Widget for Telegram {
                 act.redraw();
             }
             "telegram-status-update" => {
+                let authorized = payload["authorized"].as_bool().unwrap_or(false)
+                    || payload["authState"].as_str() == Some("Ready");
                 self.model.borrow_mut().take_status(payload);
+                if authorized {
+                    if let Some((chat_id, title)) = self.pending_open_retry.take() {
+                        if !self.pending_close.get() && self.model.borrow().open_chat.as_deref() == Some(chat_id.as_str()) {
+                            self.open_chat_inner(chat_id, title, LAZY_READ_WAIT, false, act);
+                            return;
+                        }
+                    }
+                }
                 act.redraw();
             }
             "telegram-chat-update" => {
@@ -791,14 +908,8 @@ fn panel(v: &View<'_>, widget: &Telegram) -> El {
     let ink = v.ink;
     let mut panel = col().absolute(0.0, 0.0).size(v.frame.w, v.frame.h);
     panel = panel.child(header(v, &model, widget, body, ink));
-    if model.connection != "ready" && !model.connection.is_empty() {
-        panel = panel.child(banner_text(v, match model.connection.as_str() {
-            "connecting" => "Подключение…",
-            "connecting_to_proxy" => "Подключение через прокси…",
-            "updating" => "Обновление…",
-            "waiting_for_network" => "Нет сети",
-            other => other,
-        }, v.theme.status_warn, body));
+    if let Some((msg, color)) = status_banner(&model.connection, v.theme, ink) {
+        panel = panel.child(banner_text(v, msg, color, body));
     } else if let Some(error) = &model.error {
         panel = panel.child(banner_text(v, error, v.theme.status_error, body));
     }
@@ -822,6 +933,29 @@ fn panel(v: &View<'_>, widget: &Telegram) -> El {
     panel
 }
 
+fn header_subtitle(model: &Model) -> String {
+    match (&model.account, &model.account_username) {
+        (Some(name), Some(uname)) if !uname.is_empty() => format!("{name} · @{uname}"),
+        (Some(name), _) => name.clone(),
+        (None, Some(uname)) if !uname.is_empty() => format!("@{uname}"),
+        (None, _) if model.connection == "sleeping" => "Кеш чатов".into(),
+        (None, _) if model.connection == "starting" => "Запуск Telegram…".into(),
+        (None, _) => "Подключение…".into(),
+    }
+}
+
+fn status_banner(connection: &str, theme: &Theme, ink: Color) -> Option<(&'static str, Color)> {
+    match connection {
+        "" | "ready" | "sleeping" => None,
+        "starting" => Some(("Запуск Telegram…", ink.alpha(0.68))),
+        "connecting" => Some(("Подключение…", theme.status_warn)),
+        "connecting_to_proxy" => Some(("Подключение через прокси…", theme.status_warn)),
+        "updating" => Some(("Обновление…", theme.status_warn)),
+        "waiting_for_network" => Some(("Нет сети", theme.status_warn)),
+        _ => Some(("Подключение…", theme.status_warn)),
+    }
+}
+
 fn header(v: &View<'_>, model: &Model, widget: &Telegram, body: Family, ink: Color) -> El {
     let title = if model.open_chat.is_some() && !model.show_settings {
         model.open_title.clone()
@@ -830,12 +964,7 @@ fn header(v: &View<'_>, model: &Model, widget: &Telegram, body: Family, ink: Col
     } else {
         "Telegram".into()
     };
-    let account = match (&model.account, &model.account_username) {
-        (Some(name), Some(uname)) if !uname.is_empty() => format!("{name} · @{uname}"),
-        (Some(name), _) => name.clone(),
-        (None, Some(uname)) if !uname.is_empty() => format!("@{uname}"),
-        (None, _) => "Подключение…".into(),
-    };
+    let account = header_subtitle(model);
     let mut bar = row().key("telegram-header").w_full().h(52.0).px(12.0).items_center().gap(8.0);
     if model.open_chat.is_some() && !model.show_settings {
         let back = v.on::<Telegram>(|t, act| {
@@ -1485,5 +1614,57 @@ mod tests {
         assert_eq!(clamped_neg, 0.0);
         let clamped_max = (tg.chat_offset.get().0 + 500.0f32).clamp(0.0, tg.chat_offset.get().1);
         assert_eq!(clamped_max, 120.0);
+    }
+
+    #[test]
+    fn download_queue_bounds_in_flight_rolls_back_errors_and_resets_on_chat_switch() {
+        let mut q = DownloadQueue::default();
+        let mut requested = HashSet::new();
+        for (i, fid) in [101, 102, 103, 102].into_iter().enumerate() {
+            q.enqueue(&requested, &format!("msg-{i}"), fid);
+        }
+        // Duplicates within pending are collapsed.
+        assert_eq!(q.pending.len(), 3);
+
+        // At most MAX_DOWNLOAD_IN_FLIGHT (2) pop while busy.
+        let p1 = q.pop_ready(&mut requested).expect("first");
+        let p2 = q.pop_ready(&mut requested).expect("second");
+        assert!(q.pop_ready(&mut requested).is_none(), "capped at 2 in-flight");
+        assert_eq!((p1.2, p2.2), (101, 102));
+        assert!(requested.contains(&101) && requested.contains(&102));
+
+        // Failure rolls back `download_requested` so it can be retried; third item pops next.
+        q.finish(&mut requested, p1.2, false);
+        assert!(!requested.contains(&101));
+        let p3 = q.pop_ready(&mut requested).expect("third");
+        assert_eq!(p3.2, 103);
+
+        // Switching chats clears pending items and bumps generation without touching in-flight slots.
+        q.enqueue(&requested, "msg-9", 104);
+        let gen_before = q.generation;
+        q.clear_for_chat();
+        assert_ne!(q.generation, gen_before);
+        assert!(q.pending.is_empty());
+        assert!(!requested.contains(&104));
+        q.finish(&mut requested, p2.2, true);
+        q.finish(&mut requested, p3.2, true);
+        assert_eq!(q.in_flight, 0);
+    }
+
+    #[test]
+    fn lazy_connection_states_suppress_raw_banner_and_connecting_header() {
+        let theme = Theme::normalize(&json!({ "id": "nothing-dark" }));
+        let ink = Color::WHITE;
+        let mut model = Model::default();
+        model.connection = "sleeping".into();
+        assert!(status_banner(&model.connection, &theme, ink).is_none());
+        assert_eq!(header_subtitle(&model), "Кеш чатов");
+
+        model.connection = "starting".into();
+        assert_eq!(status_banner(&model.connection, &theme, ink).map(|(m, _)| m), Some("Запуск Telegram…"));
+        assert_eq!(header_subtitle(&model), "Запуск Telegram…");
+
+        model.connection = "unknown_state".into();
+        assert_eq!(status_banner(&model.connection, &theme, ink).map(|(m, _)| m), Some("Подключение…"));
     }
 }

@@ -6,6 +6,9 @@ use super::*;
 /// hidden or its drawable never arrives. A covered or occluded window doesn't wait for it.
 pub(super) const READY_FALLBACK: Duration = Duration::from_secs(1);
 
+/// Short cooldown before releasing transient `Layers::spare` targets after motion ends.
+pub(super) const SPARE_TRIM_COOLDOWN: Duration = Duration::from_secs(3);
+
 /// Genuine inactivity cooldown before trimming transient GPU pools, staging buffers, and
 /// overflow glyph/image atlas pages so brief widget close/reopen cycles stay warm.
 pub(super) const IDLE_TRIM_COOLDOWN: Duration = Duration::from_secs(12);
@@ -102,6 +105,8 @@ pub(super) struct Win {
     pub(super) steady: Steady,
     /// Last user/animation/non-quiet activity timestamp for deferred idle trimming.
     pub(super) last_activity: Instant,
+    /// Whether `Layers::spare` has already been released since `last_activity`.
+    pub(super) spare_trimmed: bool,
     /// Whether transient GPU/atlas caches have already been trimmed since `last_activity`.
     pub(super) idle_trimmed: bool,
     /// Deferred post-reveal GPU pipeline prewarm state.
@@ -110,11 +115,26 @@ pub(super) struct Win {
     pub(super) redraw: std::cell::Cell<Redraw>,
 }
 
+pub(super) fn next_trim_deadline_for(last_activity: Instant, spare_trimmed: bool, idle_trimmed: bool) -> Option<Instant> {
+    if !spare_trimmed {
+        Some(last_activity + SPARE_TRIM_COOLDOWN)
+    } else if !idle_trimmed {
+        Some(last_activity + IDLE_TRIM_COOLDOWN)
+    } else {
+        None
+    }
+}
+
 impl Win {
-    /// Marks genuine activity so idle resource trimming waits another `IDLE_TRIM_COOLDOWN`.
+    /// Marks genuine activity so idle resource trimming waits another `SPARE_TRIM_COOLDOWN` / `IDLE_TRIM_COOLDOWN`.
     pub(super) fn note_activity(&mut self, now: Instant) {
         self.last_activity = now;
+        self.spare_trimmed = false;
         self.idle_trimmed = false;
+    }
+
+    pub(super) fn next_trim_deadline(&self) -> Option<Instant> {
+        next_trim_deadline_for(self.last_activity, self.spare_trimmed, self.idle_trimmed)
     }
 
     /// Asks for a frame: now, or at the turn's end while the window paints (`Redraw`).
@@ -392,4 +412,12 @@ fn on_ready_runs_for_a_window_launched_occluded_or_hidden() {
     assert_eq!(hidden.ready_deadline(), Some(now + READY_FALLBACK), "the event loop wakes for it");
     assert!(!hidden.ready_due(now + READY_FALLBACK - ms(1)));
     assert!(hidden.ready_due(now + READY_FALLBACK) && hidden.take_ready(), "a window that never draws runs it after the fallback");
+}
+
+#[test]
+fn trim_deadlines_step_from_spare_to_idle_and_stop() {
+    let t0 = Instant::now();
+    assert_eq!(next_trim_deadline_for(t0, false, false), Some(t0 + SPARE_TRIM_COOLDOWN));
+    assert_eq!(next_trim_deadline_for(t0, true, false), Some(t0 + IDLE_TRIM_COOLDOWN));
+    assert_eq!(next_trim_deadline_for(t0, true, true), None);
 }

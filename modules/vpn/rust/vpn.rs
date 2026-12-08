@@ -2198,11 +2198,28 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
     }
 }
 
+/// Maximum time `try_adopt_running_core` waits for an already-spawned pre-boot
+/// `sing-box` to finish initializing Wintun and SOCKS before falling back to a clean restart.
+const ADOPT_READY_MAX: Duration = Duration::from_secs(8);
+/// Portion of `CONNECT_BUDGET` kept free for fallback stop + spawn + TUN + probe.
+const ADOPT_FALLBACK_RESERVE: Duration = Duration::from_secs(45);
+const ADOPT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const ADOPT_HAPP_RECHECK: Duration = Duration::from_secs(1);
+
+fn adopt_wait_deadline(now: Instant, deadline: Instant) -> Option<Instant> {
+    let reserve_cap = deadline.checked_sub(ADOPT_FALLBACK_RESERVE)?;
+    if reserve_cap <= now {
+        return None;
+    }
+    Some(reserve_cap.min(now + ADOPT_READY_MAX))
+}
+
 /// Adopts an already-running `sing-box.exe` pre-started at Windows boot when
 /// `vpn_boot.json` matches `server.key`, both TUN (`TUN_NAME` with the manifest's
-/// literal) and SOCKS are active, and `probe_vpn_transport()` confirms end-to-end
-/// connectivity. Returns `None` (invalidating a stale manifest when needed) so the
-/// caller falls back cleanly to a stop + fresh start.
+/// literal) and SOCKS become active within the bounded adopt window, and
+/// `probe_vpn_transport()` confirms end-to-end connectivity. Returns `None`
+/// (invalidating a stale manifest when needed) so the caller falls back cleanly
+/// to a stop + fresh start.
 fn try_adopt_running_core(
     server: &VpnServer,
     epoch: u64,
@@ -2240,15 +2257,67 @@ fn try_adopt_running_core(
         Ok(false) => {}
         Err(error) => return Some(Err(error)),
     }
-    let tun_up = interface_is_connected(TUN_NAME).unwrap_or(false)
-        && interface_has_address(TUN_NAME, &manifest.tun_literal);
-    let socks_up = port_is_open(SOCKS_PORT);
-    if !tun_up || !socks_up {
-        unidtk_api::log(format!(
-            "vpn: adopt skipped (tun_up={tun_up} socks_up={socks_up} tun={})",
-            manifest.tun_literal
-        ));
-        return None;
+
+    let wait_started = Instant::now();
+    let wait_until = adopt_wait_deadline(wait_started, deadline);
+    let mut last_happ_check = wait_started;
+    let mut logged_waiting = false;
+    loop {
+        if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            unidtk_api::log("vpn: adopt cancelled (epoch changed during readiness wait)");
+            return Some(Err("VPN was disconnected while connecting".into()));
+        }
+        let tun_up = interface_is_connected(TUN_NAME).unwrap_or(false)
+            && interface_has_address(TUN_NAME, &manifest.tun_literal);
+        let socks_up = port_is_open(SOCKS_PORT);
+        if tun_up && socks_up {
+            if logged_waiting {
+                unidtk_api::log(format!(
+                    "vpn: pre-boot sing-box became ready after {}ms (tun={})",
+                    wait_started.elapsed().as_millis(),
+                    manifest.tun_literal
+                ));
+            }
+            break;
+        }
+        let now = Instant::now();
+        if !any_vpn_core_running() {
+            unidtk_api::log(format!(
+                "vpn: adopt skipped (pre-boot sing-box exited after {}ms)",
+                wait_started.elapsed().as_millis()
+            ));
+            return None;
+        }
+        if now.duration_since(last_happ_check) >= ADOPT_HAPP_RECHECK {
+            last_happ_check = now;
+            match active_happ_tun_present() {
+                Ok(true) => {
+                    return Some(Err(
+                        "Happ VPN/TUN is active; disconnect Happ before starting wallpaper VPN"
+                            .into(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        let Some(cap) = wait_until.filter(|cap| now < *cap) else {
+            unidtk_api::log(format!(
+                "vpn: adopt skipped (tun_up={tun_up} socks_up={socks_up} tun={} waited={}ms)",
+                manifest.tun_literal,
+                wait_started.elapsed().as_millis()
+            ));
+            return None;
+        };
+        if !logged_waiting {
+            logged_waiting = true;
+            unidtk_api::log(format!(
+                "vpn: pre-boot sing-box running (tun_up={tun_up} socks_up={socks_up}); waiting up to {}ms for {}",
+                cap.saturating_duration_since(now).as_millis(),
+                manifest.tun_literal
+            ));
+        }
+        std::thread::sleep(ADOPT_POLL_INTERVAL.min(cap.saturating_duration_since(now)));
     }
 
     let now = Instant::now();
@@ -2258,9 +2327,9 @@ fn try_adopt_running_core(
     match probe_vpn_transport(probe_deadline) {
         Ok(latency_ms) => {
             if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-                unidtk_api::log("vpn: adopted connect superseded after probe; stopping core");
-                let nonce = perform_stop();
-                let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
+                // Superseding caller (`disconnect`, `shutdown`, or `select_server`)
+                // owns stopping or replacing the core once we release `lifecycle()`.
+                unidtk_api::log("vpn: adopted connect superseded after probe");
                 return Some(Err("VPN was disconnected while connecting".into()));
             }
             unidtk_api::log(format!(
@@ -2275,9 +2344,7 @@ fn try_adopt_running_core(
         }
         Err(error) => {
             if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-                unidtk_api::log("vpn: adopted connect superseded during failed probe; stopping core");
-                let nonce = perform_stop();
-                let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
+                unidtk_api::log("vpn: adopted connect superseded during failed probe");
                 return Some(Err("VPN was disconnected while connecting".into()));
             }
             unidtk_api::log(format!(
@@ -3649,6 +3716,17 @@ pub fn select_server(runtime: &VpnRuntime, tag: String) -> Result<(), String> {
     if inner.connected {
         drop(inner);
         connect(runtime, Some(tag), None)
+    } else if inner.connecting {
+        // Supersede the in-flight connect (including a bounded pre-boot adopt wait)
+        // so the user's new server choice is never silently overwritten on commit.
+        CONNECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        inner.connecting = false;
+        CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+        inner.selected_tag = Some(tag.clone());
+        drop(inner);
+        sync_vpn_boot_manifest_at(&vpn_boot_path(), auto_connect_on(), &tag, None);
+        publish_vpn_state();
+        connect(runtime, Some(tag), None)
     } else {
         inner.selected_tag = Some(tag.clone());
         drop(inner);
@@ -3877,12 +3955,16 @@ fn subscription_host(url: &str) -> String {
 /// VPN module: it owns the runtime, and its commands read it from here.
 pub struct VpnModule {
     runtime: VpnRuntime,
+    /// Set when initialized by `udtk doctor` dry-run so `shutdown()`/`suspend()`
+    /// never invoke `UniDTKVpnStop` against the live running tunnel.
+    diagnostic: std::sync::atomic::AtomicBool,
 }
 
 impl VpnModule {
     pub fn new() -> Self {
         Self {
             runtime: VpnRuntime::default(),
+            diagnostic: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -3941,6 +4023,8 @@ impl unidtk_api::Module for VpnModule {
 
     fn init(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
         if ctx.is_diagnostic() {
+            self.diagnostic
+                .store(true, std::sync::atomic::Ordering::Release);
             // In diagnostics mode, read only the in-memory settings, without side effects
             settings::read_record(ctx.db().as_ref())?;
             return Ok(());
@@ -4047,12 +4131,18 @@ impl unidtk_api::Module for VpnModule {
     /// is gone: the exit paths off the main thread (`quit_app`, session end) pass
     /// one, because a surviving TUN black-holes the network after the next boot.
     fn shutdown(&self, budget: std::time::Duration) -> Result<(), String> {
+        if self.diagnostic.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         shutdown_and_wait(&self.runtime, budget);
         Ok(())
     }
 
     /// Switched off by the user: the cores stop, nobody waits for the helper.
     fn suspend(&self) -> Result<(), String> {
+        if self.diagnostic.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         shutdown(&self.runtime);
         Ok(())
     }
@@ -4868,5 +4958,37 @@ mod settings_contract_tests {
         assert!(!super::manifest_matches_server(&switched, "sub1/beta"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_wait_deadline_caps_and_reserves_fallback() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        // Full CONNECT_BUDGET (65s): capped at ADOPT_READY_MAX (8s).
+        let full = super::adopt_wait_deadline(now, now + Duration::from_secs(65)).unwrap();
+        assert_eq!(full.duration_since(now), super::ADOPT_READY_MAX);
+
+        // Tight budget (49s): trimmed to 4s so 45s remain for fallback restart.
+        let tight = super::adopt_wait_deadline(now, now + Duration::from_secs(49)).unwrap();
+        assert_eq!(tight.duration_since(now), Duration::from_secs(4));
+
+        // Exhausted budget (<= 45s): no wait, fall back immediately.
+        assert!(super::adopt_wait_deadline(now, now + Duration::from_secs(45)).is_none());
+        assert!(super::adopt_wait_deadline(now, now + Duration::from_secs(20)).is_none());
+    }
+
+    #[test]
+    fn diagnostic_module_shutdown_and_suspend_are_noops() {
+        use std::time::Duration;
+        use unidtk_api::Module as _;
+        let db = std::sync::Arc::new(unidtk_api::InMemoryModuleDb::new());
+        let ctx = unidtk_api::ModuleContext::new_diagnostic("vpn", db);
+        let module = super::VpnModule::new();
+        module.init(ctx).expect("diagnostic init");
+        assert!(module.diagnostic.load(std::sync::atomic::Ordering::Acquire));
+        module.suspend().expect("diagnostic suspend noop");
+        module
+            .shutdown(Duration::from_secs(1))
+            .expect("diagnostic shutdown noop");
     }
 }

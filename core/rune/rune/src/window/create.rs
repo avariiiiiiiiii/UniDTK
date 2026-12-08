@@ -246,6 +246,7 @@ impl<S: 'static> Host<S> {
             #[cfg(target_os = "windows")]
             steady: Steady::Rest,
             last_activity: created_at,
+            spare_trimmed: false,
             idle_trimmed: false,
             prewarm: Prewarm::Waiting,
             redraw: std::cell::Cell::new(Redraw::Idle),

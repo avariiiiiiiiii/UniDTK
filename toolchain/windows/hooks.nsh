@@ -39,6 +39,7 @@
   uni_pre_clean:
   Delete "$INSTDIR\sing-box.exe"
   Delete "$INSTDIR\DirectML.dll"
+  Delete "$INSTDIR\libmpv-2.dll"
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"
   RMDir /r "$INSTDIR\scheduler-tasks"

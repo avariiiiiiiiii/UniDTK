@@ -24,7 +24,7 @@ This glossary defines the terms that the book and the code use. Each entry gives
 
 **Kernel.** The binary `unidtk.exe`, built from `core/kernel`. It is the invisible frame: the IPC server, the event bus, the tray, the storage, and the attachment of the window to the desktop. See [The Kernel](../reference/kernel.md).
 
-**libmpv.** The media playback library. The mp3-player module loads `libmpv-2.dll` through its FFI layer, in `modules/mp3-player/rust/ffi/libmpv.rs`.
+**Audio engine (`symphonia` + `cpal`).** The pure-Rust in-process media playback stack in `modules/mp3-player/rust/playback/engine.rs` (replaces the removed `libmpv-2.dll` FFI layer).
 
 **LIFO stack.** The stack of open surfaces, `SurfaceManager.activeStack`. Escape closes the topmost surface first. The rule is [motion.lifo-stack](../reference/motion.md#r-motion.lifo-stack).
 

@@ -139,7 +139,8 @@ impl Renderer {
             if page.data.is_empty() { changed |= self.images[index].is_some(); self.images[index] = None; continue; }
             if self.images[index].as_ref().is_none_or(|(t, _)| t.width() != page.width || t.height() != page.height) {
                 let texture = Self::image_texture(device, page.width, page.height);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, None);
+                let view = texture.create_view(&Default::default());
+                let bind = Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &self.atlas_view, &view, None);
                 self.images[index] = Some((texture, bind));
                 changed = true;
                 page.dirty = Some((0, page.height));
@@ -202,6 +203,7 @@ impl Renderer {
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
         if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
             self.atlas = Self::atlas_texture(device, true);
+            self.atlas_view = self.atlas.create_view(&Default::default());
             for page in &mut self.atlas_pages { page.0 = Self::atlas_texture(device, true); }
             self.rebind_all(device);
             atlas.invalidate();
@@ -218,7 +220,8 @@ impl Renderer {
         for index in 0..atlas.pages.len() {
             if index >= self.atlas_pages.len() {
                 let texture = Self::atlas_texture(device, filled);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                let view = texture.create_view(&Default::default());
+                let bind = Self::bind_group_views(device, &self.bind_layout, &self.globals, self.outline_view.as_ref(), &view, &view, None);
                 self.atlas_pages.push((texture, bind));
                 atlas_changed = true;
             }

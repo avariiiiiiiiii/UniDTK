@@ -136,7 +136,7 @@ fn header_icon(host: &Host, theme: &Theme, icon: &str, ink: Color) -> El {
         .child(crate::shell::svg_icon(host, icon, 20.0, ink.alpha(0.7)))
 }
 
-fn header(host: &Host, theme: &Theme, h: &Header<'_>, show_icon: bool) -> El {
+fn header(host: &Host, theme: &Theme, h: &Header<'_>, show_icon: bool, clip_radius: Option<f32>) -> El {
     let motion = theme.motion();
     let compact = h.width <= 150.0 && !h.expanded;
     let icon = if show_icon { header_icon(host, theme, h.icon, h.ink) } else { el().size(38.0, 38.0) };
@@ -145,6 +145,9 @@ fn header(host: &Host, theme: &Theme, h: &Header<'_>, show_icon: bool) -> El {
         .hover(theme.bg_elevated.alpha(0.03)).press(theme.bg_elevated.alpha(0.06))
         .hover_motion(motion.tween(motion.duration(crate::motion::Token::Hover), crate::motion::STANDARD), motion.tween(motion.duration(crate::motion::Token::Hover), crate::motion::STANDARD))
         .child(icon);
+    if let Some(r) = clip_radius {
+        head = head.radius(r);
+    }
     if compact {
         return head.justify_center();
     }
@@ -208,22 +211,42 @@ pub struct Frame<'a> {
     pub head: Box<dyn FnOnce(El) -> El + 'a>,
 }
 
-/// Tiles the shell's 64-pt-aligned grain image across `area` starting at `(ox, oy)` inside a clipped parent.
-pub(crate) fn tile_grain(mut parent: El, grain: &Pixels, grain_size: (f32, f32), (ox, oy): (f32, f32), area: (f32, f32)) -> El {
-    let (gw, gh) = grain_size;
+fn tile_grain_rects((ox, oy): (f32, f32), (gw, gh): (f32, f32), area: (f32, f32)) -> Vec<(f32, f32, f32, f32)> {
+    let mut rects = Vec::new();
     if gw <= 0.0 || gh <= 0.0 || area.0 <= 0.0 || area.1 <= 0.0 {
-        return parent;
+        return rects;
     }
     let mut gy = 0.0;
     while gy < area.1 {
+        let th = (area.1 - gy).min(gh);
         let mut gx = 0.0;
         while gx < area.0 {
-            parent = parent.child(el().absolute(ox + gx, oy + gy).size(gw, gh).pixels(grain));
+            let tw = (area.0 - gx).min(gw);
+            if tw > 0.0 && th > 0.0 {
+                rects.push((ox + gx, oy + gy, tw, th));
+            }
             gx += gw;
         }
         gy += gh;
     }
+    rects
+}
+
+/// Tiles the shell's 64-pt-aligned grain image across `area` starting at `(ox, oy)` inside a clipped parent,
+/// clamping edge tiles to `area` so grain never bleeds past the card bounds.
+pub(crate) fn tile_grain(mut parent: El, grain: &Pixels, grain_size: (f32, f32), origin: (f32, f32), area: (f32, f32)) -> El {
+    for (x, y, tw, th) in tile_grain_rects(origin, grain_size, area) {
+        parent = parent.child(el().absolute(x, y).size(tw, th).pixels(grain));
+    }
     parent
+}
+
+/// Whether `inside` of a card requires `clip_rounded(radius)` (an isolated `Rgba16Float` layer).
+/// Static closed non-strip cards with no sheen/grain (folders and padded bare cards in
+/// `nothing-dark`) paint directly into the card pass without allocating a per-card layer target;
+/// `open`, `strip` (Telegram), and `Sea Glass` (`sheen`/`grain`) keep it.
+fn inside_needs_clip_rounded(clear: bool, open: bool, strip: bool, theme: &Theme) -> bool {
+    !clear && (open || strip || theme.glass_grain > 0.0 || theme.glass_sheen > 0.0)
 }
 
 /// The card: an element the size of its box at the box's place, holding the visible window.
@@ -241,7 +264,8 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
     // Inside the clip: the jelly sheen, wash and grain, the content, the header, the zone.
     let mut inside = el().absolute(0.0, 0.0).size(window.w, window.h);
     // `overflow: visible` on a card that paints nothing: the LEDs' glow is not cut at its edge.
-    if !f.clear {
+    let clip_inside = inside_needs_clip_rounded(f.clear, open, f.strip, theme);
+    if clip_inside {
         inside = inside.clip_rounded(radius);
     }
     let painted_box = if open { (f.frame.w, f.frame.h) } else { (window.w, window.h) };
@@ -282,13 +306,13 @@ pub fn view(host: &Host, f: Frame<'_>) -> El {
         if open {
             // The card is laid out at its box from the first frame: the header sits at the
             // box's top, and only its icon flies from the tile into it.
-            inside = inside.child(wire_head(shift(el(), 0.0, 0.0).child(header(host, theme, &Header { width: f.frame.w, ..*h }, false))));
+            inside = inside.child(wire_head(shift(el(), 0.0, 0.0).child(header(host, theme, &Header { width: f.frame.w, ..*h }, false, None))));
             let from = header_icon_at(f.tile.w, false);
             let to = header_icon_at(f.frame.w, true);
             let at = (tile_in_box.x + from.0 + (to.0 - (tile_in_box.x + from.0)) * progress, tile_in_box.y + from.1 + (to.1 - (tile_in_box.y + from.1)) * progress);
             flying_icon = Some(shift(header_icon(host, theme, h.icon, h.ink), at.0, at.1));
         } else {
-            inside = inside.child(wire_head(el().child(header(host, theme, &Header { width: window.w, ..*h }, true))));
+            inside = inside.child(wire_head(el().child(header(host, theme, &Header { width: window.w, ..*h }, true, (!clip_inside).then_some(radius)))));
         }
     }
     if let Some(icon) = flying_icon {
@@ -429,5 +453,29 @@ mod tests {
         assert_ne!(classic.radius_strip, classic.radius_card);
         assert_eq!(tile_radius(&sea, false), sea.radius_card);
         assert_eq!(tile_radius(&classic, false), classic.radius_card);
+    }
+
+    #[test]
+    fn inside_clip_rounded_keeps_strip_sea_glass_and_open_skips_static_nothing_dark() {
+        let sea = Theme::normalize(&serde_json::json!({ "id": "sea-glass" }));
+        let dark = Theme::normalize(&serde_json::json!({ "id": "nothing-dark" }));
+        assert!(!inside_needs_clip_rounded(false, false, false, &dark), "closed static card in flat dark skips clip_rounded");
+        assert!(inside_needs_clip_rounded(false, false, true, &dark), "Telegram strip keeps clip_rounded");
+        assert!(inside_needs_clip_rounded(false, true, false, &dark), "open card keeps clip_rounded");
+        assert!(inside_needs_clip_rounded(false, false, false, &sea), "Sea Glass sheen/grain keeps clip_rounded");
+        assert!(!inside_needs_clip_rounded(true, false, true, &sea), "clear cards never clip");
+    }
+
+    #[test]
+    fn tile_grain_clamps_edge_tiles_to_area() {
+        let rects = tile_grain_rects((0.0, 0.0), (64.0, 64.0), (100.0, 80.0));
+        assert_eq!(rects, vec![
+            (0.0, 0.0, 64.0, 64.0),
+            (64.0, 0.0, 36.0, 64.0),
+            (0.0, 64.0, 64.0, 16.0),
+            (64.0, 64.0, 36.0, 16.0),
+        ]);
+        let grain = rune::Pixels::new();
+        let _ = tile_grain(rune::el::el(), &grain, (64.0, 64.0), (0.0, 0.0), (100.0, 80.0));
     }
 }

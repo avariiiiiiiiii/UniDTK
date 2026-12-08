@@ -197,6 +197,10 @@ impl Model {
         self.error = None;
     }
 
+    pub fn is_lazy_booting(&self) -> bool {
+        matches!(self.connection.as_str(), "sleeping" | "starting")
+    }
+
     pub fn take_status(&mut self, value: &Value) {
         self.connection = value["connectionState"].as_str().unwrap_or_default().to_string();
         self.auth_state = value["authState"].as_str().unwrap_or_default().to_string();
@@ -607,5 +611,20 @@ mod tests {
         ]));
         assert_eq!(added, 1);
         assert_eq!(model.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["8", "10", "11"]);
+    }
+
+    #[test]
+    fn lazy_worker_states_sleeping_and_starting_are_recognized() {
+        let mut model = Model::default();
+        model.take_status(&json!({ "connectionState": "sleeping", "authState": "sleeping" }));
+        assert_eq!(model.connection, "sleeping");
+        assert!(model.is_lazy_booting());
+
+        model.take_status(&json!({ "connectionState": "starting", "authState": "starting" }));
+        assert_eq!(model.connection, "starting");
+        assert!(model.is_lazy_booting());
+
+        model.take_status(&json!({ "connectionState": "ready", "authState": "Ready" }));
+        assert!(!model.is_lazy_booting());
     }
 }

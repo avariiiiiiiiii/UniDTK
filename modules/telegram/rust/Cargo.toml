@@ -21,5 +21,10 @@ dirs = "5"
 version = "0.58"
 features = [
   "Win32_Foundation",
-  "Win32_System_LibraryLoader"
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_Threading"
 ]
