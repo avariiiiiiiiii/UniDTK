@@ -185,7 +185,10 @@ fn start_in(dir: &Path) -> i32 {
         helper_log_in(dir, "start: the data directory is a link; refusing to start an elevated core");
         return 1;
     }
-    let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+    let Some(_lock) = acquire_helper_lock(dir, Duration::from_secs(5)) else {
+        helper_log_in(dir, "start: helper lock busy for 5s; refusing unlocked start");
+        return 1;
+    };
     start_in_locked(dir, &logs)
 }
 
@@ -195,12 +198,7 @@ fn is_our_core(path: &str) -> bool {
 }
 
 fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
-    let exe = singbox_exe();
     let config = dir.join("singbox_config.json");
-    if !exe.exists() {
-        helper_log_in(dir, &format!("start: sing-box not found at {}", exe.display()));
-        return 1;
-    }
     if !config.exists() {
         helper_log_in(dir, "start: singbox_config.json missing");
         return 1;
@@ -227,8 +225,16 @@ fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
         return 1;
     };
     if plan.get("engine").is_some() {
+        let xray = unidtk_api::paths::xray_exe();
+        if !xray.exists() {
+            helper_log_in(dir, &format!("start: Xray not found at {}", xray.display()));
+            return 1;
+        }
+        let core_log = dir.join("singbox.log");
+        rotate(&core_log, CORE_LOG_LIMIT);
+        ensure_firewall_rule(dir, &xray);
         let flags = CREATE_NO_WINDOW | DETACHED_PROCESS | NORMAL_PRIORITY_CLASS;
-        return match unidtk_mod_vpn::xray_core::start_plan(&plan, flags) {
+        return match unidtk_mod_vpn::xray_core::start_plan_with_log(&plan, flags, Some(&core_log)) {
             Ok(mut child) => {
                 if std::fs::write(dir.join("vpn_core.pid"), child.id().to_string()).is_err() {
                     let _ = child.kill();
@@ -239,11 +245,17 @@ fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
                 helper_log_in(dir,&format!("start: spawned Xray pid {}", child.id()));
                 0
             }
-            Err(_) => {
-                helper_log_in(dir,"start: Xray launch or validation failed");
+            Err(err) => {
+                helper_log_in(dir, &format!("start: Xray launch or validation failed: {err}"));
                 1
             }
         };
+    }
+
+    let exe = singbox_exe();
+    if !exe.exists() {
+        helper_log_in(dir, &format!("start: sing-box not found at {}", exe.display()));
+        return 1;
     }
 
     rotate(&dir.join("singbox.log"), CORE_LOG_LIMIT);
@@ -321,7 +333,10 @@ fn boot_start(dir: &Path) -> i32 {
     let started = Instant::now();
     loop {
         if has_ipv4_default_route() {
-            let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+            let Some(_lock) = acquire_helper_lock(dir, Duration::from_secs(5)) else {
+                helper_log_in(dir, "boot-start: helper lock busy for 5s; skipping");
+                return 0;
+            };
             // Re-validate manifest and live core AFTER waiting: the user may have
             // logged on, disabled auto-connect, switched servers, or already started
             // sing-box while we were waiting for WAN.
@@ -378,6 +393,9 @@ fn stop_in(dir: &Path) -> i32 {
         return 1;
     }
     let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
+    if _lock.is_none() {
+        helper_log_in(dir, "stop: helper lock busy for 5s; proceeding so done-marker is still written");
+    }
     enable_debug_privilege(dir);
     let request = std::fs::read_to_string(dir.join("vpn_stop.cutoff")).unwrap_or_default();
     let mut lines = request.lines().map(str::trim);

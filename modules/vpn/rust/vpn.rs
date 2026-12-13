@@ -8,6 +8,7 @@ use serde_json::json;
 use unidtk_api::paths::vpn_helper_exe;
 
 mod hwid;
+mod ru_routing;
 mod settings;
 mod subscription;
 /// Verified native profiles and trusted helper hand-off.
@@ -986,7 +987,7 @@ fn resolve_dials(servers: &[VpnServer]) -> std::collections::HashMap<String, Res
     use std::collections::HashMap;
     let mut dials = HashMap::new();
     for server in servers {
-        if server.xray.is_some() || dials.contains_key(&server.host) {
+        if dials.contains_key(&server.host) {
             continue;
         }
         let dial = resolve_ipv4(&server.host);
@@ -1100,6 +1101,7 @@ fn build_singbox_config(
         json!({ "type": "direct", "tag": "direct" }),
     ];
 
+    let ru_domains = ru_routing::singbox_domain_suffixes();
     let rules = vec![
         // Self-bypass needs no `process_name` rule on Windows: `auto_detect_interface`
         // binds every outbound socket to the physical NIC (`IP_UNICAST_IF`), `sing-tun`
@@ -1109,9 +1111,17 @@ fn build_singbox_config(
         // `MAX_LONG_PATH` heap churn and process cache.
         json!({ "action": "sniff" }),
         json!({ "action": "hijack-dns", "protocol": "dns" }),
-        // Keep Russian domains on the normal network interface; all
-        // other TUN traffic uses `proxy`.
-        json!({ "outbound": "direct", "domain_suffix": [".ru"] }),
+        // Drop local multicast/broadcast noise before it ever hits the proxy or ISP.
+        json!({ "action": "reject", "ip_cidr": ["224.0.0.0/4", "255.255.255.255/32"] }),
+        // Reject UDP/443 (QUIC/HTTP3) cleanly so Chromium falls back to TCP/HTTPS
+        // immediately instead of stalling on VLESS-Vision/TCP-proxy UDP/443 rejections.
+        json!({ "action": "reject", "network": "udp", "port": 443 }),
+        // Keep LAN/private ranges and Russian domains + Russian IPv4 allocations
+        // (RIPE NCC `RU` slice) on the normal network interface; many Russian sites
+        // pull `.com`/`.net` assets from Russian clouds whose IPs foreign VPN exits drop.
+        json!({ "outbound": "direct", "ip_is_private": true }),
+        json!({ "outbound": "direct", "domain_suffix": ru_domains.clone() }),
+        json!({ "outbound": "direct", "ip_cidr": ru_routing::ipv4_cidrs() }),
     ];
 
     json!({
@@ -1121,23 +1131,38 @@ fn build_singbox_config(
         // recording startup, routing, and handshake errors.
         "log": { "level": "warn", "output": singbox_log, "timestamp": true },
         "dns": {
-            // Resolve through the proxy, NOT `direct`. Sending system DNS as
-            // plaintext UDP straight to 8.8.8.8 gets blocked or hijacked on
-            // many restricted networks, so names fail to resolve and the tunnel
-            // looks "connected but nothing loads". Routing DNS over the proxy
-            // keeps resolution working and avoids a DNS leak. Use DNS over TCP
-            // (`type: "tcp"`) rather than plain UDP: UDP-over-VLESS relay is
-            // flaky and slow to warm up, whereas TCP rides the same reliable
-            // stream as the rest of the tunnel.
+            // Split TCP DNS: foreign names resolve over TCP through `proxy` so
+            // restricted networks cannot hijack UDP/53 and UDP-over-VLESS flakiness
+            // is avoided; Russian domains resolve directly via domestic TCP DNS for
+            // low latency and Russian GeoDNS answers.
             //
             // `type`/`server` is the post-1.12 DNS server form; the legacy
-            // `address: "tcp://…"` shape was removed in sing-box 1.14 (and
-            // `sing-box check` rejects it outright).
+            // `address: "tcp://…"` shape was removed in sing-box 1.14.
             //
             // Only the user's traffic resolves here. The proxy's own address is
-            // already the literal `dial`, so the cycle sing-box used to detect
-            // (`dns-proxy` -> `proxy` -> needs the proxy's hostname) cannot form.
-            "servers": [{ "type": "tcp", "tag": "dns-proxy", "server": "8.8.8.8", "detour": "proxy" }]
+            // already the literal `dial`, so no DNS bootstrap loop can form.
+            "servers": [
+                {
+                    "type": "tcp",
+                    "tag": "dns-proxy",
+                    "server": ru_routing::PROXY_DNS_PRIMARY,
+                    "detour": "proxy"
+                },
+                {
+                    "type": "tcp",
+                    "tag": "dns-direct",
+                    "server": ru_routing::RU_DNS_PRIMARY,
+                    "detour": "direct"
+                }
+            ],
+            "rules": [
+                {
+                    "domain_suffix": ru_domains,
+                    "server": "dns-direct"
+                }
+            ],
+            "final": "dns-proxy",
+            "strategy": "ipv4_only"
         },
         "inbounds": [
             {
@@ -2109,19 +2134,31 @@ fn port_is_open(port: u16) -> bool {
     .is_ok()
 }
 
-fn ensure_binaries_present() -> Result<(), String> {
-    let singbox = singbox_exe();
-    if !singbox.exists() {
-        return Err(format!(
-            "{} not found at {} (bundled build missing?)",
-            unidtk_api::paths::VPN_CORE_EXE_NAME,
-            singbox.display()
-        ));
+fn ensure_binaries_present(need_singbox: bool, need_xray: bool) -> Result<(), String> {
+    if need_singbox {
+        let singbox = singbox_exe();
+        if !singbox.exists() {
+            return Err(format!(
+                "{} not found at {} (bundled build missing?)",
+                unidtk_api::paths::VPN_CORE_EXE_NAME,
+                singbox.display()
+            ));
+        }
+    }
+    if need_xray {
+        let xray = unidtk_api::paths::xray_exe();
+        if !xray.exists() {
+            return Err(format!(
+                "{} not found at {} (bundled build missing?)",
+                unidtk_api::paths::XRAY_CORE_EXE_NAME,
+                xray.display()
+            ));
+        }
     }
     let helper = vpn_helper_exe();
     if !helper.exists() {
         return Err(format!(
-            "vpn-helper.exe not found at {} (run `shell build` to install it)",
+            "vpn-helper.exe not found at {} (run `udtk build` to install it)",
             helper.display()
         ));
     }
@@ -2413,7 +2450,13 @@ fn bring_up(
     deadline: Instant,
     allow_adopt: bool,
 ) -> Result<BringUpResult, String> {
-    ensure_binaries_present()?;
+    ensure_binaries_present(server.xray.is_none(), server.xray.is_some())?;
+    let engine_name = if server.xray.is_some() { "Xray" } else { "sing-box" };
+    let engine_exe = if server.xray.is_some() {
+        unidtk_api::paths::xray_exe()
+    } else {
+        singbox_exe()
+    };
     let superseded = || CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch;
     // A core this bring-up started is stopped again before it reports anything: the
     // disconnect that superseded it may have run its own stop before the start.
@@ -2423,11 +2466,14 @@ fn bring_up(
         let _ = wait_until_stopped(Duration::from_secs(5), nonce.as_deref());
         message.to_string()
     };
-    unidtk_api::log(format!("vpn: bring_up tag={} allow_adopt={allow_adopt}", server.tag));
+    unidtk_api::log(format!(
+        "vpn: bring_up tag={} engine={} allow_adopt={allow_adopt}",
+        server.tag, engine_name
+    ));
     unidtk_api::log(format!(
         "vpn: core log singbox={} exe={}",
         singbox_log_path().display(),
-        singbox_exe().display()
+        engine_exe.display()
     ));
 
     if allow_adopt {
@@ -2437,12 +2483,15 @@ fn bring_up(
     }
 
     // Start dial resolution and baseline direct-IP lookup here so both overlap
-    // stop/Happ checks (`#538`); IPv4 literals fast-path without spawning a thread.
+    // preflight/stop/Happ checks (`#538`); IPv4 literals fast-path without spawning
+    // a thread. Both engines require a pre-resolved IPv4 literal: Xray's TUN
+    // `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]` otherwise blocks its own
+    // bootstrap hostname lookup on Windows.
+    let dial_lookup = begin_dial_resolution(&server.host);
     if let Some(profile) = &server.xray {
         // Validate the actual engine before stopping a prior tunnel.
         xray_core::preflight(profile)?;
     }
-    let dial_lookup = server.xray.is_none().then(|| begin_dial_resolution(&server.host));
     // Baseline reading — whatever this machine's exit IP is right now (ISP or
     // a still-live previous tunnel). Compared against the "post-connect"
     // reading after the probe; result feeds `ip_unverified` (informational).
@@ -2494,7 +2543,22 @@ fn bring_up(
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
         return Err("VPN was disconnected while connecting".into());
     }
-    let dial = dial_lookup.map(finish_dial_resolution).transpose()?;
+    let dial = match finish_dial_resolution(dial_lookup) {
+        Ok(ip) => ip,
+        Err(first_err) if ran_stop => {
+            // If the previous tunnel was dead/blackholed while `dial_lookup` ran in
+            // parallel with `perform_stop()`, DNS now has a clean ISP path after
+            // `wait_until_stopped()` — retry once before failing.
+            unidtk_api::log(format!(
+                "vpn: dial resolve failed while stopping prior tunnel ({first_err}); retrying cleanly"
+            ));
+            if superseded() {
+                return Err("VPN was disconnected while connecting".into());
+            }
+            resolve_ipv4(&server.host)?
+        }
+        Err(err) => return Err(err),
+    };
 
     // The TUN is chosen now, after the old adapter is gone (its address must not
     // block the candidate) and before the config is written.
@@ -2503,20 +2567,24 @@ fn bring_up(
     unidtk_api::log(format!("vpn: tun address {tun} ({} held ranges)", occupied.len()));
 
     let singbox_cfg = if let Some(profile) = &server.xray {
-        xray_core::plan(profile, &tun)
+        xray_core::plan(profile, &tun, &dial)
     } else {
-        build_singbox_config(server, dial.as_deref().ok_or("missing sing-box dial")?, &tun)
+        build_singbox_config(server, &dial, &tun)
     };
     std::fs::write(
         singbox_config_path(),
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
     )
-    .map_err(|e| format!("write sing-box config failed: {e}"))?;
+    .map_err(|e| format!("write {engine_name} config failed: {e}"))?;
+    // Invalidate `tun_literal` before starting the new core so a failed or
+    // cancelled connect never leaves an unverified config eligible for
+    // `boot-start` on the next Windows boot. Written with `&tun_literal` only
+    // after `probe_vpn_transport()` succeeds.
     sync_vpn_boot_manifest_at(
         &vpn_boot_path(),
         auto_connect_on(),
         &server.key,
-        Some(&tun_literal),
+        Some(""),
     );
     // Schema validation (`sing-box check`) spawns a full cold copy of the core.
     // Skip it on the happy path; run it in `!tun_ready` only when the spawned core
@@ -2654,10 +2722,10 @@ fn bring_up(
     }
     if !tun_ready {
         unidtk_api::log("vpn: wallpaper TUN interface never became connected");
-        let has_new_log = server.xray.is_none() && log_singbox_delta("singbox", &log_path, log_offset, 40);
+        let has_new_log = log_singbox_delta("singbox", &log_path, log_offset, 40);
         spawn_network_snapshot("singbox-failed");
         let schema_err = if server.xray.is_some() {
-            Some("Xray did not bring up the TUN interface; check the VPN helper status".to_owned())
+            None
         } else if spawned_exited_early || has_new_log {
             let err = validate_singbox_config(&singbox_config_path()).err();
             if let Some(ref e) = err {
@@ -2667,7 +2735,7 @@ fn bring_up(
         } else {
             None
         };
-        // Happ can come up in the ~5s it took sing-box to fail, i.e. after our
+        // Happ can come up in the ~5s it took the core to fail, i.e. after our
         // last check above — surface that as the likely cause instead of the
         // generic message, since users otherwise have no way to tell "server
         // is dead" apart from "Happ is fighting you for the TUN".
@@ -2678,11 +2746,12 @@ fn bring_up(
             return Err(err);
         }
         return Err(if happ_suspect {
-            "sing-box could not bring up the wallpaper TUN interface — Happ's VPN/TUN is active \
-             and likely conflicting; fully quit Happ (not just its toggle) and try again"
-                .into()
+            format!(
+                "{engine_name} could not bring up the wallpaper TUN interface — Happ's VPN/TUN is active \
+                 and likely conflicting; fully quit Happ (not just its toggle) and try again"
+            )
         } else {
-            "sing-box did not bring up the wallpaper TUN interface (see singbox.log)".into()
+            format!("{engine_name} did not bring up the wallpaper TUN interface (see singbox.log)")
         });
     }
     // SOCKS inbound readiness: the probe below (and the status watchdog) talk
@@ -2727,11 +2796,13 @@ fn bring_up(
         std::thread::sleep(POLL_INTERVAL);
     }
     if !socks_ready {
-        unidtk_api::log("vpn: sing-box socks port never opened");
+        unidtk_api::log(format!("vpn: {engine_name} socks port never opened"));
         let _ = log_singbox_delta("singbox", &log_path, log_offset, 40);
         let stop_nonce = perform_stop();
         let _ = wait_until_stopped(Duration::from_secs(3), stop_nonce.as_deref());
-        return Err("sing-box did not open its local SOCKS port in time (see singbox.log)".into());
+        return Err(format!(
+            "{engine_name} did not open its local SOCKS port in time (see singbox.log)"
+        ));
     }
 
     let now = Instant::now();
@@ -2752,6 +2823,15 @@ fn bring_up(
     if superseded() {
         return Err(abandon("VPN was disconnected while connecting"));
     }
+
+    // Persist the verified TUN literal only after end-to-end probe success so
+    // `boot-start` only pre-launches known-good configs.
+    sync_vpn_boot_manifest_at(
+        &vpn_boot_path(),
+        auto_connect_on(),
+        &server.key,
+        Some(&tun_literal),
+    );
 
     // Off the hot path, on a detached thread: status()'s watchdog polls the
     // SOCKS port again within ~200ms of connect() committing, so anything
@@ -3008,7 +3088,6 @@ pub fn ping_all(
 
     let settings_store = store()?;
     let snapshot = settings_store.snapshot(subscription_revision)?;
-    ensure_binaries_present()?;
     ensure_servers(runtime, settings_store, &snapshot)?;
     let (servers, no_servers, revision) = {
         let inner = runtime.inner.lock().unwrap();
@@ -3020,11 +3099,15 @@ pub fn ping_all(
     if servers.is_empty() {
         return Err(no_servers);
     }
+    ensure_binaries_present(
+        servers.iter().any(|s| s.xray.is_none()),
+        servers.iter().any(|s| s.xray.is_some()),
+    )?;
     unidtk_api::log(format!("vpn: ping_all start (via proxy GET), {} servers", servers.len()));
 
     let base_port = find_free_port_range(servers.len());
     let dials = resolve_dials(&servers);
-    let _xray_probes = xray_core::start_probes(&servers, base_port)?;
+    let _xray_probes = xray_core::start_probes(&servers, base_port, &dials)?;
     let guard = if servers.iter().any(|server| server.xray.is_none()) {
         let cfg = build_multi_ping_config(&servers, base_port, &dials);
         let cfg_path = ping_dir().join(format!("singbox_ping_{base_port}.json"));
@@ -3113,7 +3196,7 @@ pub fn ping_all(
                     let port = base_port + i as u16;
                     // A server whose name cannot be dialled is not probed: its reason is
                     // the answer, and probing it only burned the budget.
-                    let unreachable = match dials.get(&servers[i].host).filter(|_| servers[i].xray.is_none()) {
+                    let unreachable = match dials.get(&servers[i].host) {
                         Some(Err(reason)) => Some(reason.clone()),
                         _ => None,
                     };
@@ -3951,6 +4034,15 @@ pub fn auto_connect_on_startup(runtime: VpnRuntime) {
         let mut logged_route_wait = false;
         const NETWORK_WAIT_BACKOFF_MS: [u64; 4] = [300, 500, 1000, 2000];
         loop {
+            if any_vpn_core_running() {
+                // A pre-boot core is already up: skip waiting on system DNS
+                // (which may itself be blackholed if the pre-boot server IP rotated)
+                // and let `connect_internal(..., allow_adopt=true)` adopt or recover.
+                unidtk_api::log(
+                    "vpn: auto-connect found running pre-boot VPN core; skipping DNS wait to adopt or recover",
+                );
+                break;
+            }
             let network_ready = if is_ip_literal {
                 Ok(has_ipv4_default_route())
             } else {
@@ -4350,6 +4442,59 @@ mod subscription_tests {
         assert_eq!(tun["stack"], "system");
         assert_eq!(tun["udp_nat_max"], 256);
         assert_eq!(config["log"]["level"], "warn");
+    }
+
+    #[test]
+    fn singbox_config_splits_tcp_dns_rejects_quic_and_bypasses_private_and_ru_ips() {
+        let server = parse_vless_line(
+            "vless://id@ess.example:443?security=reality&sni=ess.example&pbk=k&sid=s&flow=xtls-rprx-vision#ess",
+        )
+        .unwrap();
+        let config = build_singbox_config(&server, "64.188.82.140", "172.31.0.1/30");
+
+        // Split TCP DNS: proxy primary + fallback, direct domestic for RU domains, IPv4-only.
+        let dns_servers = config["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().any(|s| s["tag"] == "dns-proxy" && s["type"] == "tcp" && s["detour"] == "proxy"));
+        assert!(dns_servers.iter().any(|s| s["tag"] == "dns-direct" && s["type"] == "tcp" && s["detour"] == "direct"));
+        assert_eq!(config["dns"]["final"], "dns-proxy");
+        assert_eq!(config["dns"]["strategy"], "ipv4_only");
+        let dns_rules = config["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "dns-direct"
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == ".ru") && a.iter().any(|v| v == "vk.com"))
+        }));
+
+        // Route rules: sniff -> hijack-dns -> reject UDP/443 -> private direct -> RU domains & RU IPv4 CIDRs direct.
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "sniff");
+        assert_eq!(rules[1]["action"], "hijack-dns");
+        assert!(rules.iter().any(|r| {
+            r["action"] == "reject" && r["network"] == "udp" && r["port"] == 443
+        }));
+        assert!(rules.iter().any(|r| r["outbound"] == "direct" && r["ip_is_private"] == true));
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "direct"
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == ".ru") && a.iter().any(|v| v == "flocktory.com"))
+        }));
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "direct"
+                && r["ip_cidr"]
+                    .as_array()
+                    .is_some_and(|a| a.len() >= 5_000)
+        }));
+    }
+
+    #[test]
+    fn resolve_dials_covers_native_xray_servers_too() {
+        let mut s = server("ip-xray");
+        s.host = "31.77.122.6".into();
+        s.xray = Some(serde_json::json!({"outbounds":[]}));
+        let dials = super::resolve_dials(&[s]);
+        assert_eq!(dials.get("31.77.122.6").and_then(|r| r.as_ref().ok()).map(String::as_str), Some("31.77.122.6"));
     }
 
     #[test]
