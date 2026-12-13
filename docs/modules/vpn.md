@@ -18,7 +18,8 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | :--- | :--- |
 | [modules/vpn/rust/vpn.rs](../../modules/vpn/rust/vpn.rs) | The module: subscription, configuration, connect, disconnect, status, shutdown. |
 | [subscription_xray.rs](../../modules/vpn/rust/subscription_xray.rs) | Decode Xray profiles; use the compact sing-box representation only when lossless. |
-| [xray_core.rs](../../modules/vpn/rust/xray_core.rs) | Validate native graphs, generate app-owned listeners, check the pinned executable and test the configuration. |
+| [xray_core.rs](../../modules/vpn/rust/xray_core.rs) | Validate native graphs, substitute pre-resolved IPv4 dial literals (`unidtk-xray-v2`), generate app-owned listeners and split routing/DNS, check the pinned executable, and test the configuration. |
+| [ru_routing.rs](../../modules/vpn/rust/ru_routing.rs) | Shared Russian direct-routing policy and embedded `ru_ipv4.bin` (collapsed RIPE NCC `RU` IPv4 CIDRs, regenerated with `opt/singbox/update-ru-cidrs.ps1`). |
 | [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache. |
 | [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops either bundled VPN engine with the rights of its scheduled task. |
 | [modules/vpn/native/lib.rs](../../modules/vpn/native/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
@@ -40,9 +41,9 @@ Binaries live next to the program (`unidtk-vpn-core.exe`, `unidtk-xray-core.exe`
 | :--- | :--- | :--- |
 | `vpn_settings.json` | legacy import | Subscription URL, auto-connect flag, last server tag and home-server settings. Its subscription, auto-connect and home server move into the settings contract at start-up (`migrate_settings`), the rest into the module's record; the file is removed after commit. |
 | `vpn_servers.json` | legacy import | Cache of the parsed server list. An explicit empty redb list supersedes this file after a subscription change. |
-| `singbox_config.json` | the module | The configuration sing-box runs with. |
-| `singbox.log` | sing-box | Log file of the running core. |
-| `vpn_core.pid` | the helper | PID of the running `unidtk-vpn-core.exe`. |
+| `singbox_config.json` | the module | The sing-box config or versioned `unidtk-xray-v2` plan the elevated helper runs. |
+| `singbox.log` | active VPN core | Rotated log file of the running `unidtk-vpn-core.exe` or `unidtk-xray-core.exe` (warnings and errors only). |
+| `vpn_core.pid` | the helper | PID of the running `unidtk-vpn-core.exe` or `unidtk-xray-core.exe`. |
 | `vpn_stop.cutoff` | the module | The stop request: a nonce on line 1. |
 | `vpn_stop.done` | the helper | The nonce of the stop that has finished. |
 | `logs/vpn_helper.log` | the helper | Log of helper actions, one timestamped line each; moved to `.1` past 1 MB. |
@@ -152,9 +153,11 @@ The parsed list is kept in the module's store (`servers_cache`), so a restart do
 
 ## Step 3: Choosing the engine
 
-Native profiles use the Xray version pinned by executable SHA-256. Before stopping a previous tunnel, the module runs the engine in configuration-test mode. The helper accepts only the versioned profile plan and a private /30, validates it again, generates its own loopback SOCKS and TUN inbounds and writes the resulting configuration to the child process on stdin. The original DNS and routing graph takes precedence; single-outbound profiles without routing get the app's local .ru exception. The two engines share the lifecycle, PID marker and readiness checks. Adoption requires a matching engine and, for Xray, the same saved graph.
+Native profiles use the Xray version pinned by executable SHA-256. Before stopping a previous tunnel, the module runs the engine in configuration-test mode (`preflight`) and resolves the server hostname to an IPv4 literal in parallel (`resolve_ipv4`). The helper accepts only the versioned `unidtk-xray-v2` plan carrying a validated private `/30` TUN address and a non-loopback IPv4 `dial` literal, validates it again, substitutes `dial` into the primary outbound while preserving implicit `tlsSettings.serverName`, `wsSettings.host`, and `xhttpSettings.host`, generates its own IPv4-only TUN (`autoSystemRoutingTable: ["0.0.0.0/0"]` so `misconfigtun` WFP-blocks IPv6 cleanly) and loopback SOCKS inbounds, redirects Xray's `warning`-level log (`access: "none"`) to the rotated `singbox.log`, ensures the Windows Firewall inbound allow rule for `unidtk-xray-core.exe`, and writes the resulting JSON to the child process on stdin. Substituting the pre-resolved IPv4 `dial` avoids a Windows bootstrap deadlock where Xray's `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]` blocks its own initial hostname lookup.
 
-A latency check is different from a connection. It uses only ephemeral loopback SOCKS inputs. Independent chains get independent engines so that their DNS or routing cannot affect the other probes. The module bounds that fan-out. A successful configuration check proves format support, not remote reachability.
+When a native profile supplies its own DNS and routing graph, that graph takes precedence; single-outbound native profiles without routing receive the same shared policy as sing-box (`ru_routing.rs`): split TCP DNS (`tcp://8.8.8.8` + `1.1.1.1` via proxy; domestic `tcp+local://77.88.8.8` + `77.88.8.1` with `skipFallback: true` for Russian domains), `domainStrategy: "IPIfNonMatch"`, multicast/broadcast dropped, private LAN direct, Russian domains (`.ru`, `.xn--p1ai`, `.su`, and major Russian CDNs) plus the embedded RIPE NCC `RU` IPv4 table (`ru_ipv4.bin`, ~8,700 collapsed CIDRs) routed direct, and `udp:443` (QUIC) blocked on TCP-based protocols (VLESS/Trojan) while left open for Hysteria 2. Direct IPv4 matching is necessary because many Russian sites load `.com`/`.net` assets hosted on Russian clouds whose IPs foreign VPN exits drop; blocking UDP/443 prevents Chromium QUIC stalls against VLESS `xtls-rprx-vision` rejections. The two engines share the lifecycle, PID marker, and readiness checks. Adoption requires a matching engine and, for Xray, the same saved graph.
+
+A latency check (`vpn_ping_all`) is different from a connection. It resolves distinct hosts once for both engines (`resolve_dials`), uses only ephemeral loopback SOCKS inbounds, and launches independent Xray instances for graphs with custom DNS or routing so probes cannot interfere with each other. The module bounds that fan-out. A successful configuration check proves format support, not remote reachability.
 
 ### The sing-box configuration
 
@@ -199,26 +202,36 @@ Its `server` is an IPv4 literal, resolved once per connect by `resolve_ipv4` (a 
 
 ### 3.3 DNS
 
-DNS goes through the proxy, over TCP:
+Both engines use split DNS over TCP (`ipv4_only` / `UseIPv4`):
 
-```rust
-"servers": [{ "type": "tcp", "tag": "dns-proxy", "server": "8.8.8.8", "detour": "proxy" }]
+```json
+"dns": {
+    "servers": [
+        { "type": "tcp", "tag": "dns-proxy", "server": "8.8.8.8", "detour": "proxy" },
+        { "type": "tcp", "tag": "dns-direct", "server": "77.88.8.8", "detour": "direct" }
+    ],
+    "rules": [{ "domain_suffix": [".ru", ".xn--p1ai", ".su", "..."], "server": "dns-direct" }],
+    "final": "dns-proxy",
+    "strategy": "ipv4_only"
+}
 ```
 
-The comment explains both choices. Plain UDP DNS to 8.8.8.8 is often blocked or hijacked, so names stop resolving and the tunnel looks broken. Routing DNS through the proxy also avoids a DNS leak. TCP is used because UDP over VLESS is slow to warm up.
+Foreign names resolve over TCP through `proxy`: plain UDP DNS to `8.8.8.8` is often blocked or hijacked on restricted networks, and UDP-over-VLESS relay is slower to warm up than TCP. Russian domains resolve directly over TCP via domestic DNS (`77.88.8.8`, plus `77.88.8.1` fallback in Xray with `skipFallback: true` so foreign names never leak to domestic DNS) for low latency and Russian GeoDNS answers.
 
-This server now serves only the user's traffic. As long as the outbound's `server` was the proxy's own hostname, sing-box had to resolve that hostname through this very server, whose detour is the outbound waiting for it. It detected the cycle and every dial failed with `DNS resolution loop detected: dns-proxy -> dns-proxy`, while the TUN and the SOCKS port came up and the connect reported success (#538). The literal removes the cycle; the entry is still needed for everything the user's own traffic looks up.
+This server handles only the user's traffic. Because the proxy outbound's `server` is already the pre-resolved IPv4 literal `dial`, neither engine ever forms a DNS bootstrap loop (`#538`) or hits its own WFP DNS leak filter while dialling the proxy.
 
 ### 3.4 Route rules
 
-The rules are checked in this order:
+The sing-box rules are checked in this order (and single-outbound Xray profiles apply the same policy):
 
 1. `action: sniff` reads the domain name from the connection, so that domain rules work.
-2. `action: hijack-dns` takes DNS queries into sing-box's own DNS.
-3. `domain_suffix: [".ru"]` goes to `direct`. Russian domains use the normal network.
+2. `action: hijack-dns` takes DNS queries into the core's split TCP DNS.
+3. Multicast and broadcast (`224.0.0.0/4`, `255.255.255.255/32`) are rejected/dropped before hitting the tunnel.
+4. `udp:443` (QUIC/HTTP3) is rejected on TCP-based proxies (sing-box VLESS/Trojan and Xray non-Hysteria profiles) so Chromium falls back cleanly to TCP/HTTPS instead of stalling on `xtls-rprx-vision` UDP/443 rejections.
+5. `ip_is_private: true` (RFC1918/link-local LAN ranges) goes to `direct`.
+6. Russian domains (`ru_routing::singbox_domain_suffixes()`) and the embedded RIPE NCC `RU` IPv4 CIDR slice (`ru_routing::ipv4_cidrs()`) go to `direct`.
 
 Self-bypass does not require a `process_name` rule on Windows: `auto_detect_interface: true` binds outbound sockets to the physical NIC (`IP_UNICAST_IF`), `sing-tun` disables `WeakHostSend`, `strict_route: true` registers a WFP `ALE_APP_ID` permit rule for the core process, and the proxy address is already resolved to an IPv4 literal. Omitting `process_name` avoids instantiating `windowsSearcher` and its per-lookup heap allocations.
-5. If the home server is enabled, `ip_cidr: [<subnet>]` goes to `lan-home`. The default subnet is `192.168.31.0/24`.
 
 Everything else goes to `final: "proxy"`.
 
@@ -298,18 +311,18 @@ If the epoch is unchanged, `connect()`:
 
 `bring_up()` runs these steps in order:
 
-1. `ensure_binaries_present()` checks that `unidtk-vpn-core.exe` and `vpn-helper.exe` exist.
-2. A thread reads the current public IP without the tunnel. This is the baseline for later comparison. It runs in parallel with everything below. The proxy's own hostname is resolved on a second thread beside it (`resolve_ipv4`, 4-second bound); its failure is the connect's error, and no configuration is written.
-3. `perform_stop()` fires the stop protocol, and `wait_until_stopped` waits for it, at most 10 s of the budget. If the wait times out, the connect fails with `previous VPN processes did not shut down in time`.
+1. `ensure_binaries_present()` checks that the required engine binary (`unidtk-vpn-core.exe` or `unidtk-xray-core.exe`) and `vpn-helper.exe` exist.
+2. A thread reads the current public IP without the tunnel. This is the baseline for later comparison. It runs in parallel with everything below. The proxy's own hostname is resolved to an IPv4 literal on a second thread beside it (`resolve_ipv4`, 4-second bound) for both engines; if a prior dead tunnel was stopped during `bring_up()`, one clean retry runs after `wait_until_stopped()` before failing.
+3. `perform_stop()` fires the stop protocol (skipped on a clean cold state), and `wait_until_stopped` waits for it, at most 10 s of the budget. If the wait times out, the connect fails with `previous VPN processes did not shut down in time`.
 4. `active_happ_tun_present()` refuses to continue if a Happ tunnel is active (Step 7).
 5. If port 12908 is still open, the connect is refused.
 6. A disconnect or shutdown that ran during the wait above ends the connect here: the epoch in `CONNECT_EPOCH` no longer matches, so nothing is started.
-7. The TUN address is picked for this run (3.1), the configuration is built, written, and validated (Step 3).
-8. Happ is checked a second time, because the steps above can take several seconds.
-9. `task_start("UniDTKSingbox")` starts sing-box through the helper.
-10. The module polls for the `wallpaper-tun` interface: 20 checks, 250 ms apart. That is at most about 5 seconds. Every check first reads the epoch: a disconnect that arrived meanwhile stops the core this connect started (`abandon`) and ends the connect, so its core cannot outlive the switch even when the disconnect's own stop ran earlier. Each check also reads the adapter's address and accepts only the /30 chosen in step 7. If the interface never appears, it logs the last lines of `singbox.log`, runs `perform_stop()`, and returns an error. The error says whether Happ is the likely cause.
-11. The module polls for port 12908 the same way, 20 checks, 250 ms apart.
-12. `probe_vpn_transport()` asks through the SOCKS port until one request is answered or 10 s pass (`PROBE_BUDGET`, within the connect's budget). It cycles through IP literals and hostnames, plain HTTP and TLS (`https://1.1.1.1/`, `http://cp.cloudflare.com/generate_204`, `http://1.1.1.1/cdn-cgi/trace`, `https://8.8.8.8/`, `http://www.gstatic.com/generate_204`), each request bounded by what is left: a cold tunnel fails the two IP-literal HTTPS endpoints while a hostname's plain 204 answers, and DNS over the tunnel may not be warm yet. Any HTTP response, even a 4xx, counts as proof that the transport works. When none answers, the connect is refused: the core is stopped and `vpn_status.error` reads `the server carries no traffic: <the last error>`. Before session 151 a failed probe was only a warning, and the switch said "on" while nothing passed.
+7. The TUN address is picked for this run (3.1), the configuration is built and written (Step 3), and `vpn_boot.json`'s `tun_literal` is cleared before starting so a failed or cancelled connect cannot be pre-started on the next boot.
+8. Happ is checked a second time when `perform_stop()` ran, because stopping can take several seconds.
+9. `task_start("UniDTKSingbox")` starts the chosen engine through the helper (which holds `vpn_helper.lock` and refuses unlocked starts).
+10. The module polls for the `wallpaper-tun` interface with PID awareness (up to 25 s spawn wait + 15 s TUN bring-up budget). Every check first reads the epoch: a disconnect that arrived meanwhile stops the core this connect started (`abandon`) and ends the connect. Each check also reads the adapter's address and accepts only the `/30` chosen in step 7. If the interface never appears, it logs the tail delta of `singbox.log`, runs `perform_stop()`, and returns an error that names the active engine and whether Happ is the likely cause.
+11. The module polls for port 12908 up to 5 s.
+12. `probe_vpn_transport()` asks through the SOCKS port until one request is answered or the probe budget expires. Only after the probe passes and `CONNECT_EPOCH` still matches does `bring_up()` persist the verified `tun_literal` into `vpn_boot.json`. When none answers, the connect is refused: the core is stopped and `vpn_status.error` reads `the server carries no traffic: <the last error>`.
 
 The reason a connect gave travels to both panels: `vpn_status.error` carries it, the Rune panel draws it under the switch, and the WebView panel writes it into `.vpn-error`. Before #538 nothing drew that field, so a refused connect flipped the switch back without a word.
 
@@ -389,7 +402,7 @@ When the module is enabled, `init` calls `auto_connect_on_startup`. That functio
 1. It stops if `auto_connect` is off in the settings.
 2. It stops if there is no subscription URL.
 3. It takes the target server: `last_tag` if set, otherwise `default_tag`.
-4. It waits, up to 90 seconds (`AUTO_CONNECT_NETWORK_WAIT`), until the subscription's host resolves: at logon the network often comes up after the app, and a connect before it would be refused for carrying no traffic (5.2).
+4. If a pre-boot VPN core is already running (`any_vpn_core_running()`), it breaks immediately into `connect_internal(..., allow_adopt=true)` so a healthy core is adopted at once and a core with a stale rotated IP is replaced without stalling on blackholed DNS; otherwise it waits up to 90 seconds (`AUTO_CONNECT_NETWORK_WAIT`) for an IPv4 default route (for an IP literal) or for the target host to resolve.
 5. It tries `connect()` up to four times, pausing 2, 5 and 10 seconds after a failure. Before each step it checks again that `auto_connect` is still on and that `MANUAL_DISCONNECT` is not set.
 
 Two flags are kept apart on purpose. `auto_connect` is the user's preference, "reconnect on next launch". `MANUAL_DISCONNECT` is process-local: a manual disconnect stops an auto-connect that is still retrying, but it does not change the preference. A manual connect does not change the preference either.
