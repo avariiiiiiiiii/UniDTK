@@ -87,3 +87,97 @@ trojan://00000000-0000-0000-0000-000000000000@x.example:443#Zero%20password";
     assert_eq!(servers.iter().map(|s| s.tag.as_str()).collect::<Vec<_>>(), ["Real"]);
     assert_eq!(comments, ["❌ Ваше приложение", "Notice two", "Zero password"]);
 }
+
+fn happ_profile(protocol: &str) -> serde_json::Value {
+    let (settings, stream) = if protocol == "vless" {
+        (serde_json::json!({"vnext":[{"address":"edge.example","port":443,
+            "users":[{"id":"11111111-2222-4333-8444-555555555555","encryption":"none","flow":"xtls-rprx-vision"}]}]}),
+         serde_json::json!({"network":"tcp","security":"reality","realitySettings":{
+            "serverName":"front.example","fingerprint":"firefox","publicKey":"fixtureKey","shortId":"aabb"}}))
+    } else {
+        (serde_json::json!({"servers":[{"address":"edge.example","port":443,"password":"fixture-password"}]}),
+         serde_json::json!({"network":"raw","security":"tls","tlsSettings":{"serverName":"front.example","alpn":["h2"]}}))
+    };
+    serde_json::json!({
+        "remarks":"Example node",
+        "meta":{"serverDescription":"Example group"},
+        "log":{"loglevel":"warning"},
+        "inbounds":[{"listen":"127.0.0.1","protocol":"socks","tag":"socks","port":10808,"settings":{"udp":true}}],
+        "outbounds":[{"tag":"proxy","protocol":protocol,"settings":settings,"streamSettings":stream}]
+    })
+}
+
+#[test]
+fn happ_xray_object_array_and_base64_keep_supported_servers() {
+    use base64::Engine;
+    let vless = happ_profile("vless");
+    let trojan = happ_profile("trojan");
+    let (servers, skipped) = super::parse_body(&vless.to_string()).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(servers[0].sni, "front.example");
+    assert_eq!(servers[0].fp, "firefox");
+    assert_eq!(servers[0].pbk, "fixtureKey");
+    assert_eq!(servers[0].sid, "aabb");
+    assert_eq!(servers[0].flow, "xtls-rprx-vision");
+    let body = serde_json::to_string_pretty(&[vless, trojan]).unwrap();
+    for body in [format!("\u{feff}{body}"), base64::engine::general_purpose::STANDARD.encode(body)] {
+        let (servers, skipped) = super::parse_body(&body).unwrap();
+        assert_eq!((servers.len(), skipped), (2, 0));
+        assert_eq!(servers[1].uuid, "fixture-password");
+        let dial = crate::build_singbox_outbound(&servers[1], "proxy", "192.0.2.1");
+        assert_eq!(dial["tls"]["insecure"], false);
+        assert_eq!(dial["tls"]["alpn"], serde_json::json!(["h2"]));
+        assert!(dial["tls"].get("utls").is_none());
+    }
+}
+
+#[test]
+fn incompatible_xray_transport_and_policy_never_import_as_a_simpler_tunnel() {
+    let good = happ_profile("trojan");
+    let mut chained = good.clone();
+    chained["outbounds"][0]["streamSettings"]["sockopt"] = serde_json::json!({"dialerProxy":"side"});
+    let mut xhttp = good.clone();
+    xhttp["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("xhttp");
+    let mut routes = good.clone();
+    routes["routing"] = serde_json::json!({"rules":[]});
+    let mut unsafe_tls = good.clone();
+    unsafe_tls["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"] = serde_json::json!(true);
+    let mut masks = good.clone();
+    masks["outbounds"][0]["streamSettings"]["finalMask"] = serde_json::json!({"tcp":[]});
+    let cfg = serde_json::to_string(&[chained, xhttp, routes, unsafe_tls, masks, good]).unwrap();
+    let (servers, skipped) = super::parse_body(&cfg).unwrap();
+    assert_eq!((servers.len(), skipped), (1, 5));
+    assert!(super::parse_body("[{invalid]").is_err());
+}
+
+#[test]
+fn legacy_plain_and_unpadded_base64_still_use_the_same_uri_codec() {
+    use base64::Engine;
+    let line = "vless://id@edge.example:443?security=tls#example";
+    for candidate in [line.to_string(), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(line)] {
+        let (servers, skipped) = super::parse_body(&candidate).unwrap();
+        assert_eq!((servers.len(), skipped), (1, 0));
+        let outbound = crate::build_singbox_outbound(&servers[0], "proxy", "192.0.2.1");
+        assert_eq!(outbound["tls"]["insecure"], true);
+        assert_eq!(outbound["tls"]["alpn"], serde_json::json!(["h2", "http/1.1"]));
+    }
+}
+
+#[test]
+fn current_libxray_flat_vless_and_renamed_reality_key_are_preserved() {
+    let mut profile = happ_profile("vless");
+    profile["outbounds"][0]["settings"] = serde_json::json!({
+        "address":"edge.example","port":443,"id":"11111111-2222-4333-8444-555555555555",
+        "encryption":"none","flow":"xtls-rprx-vision"});
+    profile["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("raw");
+    let cfg = &mut profile["outbounds"][0]["streamSettings"]["realitySettings"];
+    cfg.as_object_mut().unwrap().remove("publicKey");
+    cfg["password"] = serde_json::json!("currentKey");
+    let (servers, skipped) = super::parse_body(&profile.to_string()).unwrap();
+    assert_eq!((servers.len(), skipped), (1, 0));
+    let out = crate::build_singbox_outbound(&servers[0], "proxy", "192.0.2.1");
+    assert_eq!(out["tls"]["reality"]["public_key"], "currentKey");
+    profile["outbounds"][0]["streamSettings"]["realitySettings"]["publicKey"] = serde_json::json!("differentKey");
+    let (servers, skipped) = super::parse_body(&profile.to_string()).unwrap();
+    assert_eq!((servers.len(), skipped), (0, 1));
+}

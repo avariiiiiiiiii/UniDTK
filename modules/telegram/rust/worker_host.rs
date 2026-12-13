@@ -535,17 +535,44 @@ impl WorkerHost {
     }
 
     pub(crate) fn set_ui_open(self: &Arc<Self>, open: bool, configured_ready: bool) {
-        let should_wake = {
+        let (should_wake, should_close_chat) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let was_ui_open = st.ui_open;
+            let was_open_chat = st.open_chat_active;
             st.ui_open = open;
-            st.last_activity = Instant::now();
+            if !open {
+                // Closing the panel always closes the visible thread; clearing this flag here
+                // guarantees the 5-minute idle reaper cannot stay wedged if the UI skipped
+                // sending an explicit `telegram_close_chat`.
+                st.open_chat_active = false;
+            }
+            if open || was_ui_open {
+                st.last_activity = Instant::now();
+            }
+            let running = matches!(st.lifecycle, Lifecycle::Running(_));
             let wake = open
                 && configured_ready
                 && !st.shutdown
                 && matches!(st.lifecycle, Lifecycle::Stopped { .. } | Lifecycle::Stopping);
             self.cvar.notify_all();
-            wake
+            (wake, !open && was_open_chat && running && !st.shutdown)
         };
+        if should_close_chat {
+            let host = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("tg-worker-close-chat".into())
+                .spawn(move || {
+                    if host.state.lock().unwrap_or_else(|e| e.into_inner()).ui_open {
+                        return;
+                    }
+                    let _ = host.try_call_if_running(
+                        "telegram_close_chat",
+                        &json!({ "chatId": Value::Null }),
+                        Duration::from_secs(3),
+                        false,
+                    );
+                });
+        }
         if should_wake {
             // Immediately reflect "starting" in the UI before spawn completes.
             self.emit_local_status("starting");
@@ -564,7 +591,9 @@ impl WorkerHost {
     pub(crate) fn set_open_chat(&self, active: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.open_chat_active = active;
-        st.last_activity = Instant::now();
+        if active || st.ui_open {
+            st.last_activity = Instant::now();
+        }
         self.cvar.notify_all();
     }
 
@@ -600,6 +629,7 @@ impl WorkerHost {
         cmd: &str,
         args: &Value,
         timeout: Duration,
+        touch_activity: bool,
     ) -> Option<Result<Value, String>> {
         let worker = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -607,14 +637,16 @@ impl WorkerHost {
                 Lifecycle::Running(w) => {
                     let w = Arc::clone(w);
                     st.active_rpcs += 1;
-                    st.last_activity = Instant::now();
+                    if touch_activity {
+                        st.last_activity = Instant::now();
+                    }
                     w
                 }
                 _ => return None,
             }
         };
         let res = self.send_rpc(&worker, cmd, args, timeout);
-        self.release_rpc();
+        self.release_rpc(touch_activity);
         Some(res)
     }
 
@@ -625,14 +657,16 @@ impl WorkerHost {
     ) -> Result<Value, String> {
         let worker = self.ensure_running_and_acquire_rpc()?;
         let res = self.send_rpc(&worker, cmd, args, DEFAULT_RPC_TIMEOUT);
-        self.release_rpc();
+        self.release_rpc(true);
         res
     }
 
-    fn release_rpc(&self) {
+    fn release_rpc(&self, touch_activity: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active_rpcs = st.active_rpcs.saturating_sub(1);
-        st.last_activity = Instant::now();
+        if touch_activity {
+            st.last_activity = Instant::now();
+        }
         self.cvar.notify_all();
     }
 
@@ -681,7 +715,7 @@ impl WorkerHost {
 
     fn ensure_running(self: &Arc<Self>) -> Result<Arc<LiveWorker>, String> {
         let w = self.ensure_running_and_acquire_rpc()?;
-        self.release_rpc();
+        self.release_rpc(true);
         Ok(w)
     }
 
@@ -1050,6 +1084,7 @@ impl WorkerHost {
             active_account_id: g.active_account_id.clone(),
             accounts,
             connection_state: phase_str.into(),
+            my_user_id: None,
         }
     }
 
@@ -1324,6 +1359,67 @@ mod tests {
         assert!(!should_unload_idle(false, true, 0, t, t));
         assert!(!should_unload_idle(false, false, 1, t, t));
         assert!(!should_unload_idle(false, false, 0, Duration::from_secs(299), t));
+    }
+
+    #[test]
+    fn set_ui_open_false_clears_open_chat_active() {
+        let mut st = HostState {
+            lifecycle: Lifecycle::Stopped { cooldown_until: None },
+            ui_open: true,
+            open_chat_active: true,
+            active_rpcs: 0,
+            last_activity: Instant::now() - Duration::from_secs(400),
+            shutdown: false,
+            next_gen: 1,
+        };
+        st.ui_open = false;
+        st.open_chat_active = false;
+        assert!(should_unload_idle(
+            st.ui_open,
+            st.open_chat_active,
+            st.active_rpcs,
+            st.last_activity.elapsed(),
+            WORKER_IDLE_UNLOAD,
+        ));
+    }
+
+    #[test]
+    fn passive_rpc_and_close_when_collapsed_do_not_reset_idle_clock() {
+        let stale = Instant::now() - Duration::from_secs(320);
+        let mut st = HostState {
+            lifecycle: Lifecycle::Stopped { cooldown_until: None },
+            ui_open: false,
+            open_chat_active: false,
+            active_rpcs: 0,
+            last_activity: stale,
+            shutdown: false,
+            next_gen: 1,
+        };
+        // Passive RPC acquire + release (`touch_activity == false`) must preserve `last_activity`.
+        st.active_rpcs += 1;
+        assert!(!should_unload_idle(
+            st.ui_open,
+            st.open_chat_active,
+            st.active_rpcs,
+            st.last_activity.elapsed(),
+            WORKER_IDLE_UNLOAD,
+        ));
+        st.active_rpcs -= 1;
+        // Repeated collapsed close must not reset `last_activity`.
+        let was_ui_open = st.ui_open;
+        st.ui_open = false;
+        st.open_chat_active = false;
+        if st.ui_open || was_ui_open {
+            st.last_activity = Instant::now();
+        }
+        assert_eq!(st.last_activity, stale);
+        assert!(should_unload_idle(
+            st.ui_open,
+            st.open_chat_active,
+            st.active_rpcs,
+            st.last_activity.elapsed(),
+            WORKER_IDLE_UNLOAD,
+        ));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use unidtk_mod_micrographics as micrographics;
 
 mod hotkeys;
 mod input;
+mod layout;
 mod touchpad;
 mod ipc;
 mod library_migration;

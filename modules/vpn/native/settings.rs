@@ -126,7 +126,9 @@ impl Settings for VpnPane {
                 col().key(format!("vpn-group-state:{index}")).w_full().gap(2.0).px(10.0).py(8.0).radius(9.0).fill(look.well.alpha(0.18))
                     .child(text(title.to_string()).font(look.font(13.0, 500.0)).color(look.fg).single_line().truncate())
                     .child(text(state).font(look.font(12.0, 400.0)).color(if alarm { look.status_error } else { look.fg.alpha(0.72) }).wrap())
-                    .child(text(format!("Идентификатор устройства: {}", group["device_id"].as_str().unwrap_or_default()))
+                    .child(text(group["device_id"].as_str().map_or_else(
+                            || "Идентификатор передаёт только резолвер".to_owned(),
+                            |id| format!("Идентификатор устройства: {id}")))
                         .font(look.font(11.0, 400.0)).color(look.fg.alpha(0.6)).wrap_anywhere()),
             );
         }

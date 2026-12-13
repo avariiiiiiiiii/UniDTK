@@ -1,3 +1,5 @@
+mod extras;
+mod interaction;
 mod worker_host;
 pub use worker_host::run_worker_stdio;
 
@@ -274,6 +276,8 @@ pub struct TelegramStatus {
     /// "connecting_to_proxy" | "updating" | "waiting_for_network" | …
     #[serde(default)]
     pub connection_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -303,6 +307,14 @@ pub struct TelegramChat {
     pub has_subchats: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_read_outbox_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_inbox_message_id: Option<String>,
+    #[serde(default)]
+    pub has_protected_content: bool,
+    #[serde(default)]
+    pub is_marked_unread: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,6 +389,16 @@ pub struct TelegramMessage {
     pub media_album_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_edited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sending_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<i64>,
+    pub can_be_saved: bool,
+    pub can_retry: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -389,6 +411,8 @@ pub struct TelegramSendRequest {
     /// username) is translated; anything else is dropped.
     pub entities: Option<Vec<Value>>,
     pub reply_to_message_id: Option<String>,
+    pub reply_quote: Option<String>,
+    pub reply_quote_position: Option<usize>,
     #[serde(alias = "threadId", alias = "topicId")]
     pub message_thread_id: Option<i64>,
 }
@@ -408,6 +432,8 @@ pub struct TelegramSendAttachmentRequest {
     pub path: String,
     pub caption: Option<String>,
     pub reply_to_message_id: Option<String>,
+    pub reply_quote: Option<String>,
+    pub reply_quote_position: Option<usize>,
     #[serde(alias = "threadId", alias = "topicId")]
     pub message_thread_id: Option<i64>,
 }
@@ -491,6 +517,57 @@ pub struct TelegramCallbackQueryRequest {
 pub struct TelegramForumTopicsRequest {
     pub chat_id: String,
     pub query: Option<String>,
+    pub cursor: Option<ForumTopicsCursor>,
+    #[serde(default)]
+    pub linked_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumTopicsCursor {
+    pub date: i64,
+    pub message_id: i64,
+    pub topic_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramMuteRequest {
+    pub chat_id: String,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramPinChatRequest {
+    pub chat_id: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramMarkUnreadRequest {
+    pub chat_id: String,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramChatActionRequest {
+    pub chat_id: String,
+    #[serde(alias = "threadId", alias = "topicId")]
+    pub message_thread_id: Option<i64>,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramSearchMessagesRequest {
+    pub chat_id: String,
+    pub query: String,
+    #[serde(alias = "threadId", alias = "topicId")]
+    pub message_thread_id: Option<i64>,
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -545,6 +622,8 @@ pub struct TelegramConfig {
     pub active_account_id: Option<String>,
     #[serde(default)]
     pub accounts: Vec<TelegramAccount>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", skip_deserializing)]
+    pub api_hash_configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -576,6 +655,25 @@ static VPN_EVENTS_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 /// The user switched the module off; unlike `SHUTTING_DOWN` this one comes back.
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramChatFolder {
+    pub id: i32,
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramFoldersSnapshot {
+    pub folders: Vec<TelegramChatFolder>,
+    #[serde(default)]
+    pub main_chat_list_position: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CachedChatsSnapshot {
@@ -583,8 +681,70 @@ struct CachedChatsSnapshot {
     chats: Vec<TelegramChat>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedFoldersSnapshot {
+    account_id: String,
+    folders: Vec<TelegramChatFolder>,
+    #[serde(default)]
+    main_chat_list_position: usize,
+}
+
 fn chat_cache_key(account_id: &str) -> String {
     format!("chat_cache_v1:{account_id}")
+}
+
+fn folders_cache_key(account_id: &str) -> String {
+    format!("folders_cache_v1:{account_id}")
+}
+
+fn save_cached_folders(account_id: &str, snap: &TelegramFoldersSnapshot) {
+    let Some(db) = TELEGRAM_DB.get() else { return };
+    if account_id.is_empty() {
+        return;
+    }
+    let stored = CachedFoldersSnapshot {
+        account_id: account_id.to_string(),
+        folders: snap.folders.clone(),
+        main_chat_list_position: snap.main_chat_list_position,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&stored) {
+        if let Err(error) = db.kv_set(&folders_cache_key(account_id), &bytes) {
+            unidtk_api::log(format!("telegram: saving folders cache failed: {error}"));
+        }
+    }
+}
+
+fn clear_cached_folders(account_id: &str) {
+    let Some(db) = TELEGRAM_DB.get() else { return };
+    if account_id.is_empty() {
+        return;
+    }
+    let stored = CachedFoldersSnapshot {
+        account_id: account_id.to_string(),
+        folders: Vec::new(),
+        main_chat_list_position: 0,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&stored) {
+        let _ = db.kv_set(&folders_cache_key(account_id), &bytes);
+    }
+}
+
+fn load_cached_folders_for(account_id: &str) -> Option<TelegramFoldersSnapshot> {
+    let db = TELEGRAM_DB.get()?;
+    let Ok(Some(bytes)) = db.kv_get(&folders_cache_key(account_id)) else {
+        return None;
+    };
+    let Ok(stored) = serde_json::from_slice::<CachedFoldersSnapshot>(&bytes) else {
+        return None;
+    };
+    if stored.account_id != account_id {
+        return None;
+    }
+    Some(TelegramFoldersSnapshot {
+        folders: stored.folders,
+        main_chat_list_position: stored.main_chat_list_position,
+    })
 }
 
 fn save_cached_chats(account_id: &str, mut chats: Vec<TelegramChat>) {
@@ -658,6 +818,16 @@ fn restore_cached_chats_core(
         let g = inner.lock().unwrap();
         (g.active_account_id.clone(), g.account_epoch)
     };
+    if let Some(cached_folders) = load_cached_folders_for(&account_id) {
+        let mut g = inner.lock().unwrap();
+        if g.active_account_id == account_id
+            && g.account_epoch == account_epoch
+            && (replace_existing || g.folders.is_empty())
+        {
+            g.folders = cached_folders.folders;
+            g.main_chat_list_position = cached_folders.main_chat_list_position;
+        }
+    }
     let Ok(Some(bytes)) = db.kv_get(&chat_cache_key(&account_id)) else {
         return None;
     };
@@ -1245,6 +1415,22 @@ pub(crate) struct TelegramInner {
     /// Chats currently in TDLib's Archive list. This is kept separate from Main
     /// so list updates can move a chat without losing its message/topic state.
     archived_chats: HashMap<String, TelegramChat>,
+    /// Scope maintained from TDLib chat & supergroup updates.
+    supergroup_chats: HashMap<i64, String>,
+    group_forums: HashMap<i64, bool>,
+    group_links: HashMap<i64, (Option<i64>, Option<i64>)>,
+    /// Ordered explicit chat IDs from updateCommunityFullInfo.
+    community_members: HashMap<i64, Vec<i64>>,
+    /// User's real Telegram chat folders from TDLib `updateChatFolders`, in Telegram order.
+    folders: Vec<TelegramChatFolder>,
+    /// 0-based index where Telegram's "All Chats" tab sits among `folders`.
+    main_chat_list_position: usize,
+    /// folder_id -> unread unmuted chat count from `updateUnreadChatCount`.
+    folder_unread: HashMap<i32, u32>,
+    /// folder_id -> (chat_id -> (order, is_pinned)) from `chatListFolder` positions.
+    folder_positions: HashMap<i32, HashMap<String, (i64, bool)>>,
+    /// Folder ids whose `loadChats(chatListFolder)` already reached TDLib 404.
+    folder_chats_exhausted: HashSet<i32>,
     /// Message history cache. Keyed by `chat_id` for the main chat and by
     /// `chat_id::<thread_id>` for forum topic threads so topic history never
     /// mixes with the general chat (see `cache_key_for`).
@@ -1352,6 +1538,15 @@ impl TelegramInner {
             last_td_load_failure: None,
             chats: HashMap::new(),
             archived_chats: HashMap::new(),
+            supergroup_chats: HashMap::new(),
+            group_forums: HashMap::new(),
+            group_links: HashMap::new(),
+            community_members: HashMap::new(),
+            folders: Vec::new(),
+            main_chat_list_position: 0,
+            folder_unread: HashMap::new(),
+            folder_positions: HashMap::new(),
+            folder_chats_exhausted: HashSet::new(),
             messages: HashMap::new(),
             users: HashMap::new(),
             user_statuses: HashMap::new(),
@@ -1410,6 +1605,66 @@ impl TelegramInner {
         );
     }
 
+    fn folders_snapshot(&self) -> TelegramFoldersSnapshot {
+        let folders = self
+            .folders
+            .iter()
+            .map(|f| {
+                let mut item = f.clone();
+                if let Some(&u) = self.folder_unread.get(&f.id) {
+                    item.unread = u;
+                }
+                item
+            })
+            .collect();
+        TelegramFoldersSnapshot {
+            folders,
+            main_chat_list_position: self.main_chat_list_position,
+        }
+    }
+
+    fn clear_folder_runtime_state(&mut self, clear_list: bool) {
+        self.folder_positions.clear();
+        self.folder_chats_exhausted.clear();
+        self.folder_unread.clear();
+        if clear_list {
+            self.folders.clear();
+            self.main_chat_list_position = 0;
+            self.supergroup_chats.clear();
+            self.group_forums.clear();
+            self.group_links.clear();
+            self.community_members.clear();
+        }
+    }
+
+    fn record_single_folder_position(&mut self, chat_id: &str, position: &Value) {
+        let Some(list) = position.get("list") else { return };
+        if list.get("@type").and_then(Value::as_str) != Some("chatListFolder") {
+            return;
+        }
+        let Some(folder_id) = list.get("chat_folder_id").and_then(Value::as_i64).map(|v| v as i32) else {
+            return;
+        };
+        let order = json_i64(position.get("order")).unwrap_or(0);
+        if order == 0 {
+            if let Some(map) = self.folder_positions.get_mut(&folder_id) {
+                map.remove(chat_id);
+            }
+        } else {
+            let pinned = position.get("is_pinned").and_then(Value::as_bool).unwrap_or(false);
+            self.folder_positions
+                .entry(folder_id)
+                .or_default()
+                .insert(chat_id.to_string(), (order, pinned));
+        }
+    }
+
+    fn record_folder_positions(&mut self, chat_id: &str, positions: &[Value]) {
+        for pos in positions {
+            self.record_single_folder_position(chat_id, pos);
+        }
+    }
+
     fn status(&self) -> TelegramStatus {
         let mut config = load_config();
         for acc in &mut config.accounts {
@@ -1423,6 +1678,7 @@ impl TelegramInner {
             active_account_id: self.active_account_id.clone(),
             accounts: config.accounts,
             connection_state: self.connection_state.clone(),
+            my_user_id: self.my_user_id.map(|id| id.to_string()),
         }
     }
 
@@ -1764,13 +2020,152 @@ impl TelegramInner {
             | Some("updateChatTitle")
             | Some("updateChatLastMessage")
             | Some("updateChatReadInbox")
+            | Some("updateChatHasProtectedContent")
             | Some("updateChatPosition")
             | Some("updateChatNotificationSettings")
-            | Some("updateChatViewAsTopics")
-            | Some("updateCommunity")
-            | Some("updateCommunityFullInfo") => {
+            | Some("updateChatViewAsTopics") => {
                 self.handle_chat_update(value);
                 self.pending_chat_emit = true;
+            }
+            Some("updateForumTopicInfo") | Some("updateForumTopic") => {
+                let info = value.get("info").unwrap_or(&value);
+                let chat_id = info.get("chat_id").map(td_id_to_string);
+                if let (Some(chat), Some(topic)) = (chat_id, json_i64(info.get("forum_topic_id"))) {
+                    if self.open_chat_id.as_deref() == Some(chat.as_str()) && topic > 0 {
+                        self.emit("telegram-topic-update", json!({
+                            "accountId": self.active_account_id, "chatId":chat, "topicId":topic,
+                            "name":info.get("name"), "closed":info.get("is_closed"),
+                            "hidden":info.get("is_hidden"), "pinned":value.get("is_pinned")
+                        }));
+                    }
+                }
+            }
+            Some("updateChatPermissions") => {
+                if let Some(chat) = value.get("chat_id").map(td_id_to_string) {
+                    if self.open_chat_id.as_deref() == Some(chat.as_str()) {
+                        self.emit("telegram-access-update", json!({
+                            "accountId":self.active_account_id, "chatId":chat
+                        }));
+                    }
+                }
+            }
+            Some("updateCommunityFullInfo") => {
+                if let Some((id, members)) = community_full_update(&value) {
+                    if self.community_members.get(&id) != Some(&members) {
+                        self.community_members.insert(id, members);
+                        self.pending_chat_emit = true;
+                    }
+                }
+            }
+            Some("updateSupergroup") => {
+                let peer = &value["supergroup"];
+                if let (Some(group_id), Some(is_forum)) =
+                    (json_i64(peer.get("id")), peer["is_forum"].as_bool())
+                {
+                    if self.group_forums.insert(group_id, is_forum) != Some(is_forum) {
+                        self.pending_chat_emit |= self.sync_group_metadata(group_id);
+                    }
+                }
+            }
+            Some("updateSupergroupFullInfo") => {
+                if let Some(group_id) = json_i64(value.get("supergroup_id")) {
+                    let links = group_full_links(&value["supergroup_full_info"]);
+                    if self.group_links.insert(group_id, links) != Some(links) {
+                        self.pending_chat_emit |= self.sync_group_metadata(group_id);
+                    }
+                }
+            }
+            Some("updateChatReadOutbox") => {
+                if let Some(chat_id) = value.get("chat_id").map(td_id_to_string) {
+                    let read_id = value
+                        .get("last_read_outbox_message_id")
+                        .map(td_id_to_string)
+                        .filter(|id| !id.is_empty() && id != "0");
+                    if let Some(chat) = self
+                        .chats
+                        .get_mut(&chat_id)
+                        .or_else(|| self.archived_chats.get_mut(&chat_id))
+                    {
+                        chat.last_read_outbox_message_id = read_id.clone();
+                    }
+                    if let Some(last_read) = read_id {
+                        self.emit(
+                            "telegram-chat-read-outbox",
+                            json!({ "chatId": chat_id, "lastReadOutboxMessageId": last_read }),
+                        );
+                    }
+                }
+            }
+            Some("updateChatIsMarkedAsUnread") => {
+                if let Some(chat_id) = value.get("chat_id").map(td_id_to_string) {
+                    let marked = value
+                        .get("is_marked_as_unread")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Some(chat) = self
+                        .chats
+                        .get_mut(&chat_id)
+                        .or_else(|| self.archived_chats.get_mut(&chat_id))
+                    {
+                        chat.is_marked_unread = marked;
+                    }
+                    self.pending_chat_emit = true;
+                }
+            }
+            Some("updateChatAction") => {
+                if let Some(chat_id) = value.get("chat_id").map(td_id_to_string) {
+                    let action = value
+                        .get("action")
+                        .map(extras::parse_chat_action)
+                        .unwrap_or("cancel");
+                    let sender_uid = value.pointer("/sender_id/user_id").and_then(Value::as_i64);
+                    if sender_uid.is_some() && sender_uid == self.my_user_id {
+                        return;
+                    }
+                    let sender_name = sender_uid
+                        .and_then(|uid| self.users.get(&uid).cloned())
+                        .unwrap_or_default();
+                    self.emit(
+                        "telegram-chat-action",
+                        json!({ "chatId": chat_id, "senderName": sender_name, "action": action }),
+                    );
+                }
+            }
+            Some("updateChatFolders") => {
+                let parsed = parse_chat_folders_update(&value);
+                let live_ids: HashSet<i32> = parsed.folders.iter().map(|f| f.id).collect();
+                self.folders = parsed.folders;
+                self.main_chat_list_position = parsed.main_chat_list_position;
+                self.folder_positions.retain(|id, _| live_ids.contains(id));
+                self.folder_chats_exhausted.retain(|id| live_ids.contains(id));
+                self.folder_unread.retain(|id, _| live_ids.contains(id));
+                let snap = self.folders_snapshot();
+                save_cached_folders(&self.active_account_id, &snap);
+                unidtk_api::log(format!(
+                    "telegram: received {} chat folder(s) from TDLib (main_pos={})",
+                    snap.folders.len(),
+                    snap.main_chat_list_position
+                ));
+                self.emit("telegram-folders-update", snap);
+            }
+            Some("updateUnreadChatCount") => {
+                if value.pointer("/chat_list/@type").and_then(Value::as_str) == Some("chatListFolder") {
+                    if let Some(fid) = value
+                        .pointer("/chat_list/chat_folder_id")
+                        .and_then(Value::as_i64)
+                        .map(|v| v as i32)
+                    {
+                        let unread = value
+                            .get("unread_unmuted_count")
+                            .or_else(|| value.get("unread_count"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let prev = self.folder_unread.insert(fid, unread);
+                        if prev != Some(unread) && !self.folders.is_empty() {
+                            self.emit("telegram-folders-update", self.folders_snapshot());
+                        }
+                    }
+                }
             }
             Some("updateChatAddedToList") | Some("updateChatRemovedFromList") => {
                 self.handle_chat_list_update(value);
@@ -1779,22 +2174,14 @@ impl TelegramInner {
             Some("updateNewMessage") => {
                 if let Some(message) = value.get("message") {
                     if let Some(chat_id) = message.get("chat_id").map(td_id_to_string) {
-                        let from = self.sender_name(message);
-                        let (parsed, missing) = parse_message_with(message, from, &self.custom_emojis);
-                        if !missing.is_empty() {
-                            self.request_custom_emojis(&missing);
+                        let mut parsed = self.parse_message(message);
+                        if parsed.forward_from.is_none() {
+                            parsed.forward_from = extras::parse_forward_origin(message, &self.users, &self.chats);
                         }
-                        let is_forum = self
-                            .chats
-                            .get(&chat_id)
-                            .or_else(|| self.archived_chats.get(&chat_id))
-                            .and_then(|c| c.is_forum)
-                            .unwrap_or(false);
-                        let thread_id = if is_forum {
-                            parsed.message_thread_id.filter(|id| *id != 0)
-                        } else {
-                            None
-                        };
+                        let thread_id = forum_thread_for_update(
+                            message,
+                            self.chats.get(&chat_id).or_else(|| self.archived_chats.get(&chat_id)),
+                        );
                         let cache_key = cache_key_for(&chat_id, thread_id);
                         // Outgoing send already stored the same id from the
                         // sendMessage response — skip to avoid transient duplicates.
@@ -1809,6 +2196,14 @@ impl TelegramInner {
                             let list = self.messages.entry(cache_key).or_default();
                             list.push(parsed.clone());
                             trim_messages_to_cap(list, MAX_CACHED_MESSAGES_PER_CHAT);
+                            if thread_id.is_some() {
+                                if let Some(all) = self.messages.get_mut(&cache_key_for(&chat_id, None)) {
+                                    if !all.iter().any(|message| message.id == parsed.id) {
+                                        all.push(parsed.clone());
+                                        trim_messages_to_cap(all, MAX_CACHED_MESSAGES_PER_CHAT);
+                                    }
+                                }
+                            }
                             if !parsed.id.is_empty() {
                                 if let Some(chat) = self
                                     .chats
@@ -1848,6 +2243,7 @@ impl TelegramInner {
                                     let wrapper = json!({ "content": new_content });
                                     msg.text = message_text(&wrapper);
                                     msg.entities = parse_entities(&wrapper);
+                                    msg.is_edited = Some(true);
                                     msg.clone()
                                 });
                             if let Some(updated) = updated {
@@ -1908,10 +2304,9 @@ impl TelegramInner {
                         .map(td_id_to_string)
                         .unwrap_or_default();
                     if !chat_id.is_empty() && !old_message_id.is_empty() {
-                        let from = self.sender_name(message);
-                        let (parsed, missing) = parse_message_with(message, from, &self.custom_emojis);
-                        if !missing.is_empty() {
-                            self.request_custom_emojis(&missing);
+                        let mut parsed = self.parse_message(message);
+                        if parsed.forward_from.is_none() {
+                            parsed.forward_from = extras::parse_forward_origin(message, &self.users, &self.chats);
                         }
                         let mut replaced_thread = None;
                         let keys = message_cache_keys_for_chat(&self.messages, &chat_id);
@@ -1933,17 +2328,12 @@ impl TelegramInner {
                         let replaced = replaced_thread.is_some();
                         // No match → already replaced / deduped via updateNewMessage race.
                         if replaced {
-                            let is_forum = self
-                                .chats
-                                .get(&chat_id)
-                                .or_else(|| self.archived_chats.get(&chat_id))
-                                .and_then(|c| c.is_forum)
-                                .unwrap_or(false);
-                            let thread_id = if is_forum {
-                                replaced_thread.flatten().or(parsed.message_thread_id).filter(|id| *id != 0)
-                            } else {
-                                None
-                            };
+                            let thread_id = replaced_thread.flatten().or_else(|| {
+                                forum_thread_for_update(
+                                    message,
+                                    self.chats.get(&chat_id).or_else(|| self.archived_chats.get(&chat_id)),
+                                )
+                            });
                             self.emit(
                                 "telegram-message-sent",
                                 json!({
@@ -1958,10 +2348,14 @@ impl TelegramInner {
                 }
             }
             Some("updateMessageSendFailed") => {
-                // Leave the temp message in place so the UI can show failed/retry.
+                // The failed object can carry a different ID from the old
+                // local echo. Preserve the authoritative failed state and ID.
                 if let Some(message) = value.get("message") {
                     let chat_id = message.get("chat_id").map(td_id_to_string).unwrap_or_default();
-                    let thread_id = thread_id_from_message(message);
+                    let thread_id = forum_thread_for_update(
+                        message,
+                        self.chats.get(&chat_id).or_else(|| self.archived_chats.get(&chat_id)),
+                    );
                     let old_message_id = value
                         .get("old_message_id")
                         .map(td_id_to_string)
@@ -1973,15 +2367,22 @@ impl TelegramInner {
                         .unwrap_or("send failed")
                         .to_string();
                     if !chat_id.is_empty() && !old_message_id.is_empty() {
-                        self.emit(
-                            "telegram-message-send-failed",
-                            json!({
-                                "chatId": chat_id,
-                                "threadId": thread_id,
-                                "oldMessageId": old_message_id,
-                                "error": error_message
-                            }),
-                        );
+                        let failed = self.parse_message(message);
+                        if !failed.id.is_empty() {
+                            let key = cache_key_for(&chat_id, thread_id);
+                            let rows = self.messages.entry(key).or_default();
+                            rows.retain(|row| row.id != old_message_id && row.id != failed.id);
+                            let existing = std::mem::take(rows);
+                            *rows = merge_messages(existing, vec![failed.clone()]);
+                            trim_messages_to_cap(rows, MAX_CACHED_MESSAGES_PER_CHAT);
+                            self.emit(
+                                "telegram-message-send-failed",
+                                json!({
+                                    "chatId": chat_id, "threadId": thread_id,
+                                    "oldMessageId": old_message_id, "message": failed, "error": error_message,
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -2259,7 +2660,10 @@ impl TelegramInner {
 
     fn parse_message(&mut self, message: &Value) -> TelegramMessage {
         let from = self.sender_name(message);
-        let (msg, missing) = parse_message_with(message, from, &self.custom_emojis);
+        let (mut msg, missing) = parse_message_with(message, from, &self.custom_emojis);
+        if msg.forward_from.is_none() {
+            msg.forward_from = extras::parse_forward_origin(message, &self.users, &self.chats);
+        }
         if !missing.is_empty() {
             self.request_custom_emojis(&missing);
         }
@@ -2507,6 +2911,7 @@ impl TelegramInner {
                     self.cached_only_ids.clear();
                 }
                 self.archived_chats.clear();
+                self.clear_folder_runtime_state(false);
                 self.messages.clear();
                 self.users.clear();
                 self.chats_exhausted = false;
@@ -2534,6 +2939,8 @@ impl TelegramInner {
                 let _ = self.receiver_handle.take(); // detach; do not join self
                 self.chats.clear();
                 self.archived_chats.clear();
+                self.clear_folder_runtime_state(true);
+                clear_cached_folders(&self.active_account_id);
                 self.messages.clear();
                 self.cached_only_ids.clear();
                 self.chats_cached_account = None;
@@ -2549,6 +2956,12 @@ impl TelegramInner {
         };
     }
 
+    fn sync_group_metadata(&mut self, group_id: i64) -> bool {
+        let Some(chat_id) = self.supergroup_chats.get(&group_id) else { return false; };
+        let Some(chat) = self.chats.get_mut(chat_id).or_else(|| self.archived_chats.get_mut(chat_id)) else { return false; };
+        apply_group_metadata(chat, self.group_forums.get(&group_id).copied(), self.group_links.get(&group_id).copied())
+    }
+
     fn handle_chat_update(&mut self, value: Value) {
         if let Some(chat) = value.get("chat") {
             // updateNewChat fires before the chat has a position in any list
@@ -2558,6 +2971,10 @@ impl TelegramInner {
             // it never inserts. Always insert; archive/leave position updates
             // remove it if it leaves the main chat list.
             let mut parsed = parse_chat(chat);
+            if let Some(group_id) = chat_supergroup_id(chat) {
+                self.supergroup_chats.insert(group_id, parsed.id.clone());
+                apply_group_metadata(&mut parsed, self.group_forums.get(&group_id).copied(), self.group_links.get(&group_id).copied());
+            }
             if parsed.photo_file_id.is_some() && parsed.photo_path.is_none() {
                 let fid = parsed.photo_file_id.unwrap();
                 // Fire-and-forget; skip if this file_id is already downloading
@@ -2591,6 +3008,9 @@ impl TelegramInner {
                 self.chat_titles_by_id.insert(id, parsed.title.clone());
             }
             let chat_id = parsed.id.clone();
+            if let Some(positions) = chat.get("positions").and_then(Value::as_array) {
+                self.record_folder_positions(&chat_id, positions);
+            }
             let archive_only = chat
                 .get("positions")
                 .and_then(Value::as_array)
@@ -2631,6 +3051,12 @@ impl TelegramInner {
         if let Some(chat_id) = value.get("chat_id").map(td_id_to_string) {
             self.cached_only_ids.remove(&chat_id);
             self.chats_cache_dirty = true;
+            if let Some(pos) = value.get("position") {
+                self.record_single_folder_position(&chat_id, pos);
+            }
+            if let Some(positions) = value.get("positions").and_then(Value::as_array) {
+                self.record_folder_positions(&chat_id, positions);
+            }
             // updateChatPosition carries a single `position`; updateChatLastMessage
             // and updateNewChat carry a `positions` array. Either can move a chat
             // out of the main list (into the archive, or removed entirely).
@@ -2754,7 +3180,9 @@ impl TelegramInner {
                     chat.muted = is_muted(settings);
                 }
                 if let Some(view_as_topics) = value.get("view_as_topics").and_then(Value::as_bool) {
-                    chat.is_forum = Some(view_as_topics);
+                    if view_as_topics {
+                        chat.is_forum = Some(true);
+                    }
                 }
                 if let Some(pinned_val) = value.get("pinned_message_id") {
                     let id_str = td_id_to_string(pinned_val);
@@ -2764,10 +3192,25 @@ impl TelegramInner {
                         Some(id_str)
                     };
                 }
+                if let Some(protected) = value["has_protected_content"].as_bool() {
+                    chat.has_protected_content = protected;
+                }
+                if let Some(read_inbox) = value.get("last_read_inbox_message_id") {
+                    chat.last_read_inbox_message_id = json_i64(Some(read_inbox)).filter(|id| *id > 0).map(|id| id.to_string());
+                }
+                if let Some(read_out) = value.get("last_read_outbox_message_id") {
+                    let id_str = td_id_to_string(read_out);
+                    chat.last_read_outbox_message_id = if id_str.is_empty() || id_str == "0" {
+                        None
+                    } else {
+                        Some(id_str)
+                    };
+                }
+                if let Some(marked) = value.get("is_marked_as_unread").and_then(Value::as_bool) {
+                    chat.is_marked_unread = marked;
+                }
                 if let Some(comm_id) = value.get("linked_community_id").map(td_id_to_string) {
-                    if !comm_id.is_empty() && comm_id != "0" {
-                        chat.linked_community_id = Some(comm_id);
-                    }
+                    chat.linked_community_id = Some(comm_id).filter(|id| !id.is_empty() && id != "0");
                 }
             }
         }
@@ -2793,6 +3236,22 @@ impl TelegramInner {
             return;
         };
         match (list_type, added) {
+            ("chatListFolder", false) => {
+                if let Some(fid) = value
+                    .pointer("/chat_list/chat_folder_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                {
+                    if let Some(map) = self.folder_positions.get_mut(&fid) {
+                        map.remove(&chat_id);
+                    }
+                }
+                if was_archived {
+                    self.archived_chats.insert(chat_id, chat);
+                } else {
+                    self.chats.insert(chat_id, chat);
+                }
+            }
             ("chatListArchive", true) => {
                 self.chats.remove(&chat_id);
                 self.archived_chats.insert(chat_id, chat);
@@ -3084,6 +3543,8 @@ impl TelegramInner {
         self.send(json!({"@type": "logOut"}))?;
         self.chats.clear();
         self.archived_chats.clear();
+        self.clear_folder_runtime_state(true);
+        clear_cached_folders(&self.active_account_id);
         self.messages.clear();
         self.user_statuses.clear();
         self.downloading_files.clear();
@@ -3309,11 +3770,21 @@ fn ensure_started(inner: &Arc<Mutex<TelegramInner>>) -> Result<TelegramStatus, S
 /// holding the TelegramInner mutex across the wait.
 fn td_request(
     inner: &Arc<Mutex<TelegramInner>>,
-    mut request: Value,
+    request: Value,
     timeout: Duration,
+) -> Result<Value, String> {
+    td_request_scoped(inner, request, timeout, None)
+}
+
+fn td_request_scoped(
+    inner: &Arc<Mutex<TelegramInner>>, mut request: Value, timeout: Duration,
+    account_epoch: Option<u64>,
 ) -> Result<Value, String> {
     let (extra, rx, pending) = {
         let mut g = inner.lock().unwrap();
+        if account_epoch.is_some_and(|epoch| epoch != g.account_epoch) {
+            return Err("Telegram account changed".into());
+        }
         let extra = g.alloc_extra();
         request["@extra"] = json!(extra);
         let td = g
@@ -3329,6 +3800,9 @@ fn td_request(
     };
     match rx.recv_timeout(timeout) {
         Ok(value) => {
+            if account_epoch.is_some_and(|epoch| epoch != inner.lock().unwrap().account_epoch) {
+                return Err("Telegram account changed".into());
+            }
             if value.get("@type").and_then(Value::as_str) == Some("error") {
                 let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
                 let message = value
@@ -3377,16 +3851,23 @@ unidtk_api::module_commands! {
         read_only(long, parallel) "telegram_status" "Telegram runtime status" |this| Ok(status(&this.rt()?));
         read_only(long, parallel) "telegram_chats" "Telegram chats" |this| Ok(chats(&this.rt()?));
         read_only(long, parallel) "telegram_chats_archive" "Telegram archived chats" |this| Ok(archive_chats(&this.rt()?));
+        read_only(long, parallel) "telegram_folders" "Telegram chat folders" |this| Ok(chat_folders(&this.rt()?));
+        read_only(long, parallel) "telegram_chats_folder" "Chats inside a Telegram folder" |this, folder_id: i32| Ok(folder_chats(&this.rt()?, folder_id));
         write(long) "telegram_set_archived" "Move a chat to or from Archive" |this, request: TelegramArchiveRequest| set_chat_archived(&this.rt()?, request);
-        read_ui(long, parallel) "telegram_messages" "Messages of a chat or a forum thread" |this, chat_id: String, thread_id: Option<i64>| Ok(match thread_id { Some(thread_id) if thread_id != 0 => messages_for_thread(&this.rt()?, chat_id, Some(thread_id)), _ => messages(&this.rt()?, chat_id), });
+        read_ui(long, parallel) "telegram_messages" "Messages of a chat or a forum thread" |this, chat_id: String, thread_id: Option<i64>| match thread_id { Some(thread_id) if thread_id != 0 => messages_for_thread(&this.rt()?, chat_id, Some(thread_id)), _ => messages(&this.rt()?, chat_id), };
+        read_ui(long, parallel) "telegram_composer_access" "Posting rights for the current Telegram account" |this, chat_id: String| composer_access(&this.rt()?, chat_id);
         read_ui(long, parallel) "telegram_get_message" "One message" |this, chat_id: String, message_id: String| get_message(&this.rt()?, chat_id, message_id);
         write(long) "telegram_mark_read" "Mark a chat as read" |this, chat_id: String| { mark_read(&this.rt()?, chat_id); Ok(()) };
+        write(long, parallel) "telegram_view_visible" "Mark displayed incoming messages as seen" |this, request: interaction::VisibleRequest| interaction::view_visible(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_message_actions" "Get permissions for a Telegram message" |this, request: interaction::MessageRequest| interaction::message_actions(&this.rt()?, request);
+        write(long) "telegram_retry_message" "Retry one failed Telegram message" |this, request: interaction::MessageRequest| interaction::retry_message(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_resolve_link" "Open a public Telegram link inside the widget" |this, request: interaction::LinkRequest| interaction::resolve_link(&this.rt()?, request);
         write(long) "telegram_open_chat" "Tell Telegram a chat is open" |this, chat_id: String| { open_chat(&this.rt()?, chat_id); Ok(()) };
         write(long) "telegram_close_chat" "Tell Telegram a chat is closed" |this, chat_id: Option<String>| { close_chat(&this.rt()?, chat_id); Ok(()) };
-        read_ui(long, parallel) "telegram_older_messages" "Messages before a given one" |this, chat_id: String, before_message_id: String, thread_id: Option<i64>| Ok(match thread_id {
+        read_ui(long, parallel) "telegram_older_messages" "Messages before a given one" |this, chat_id: String, before_message_id: String, thread_id: Option<i64>| match thread_id {
         Some(thread_id) if thread_id != 0 => older_messages_for_thread(&this.rt()?, chat_id, before_message_id, Some(thread_id)),
         _ => older_messages(&this.rt()?, chat_id, before_message_id),
-    });
+    };
         read_only(long, parallel) "telegram_messages_around" "Messages centered around a target message" |this, chat_id: String, message_id: String, thread_id: Option<i64>, limit: Option<u32>| messages_around(&this.rt()?, chat_id, message_id, thread_id, limit);
         write(long) "telegram_send_message" "Send a text message" |this, request: TelegramSendRequest| send_message(&this.rt()?, request);
         read_ui(long, parallel) "telegram_chat_members" "Members of a chat, filtered by a query" |this, chat_id: String, query: Option<String>| chat_members(&this.rt()?, chat_id, query.unwrap_or_default());
@@ -3419,6 +3900,17 @@ unidtk_api::module_commands! {
         write(long) "telegram_switch_account" "Switch to another account" |this, account_id: String| switch_account(&this.rt()?, account_id);
         write(long) "telegram_add_account" "Start adding an account" |this| add_account(&this.rt()?);
         write(long) "telegram_remove_account" "Remove an account" |this, account_id: String| remove_account(&this.rt()?, account_id);
+        write(long) "telegram_set_muted" "Mute or unmute notifications for a chat" |this, request: TelegramMuteRequest| set_chat_muted(&this.rt()?, request);
+        write(long) "telegram_set_pinned_chat" "Pin or unpin a chat in the main list" |this, request: TelegramPinChatRequest| set_chat_pinned(&this.rt()?, request);
+        write(long) "telegram_mark_unread" "Toggle unread marker on a chat" |this, request: TelegramMarkUnreadRequest| set_chat_marked_unread(&this.rt()?, request);
+        write(long, parallel) "telegram_send_chat_action" "Send a chat activity indicator (typing/cancel)" |this, request: TelegramChatActionRequest| { send_chat_action(&this.rt()?, request); Ok(()) };
+        read_ui(long, parallel) "telegram_search_messages" "Search messages inside a chat or topic" |this, request: TelegramSearchMessagesRequest| search_chat_messages(&this.rt()?, request);
+        read_ui(long, parallel) "telegram_search_chats" "Search chats on Telegram server and public usernames" |this, query: String, limit: Option<u32>| search_chats(&this.rt()?, query, limit);
+        read_ui(long, parallel) "telegram_storage_stats" "Fast TDLib disk cache statistics" |this| storage_stats(&this.rt()?);
+        write(long) "telegram_optimize_storage" "Evict old TDLib media cache files" |this| optimize_storage(&this.rt()?);
+        write(long, parallel) "telegram_open_file" "Open a downloaded Telegram media file with the default app" |this, path: String| { let _ = this; extras::open_tdlib_file(&path) };
+        write(long, parallel) "telegram_reveal_file" "Show a downloaded Telegram media file in Explorer" |this, path: String| { let _ = this; extras::reveal_tdlib_file(&path) };
+        write(long) "telegram_pick_file" "Choose a local file to send as an attachment" |this| { let _ = this; extras::pick_local_file() };
     }
 }
 
@@ -3792,6 +4284,139 @@ pub fn archive_chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     )
 }
 
+pub fn chat_folders(runtime: &TelegramRuntime) -> TelegramFoldersSnapshot {
+    runtime.inner.lock().unwrap().folders_snapshot()
+}
+
+pub fn folder_chats(runtime: &TelegramRuntime, folder_id: i32) -> Vec<TelegramChat> {
+    let inner = &runtime.inner;
+    if let Err(error) = ensure_started(inner) {
+        inner.lock().unwrap().remember_error(error);
+    }
+    if !inner.lock().unwrap().authorized {
+        return Vec::new();
+    }
+    const BATCH: i64 = 100;
+    let folder_list = json!({ "@type": "chatListFolder", "chat_folder_id": folder_id });
+    let deadline = Instant::now() + CHATS_LOAD_DEADLINE;
+    for _ in 0..30 {
+        if inner.lock().unwrap().folder_chats_exhausted.contains(&folder_id) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            unidtk_api::log(format!(
+                "telegram: load folder {folder_id}: overall deadline ({}s) reached; returning partial list",
+                CHATS_LOAD_DEADLINE.as_secs()
+            ));
+            break;
+        }
+        match td_request(
+            inner,
+            json!({
+                "@type": "loadChats",
+                "chat_list": folder_list,
+                "limit": BATCH
+            }),
+            Duration::from_secs(2),
+        ) {
+            Ok(_) => {}
+            Err(error) if error.starts_with("404:") || error.contains("Not Found") => {
+                inner.lock().unwrap().folder_chats_exhausted.insert(folder_id);
+                break;
+            }
+            Err(error) => {
+                unidtk_api::log(format!("telegram: load folder {folder_id}: {error}"));
+                break;
+            }
+        }
+    }
+
+    let ordered_ids: Option<Vec<String>> = match td_request(
+        inner,
+        json!({
+            "@type": "getChats",
+            "chat_list": folder_list,
+            "limit": 1000
+        }),
+        Duration::from_secs(3),
+    ) {
+        Ok(val) => val
+            .get("chat_ids")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(td_id_to_string).filter(|id| !id.is_empty()).collect()),
+        Err(error) => {
+            unidtk_api::log(format!("telegram: getChats (folder {folder_id}) failed: {error}"));
+            None
+        }
+    };
+
+    if let Some(ids) = ordered_ids {
+        // Fetch any chat in this folder not yet materialized in memory (e.g. archived chats pinned in a folder).
+        let missing: Vec<String> = {
+            let g = inner.lock().unwrap();
+            ids.iter()
+                .filter(|cid| !g.chats.contains_key(*cid) && !g.archived_chats.contains_key(*cid))
+                .take(40)
+                .cloned()
+                .collect()
+        };
+        let mut fetched_extras: HashMap<String, TelegramChat> = HashMap::new();
+        for cid in missing {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(raw) = td_request(
+                inner,
+                json!({ "@type": "getChat", "chat_id": parse_chat_id(&cid) }),
+                Duration::from_secs(2),
+            ) {
+                if raw.get("@type").and_then(Value::as_str) == Some("chat") {
+                    let parsed = parse_chat(&raw);
+                    fetched_extras.insert(cid, parsed);
+                }
+            }
+        }
+        let g = inner.lock().unwrap();
+        let positions = g.folder_positions.get(&folder_id);
+        let mut out = Vec::with_capacity(ids.len());
+        for cid in ids {
+            let Some(mut chat) = g
+                .chats
+                .get(&cid)
+                .or_else(|| g.archived_chats.get(&cid))
+                .cloned()
+                .or_else(|| fetched_extras.get(&cid).cloned())
+            else {
+                continue;
+            };
+            if let Some(&(order, pinned)) = positions.and_then(|m| m.get(&cid)) {
+                chat.order = order;
+                chat.favorite = pinned;
+            } else {
+                chat.favorite = false;
+            }
+            out.push(chat);
+        }
+        return out;
+    }
+
+    // Fallback to tracked folder positions if `getChats` timed out.
+    let g = inner.lock().unwrap();
+    let Some(positions) = g.folder_positions.get(&folder_id) else {
+        return Vec::new();
+    };
+    let list: Vec<TelegramChat> = positions
+        .iter()
+        .filter_map(|(cid, &(order, pinned))| {
+            let mut chat = g.chats.get(cid).or_else(|| g.archived_chats.get(cid))?.clone();
+            chat.order = order;
+            chat.favorite = pinned;
+            Some(chat)
+        })
+        .collect();
+    sorted_chats(list)
+}
+
 pub fn set_chat_archived(
     runtime: &TelegramRuntime,
     request: TelegramArchiveRequest,
@@ -3843,6 +4468,18 @@ fn thread_id_from_message(message: &Value) -> Option<i64> {
                 .and_then(Value::as_i64)
                 .filter(|id| *id != 0)
         })
+}
+
+fn forum_thread_for_update(message: &Value, chat: Option<&TelegramChat>) -> Option<i64> {
+    // Current TDLib carries a typed forum ID even if the sidebar/chat metadata
+    // has not arrived yet (cold start, archive, an off-list linked child).
+    if message.get("topic_id").is_some_and(|topic| !topic.is_null()) {
+        return message.pointer("/topic_id/@type").and_then(Value::as_str)
+            .filter(|kind| *kind == "messageTopicForum")
+            .and_then(|_| json_i64(message.pointer("/topic_id/forum_topic_id")))
+            .filter(|id| *id > 0);
+    }
+    chat.filter(|c| c.is_forum == Some(true)).and_then(|_| thread_id_from_message(message))
 }
 
 fn message_cache_keys_for_chat(
@@ -3900,7 +4537,7 @@ fn history_request(
     }
 }
 
-pub fn messages(runtime: &TelegramRuntime, chat_id: String) -> Vec<TelegramMessage> {
+pub fn messages(runtime: &TelegramRuntime, chat_id: String) -> Result<Vec<TelegramMessage>, String> {
     messages_for_thread(runtime, chat_id, None)
 }
 
@@ -3910,16 +4547,29 @@ pub fn messages_for_thread(
     runtime: &TelegramRuntime,
     chat_id: String,
     thread_id: Option<i64>,
-) -> Vec<TelegramMessage> {
+) -> Result<Vec<TelegramMessage>, String> {
     let inner = &runtime.inner;
-    if let Err(error) = ensure_started(inner) {
-        inner.lock().unwrap().remember_error(error);
-    }
-    if !inner.lock().unwrap().authorized {
-        return Vec::new();
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
     }
     let thread_id = thread_id.filter(|id| *id != 0);
     let cache_key = cache_key_for(chat_id.as_str(), thread_id);
+    if let Some(topic_id) = thread_id {
+        // Topic history has no local-only request. Do not retry the same
+        // remote RPC just because the bootstrap round-trip exceeds 700 ms.
+        let epoch = inner.lock().unwrap().account_epoch;
+        let result = fetch_forum_history(inner, &chat_id, topic_id, 0, epoch);
+        let mut g = inner.lock().unwrap();
+        if g.account_epoch != epoch {
+            return Err("Telegram account changed".into());
+        }
+        return match result {
+            Ok(messages) => Ok(remember_forum_history(&mut g, &cache_key, messages)),
+            Err(error) => history_or_error(
+                g.messages.get(&cache_key).cloned().unwrap_or_default(), Some(error)
+            ),
+        };
+    }
     let local_request = history_request(&chat_id, thread_id, 0, 100, true);
     let mut list: Option<Vec<TelegramMessage>> = None;
     match td_request(inner, local_request.clone(), Duration::from_millis(700)) {
@@ -3937,6 +4587,7 @@ pub fn messages_for_thread(
             ));
         }
     }
+    let mut remote_error = None;
     let need_remote = if thread_id.is_some() {
         list.is_none()
     } else {
@@ -3955,38 +4606,18 @@ pub fn messages_for_thread(
                         list = Some(parsed);
                     }
                 } else {
-                    unidtk_api::log(format!(
-                        "telegram: history remote empty/unparsed for {chat_id}"
-                    ));
+                    remote_error = Some("Unexpected Telegram history response".into());
                 }
             }
             Err(error) => {
-                unidtk_api::log(format!(
-                    "telegram: history remote failed for {chat_id}: {error}"
-                ));
+                remote_error = Some(error);
             }
         }
     }
-    // If the initial batch returned fewer than 25 messages, fetch the preceding batch from TDLib
-    if let Some(ref current_list) = list {
-        if current_list.len() < 25 {
-            if let Some(oldest) = current_list.first() {
-                let oldest_id = parse_chat_id(&oldest.id);
-                if oldest_id != 0 {
-                    let older_request = history_request(&chat_id, thread_id, oldest_id, 50, false);
-                    if let Ok(response) = td_request(inner, older_request, Duration::from_secs(4)) {
-                        let mut g = inner.lock().unwrap();
-                        if let Some(older_parsed) = g.parse_messages(&response) {
-                            if !older_parsed.is_empty() {
-                                let mut combined = older_parsed;
-                                combined.extend(current_list.clone());
-                                list = Some(merge_messages(Vec::new(), combined));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // Return the first viewport immediately. The explicit older-history RPC
+    // can page back after the UI has a stable scroll anchor.
+    if let Some(ref mut current_list) = list {
+        current_list.retain(|m| !m.id.is_empty());
     }
     let mut g = inner.lock().unwrap();
     if let Some(list) = list {
@@ -3995,7 +4626,127 @@ pub fn messages_for_thread(
         trim_messages_to_cap(&mut merged, MAX_CACHED_MESSAGES_PER_CHAT);
         g.messages.insert(cache_key.clone(), merged);
     }
-    g.messages.get(&cache_key).cloned().unwrap_or_default()
+    history_or_error(g.messages.get(&cache_key).cloned().unwrap_or_default(), remote_error)
+}
+
+fn remember_forum_history(g: &mut TelegramInner, key: &str, list: Vec<TelegramMessage>) -> Vec<TelegramMessage> {
+    let existing = g.messages.remove(key).unwrap_or_default();
+    // Live updates already in the worker cache are newer than a request's
+    // snapshot. Keep them if both contain the same message id.
+    let mut merged = merge_messages(list, existing);
+    trim_messages_to_cap(&mut merged, MAX_CACHED_MESSAGES_PER_CHAT);
+    g.messages.insert(key.to_string(), merged.clone());
+    merged
+}
+
+fn fetch_forum_history(
+    inner: &Arc<Mutex<TelegramInner>>, chat_id: &str, topic_id: i64, before: i64, epoch: u64,
+) -> Result<Vec<TelegramMessage>, String> {
+    let request = history_request(chat_id, Some(topic_id), before, 100, false);
+    let response = td_request_scoped(inner, request, Duration::from_secs(5), Some(epoch))?;
+    let mut g = inner.lock().unwrap();
+    if g.account_epoch != epoch {
+        return Err("Telegram account changed".into());
+    }
+    g.parse_messages(&response)
+        .map(|messages| forum_history_rows(messages, topic_id))
+        .ok_or_else(|| "Unexpected Telegram topic history response".to_string())
+}
+
+fn forum_history_rows(messages: Vec<TelegramMessage>, topic_id: i64) -> Vec<TelegramMessage> {
+    // Older TDLib responses may omit the topic in a dedicated history RPC.
+    // If they do supply it, a mismatching topic must never leak across tabs.
+    messages.into_iter().filter(|m| !m.id.is_empty() &&
+        m.message_thread_id.is_none_or(|id| id == topic_id)).collect()
+}
+
+fn history_or_error(messages: Vec<TelegramMessage>, remote_error: Option<String>) -> Result<Vec<TelegramMessage>, String> {
+    match (messages.is_empty(), remote_error) {
+        (true, Some(error)) => Err(error),
+        _ => Ok(messages),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramComposerAccess {
+    pub can_post: Option<bool>,
+    pub can_edit_existing: Option<bool>,
+}
+
+fn chat_composer_access(chat: &Value, group: &Value) -> TelegramComposerAccess {
+    use TelegramComposerAccess as Access;
+    let denied = Access { can_post: Some(false), can_edit_existing: Some(false) };
+    let chat_type = &chat["type"];
+    let Some(kind) = chat_type["@type"].as_str() else { return Access::default() };
+    let status = &group["status"];
+    let Some(role) = status["@type"].as_str() else { return Access::default() };
+    match kind {
+        "chatTypeSupergroup" if chat_type["is_channel"].as_bool() == Some(true)
+            || group["is_channel"].as_bool() == Some(true) => {
+            match role {
+                "chatMemberStatusCreator" if status["is_member"].as_bool() != Some(false) =>
+                    Access { can_post: Some(true), can_edit_existing: Some(true) },
+                "chatMemberStatusCreator" => Access::default(),
+                "chatMemberStatusAdministrator" => Access {
+                    can_post: status["rights"]["can_post_messages"].as_bool(),
+                    can_edit_existing: status["rights"]["can_edit_messages"].as_bool(),
+                },
+                "chatMemberStatusMember" | "chatMemberStatusLeft"
+                | "chatMemberStatusRestricted" | "chatMemberStatusBanned" => denied,
+                _ => Access::default(),
+            }
+        }
+        "chatTypeSupergroup" if chat_type["is_channel"].as_bool().is_none()
+            && group["is_channel"].as_bool().is_none() => Access::default(),
+        "chatTypeBasicGroup" | "chatTypeSupergroup" => {
+            match role {
+                "chatMemberStatusBanned" => denied,
+                "chatMemberStatusLeft" if kind == "chatTypeBasicGroup"
+                    || group["join_to_send_messages"].as_bool() == Some(true) => denied,
+                "chatMemberStatusMember" | "chatMemberStatusRestricted" => {
+                    let permissions = if role == "chatMemberStatusRestricted" {
+                        &status["permissions"]
+                    } else {
+                        &chat["permissions"]
+                    };
+                    // These are exactly the input types sent by this composer. Unknown or
+                    // partial metadata never disables it and group defaults never gate admins.
+                    const SUPPORTED: [&str; 4] = [
+                        "can_send_basic_messages", "can_send_photos",
+                        "can_send_documents", "can_send_other_messages",
+                    ];
+                    if SUPPORTED.iter().all(|&key| permissions[key].as_bool() == Some(false)) {
+                        Access { can_post: Some(false), can_edit_existing: None }
+                    } else {
+                        Access::default()
+                    }
+                }
+                _ => Access::default(),
+            }
+        }
+        _ => Access::default(),
+    }
+}
+
+pub fn composer_access(runtime: &TelegramRuntime, chat_id: String) -> Result<TelegramComposerAccess, String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Ok(TelegramComposerAccess::default());
+    }
+    let id = parse_chat_id(&chat_id);
+    if id == 0 { return Ok(TelegramComposerAccess::default()); }
+    let timeout = Duration::from_secs(2);
+    let chat = td_request(inner, json!({"@type": "getChat", "chat_id": id}), timeout)?;
+    let kind = &chat["type"];
+    let group_request = match kind["@type"].as_str() {
+        Some("chatTypeSupergroup") => kind["supergroup_id"].as_i64().map(|id| json!({"@type": "getSupergroup", "supergroup_id": id})),
+        Some("chatTypeBasicGroup") => kind["basic_group_id"].as_i64().map(|id| json!({"@type": "getBasicGroup", "basic_group_id": id})),
+        _ => None,
+    };
+    let Some(request) = group_request else { return Ok(TelegramComposerAccess::default()); };
+    let group = td_request(inner, request, timeout)?;
+    Ok(chat_composer_access(&chat, &group))
 }
 
 pub fn mark_read(runtime: &TelegramRuntime, chat_id: String) {
@@ -4062,7 +4813,7 @@ pub fn get_chat_pinned_message(
             "offset": 0,
             "limit": 1,
             "filter": { "@type": "searchMessagesFilterPinned" },
-            "message_thread_id": topic_id
+            "topic_id": { "@type": "messageTopicForum", "forum_topic_id": topic_id }
         }),
         None => json!({
             "@type": "getChatPinnedMessage",
@@ -4076,8 +4827,10 @@ pub fn get_chat_pinned_message(
             if res_type == "message" {
                 let mut guard = inner.lock().unwrap();
                 Ok(Some(guard.parse_message(&res)))
-            } else if res_type == "messages" {
-                if let Some(first_msg) = res.get("messages").and_then(Value::as_array).and_then(|arr| arr.first()) {
+            } else if matches!(res_type, "messages" | "foundChatMessages") {
+                if let Some(first_msg) = res["messages"].as_array().and_then(|arr| arr.iter().find(|msg| {
+                    thread.is_none_or(|topic| thread_id_from_message(msg).is_none_or(|id| id == topic))
+                })) {
                     let mut guard = inner.lock().unwrap();
                     Ok(Some(guard.parse_message(first_msg)))
                 } else {
@@ -4106,26 +4859,6 @@ pub fn get_chat_pinned_message(
 /// inside the message text must not pass.
 fn is_no_pinned_message_error(err: &str) -> bool {
     err.split(':').next().map(str::trim) == Some("404")
-}
-
-/// Title heuristic of the community fallback: a chat belongs to the parent
-/// when both carry the community word, or when its title starts with the
-/// part of the parent's title before the first `|`. An empty part matches
-/// nothing (it used to match every chat).
-fn same_community_by_title(parent_title: &str, title: &str) -> bool {
-    if parent_title.is_empty() {
-        return false;
-    }
-    if parent_title.contains("Элиор") && title.contains("Элиор") {
-        return true;
-    }
-    match parent_title.split_once('|') {
-        Some((prefix, _)) => {
-            let prefix = prefix.trim();
-            !prefix.is_empty() && title.starts_with(prefix)
-        }
-        None => false,
-    }
 }
 
 /// Log pin-request failures at most once per
@@ -4217,35 +4950,64 @@ pub fn messages_around(
 
     let response = td_request(inner, request, Duration::from_secs(5))?;
     let mut g = inner.lock().unwrap();
-    let messages = g.parse_messages(&response).unwrap_or_default();
-    Ok(messages)
+    let rows = g.parse_messages(&response).ok_or("Unexpected Telegram history response")?;
+    Ok(match thread {
+        Some(topic_id) => forum_history_rows(rows, topic_id),
+        None => rows,
+    })
 }
 
 pub fn older_messages(
     runtime: &TelegramRuntime,
     chat_id: String,
     before_message_id: String,
-) -> Vec<TelegramMessage> {
+) -> Result<Vec<TelegramMessage>, String> {
     older_messages_for_thread(runtime, chat_id, before_message_id, None)
 }
 
 /// Load older messages for a forum topic thread (see `messages_for_thread`).
+fn strictly_older_messages(mut messages: Vec<TelegramMessage>, before: i64) -> Vec<TelegramMessage> {
+    // TDLib may include the cursor. A cached message can still be new to the
+    // current viewport, so only the request's cursor, not the shared cache, gates paging.
+    messages.retain(|message| {
+        let id = parse_chat_id(&message.id);
+        id > 0 && id < before
+    });
+    messages.sort_by_key(|message| parse_chat_id(&message.id));
+    messages.dedup_by_key(|message| parse_chat_id(&message.id));
+    messages
+}
+
 pub fn older_messages_for_thread(
     runtime: &TelegramRuntime,
     chat_id: String,
     before_message_id: String,
     thread_id: Option<i64>,
-) -> Vec<TelegramMessage> {
+) -> Result<Vec<TelegramMessage>, String> {
     let inner = &runtime.inner;
-    if ensure_started(inner).is_err() || !inner.lock().unwrap().authorized {
-        return Vec::new();
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
     }
     let thread_id = thread_id.filter(|id| *id != 0);
     let cache_key = cache_key_for(chat_id.as_str(), thread_id);
+    let before = parse_chat_id(&before_message_id);
+    if before <= 0 { return Err("Invalid history cursor".into()); }
+    if let Some(topic_id) = thread_id {
+        let epoch = inner.lock().unwrap().account_epoch;
+        let older = strictly_older_messages(fetch_forum_history(inner, &chat_id, topic_id, before, epoch)?, before);
+        let mut g = inner.lock().unwrap();
+        if g.account_epoch != epoch {
+            return Err("Telegram account changed".into());
+        }
+        if !older.is_empty() {
+            remember_forum_history(&mut g, &cache_key, older.clone());
+        }
+        return Ok(older);
+    }
     let local_request = history_request(
         &chat_id,
         thread_id,
-        parse_chat_id(&before_message_id),
+        before,
         100,
         true,
     );
@@ -4263,16 +5025,7 @@ pub fn older_messages_for_thread(
             ));
         }
     }
-    let current = inner
-        .lock()
-        .unwrap()
-        .messages
-        .get(&cache_key)
-        .cloned()
-        .unwrap_or_default();
-    let known: HashSet<_> = current.iter().map(|message| message.id.clone()).collect();
-    let mut new_older = older.unwrap_or_default();
-    new_older.retain(|message| !message.id.is_empty() && !known.contains(&message.id));
+    let mut new_older = strictly_older_messages(older.unwrap_or_default(), before);
     // Local cache boundary: no new messages — try remote once.
     if new_older.is_empty() {
         let mut remote_request = local_request;
@@ -4282,22 +5035,13 @@ pub fn older_messages_for_thread(
         match td_request(inner, remote_request, Duration::from_secs(5)) {
             Ok(value) => {
                 let mut g = inner.lock().unwrap();
-                if let Some(mut parsed) = g.parse_messages(&value) {
-                    parsed.retain(|message| {
-                        !message.id.is_empty() && !known.contains(&message.id)
-                    });
-                    new_older = parsed;
+                if let Some(parsed) = g.parse_messages(&value) {
+                    new_older = strictly_older_messages(parsed, before);
                 } else {
-                    unidtk_api::log(format!(
-                        "telegram: older history remote empty/unparsed for {chat_id}"
-                    ));
+                    return Err("Unexpected Telegram history response".into());
                 }
             }
-            Err(error) => {
-                unidtk_api::log(format!(
-                    "telegram: older history remote failed for {chat_id}: {error}"
-                ));
-            }
+            Err(error) => return Err(error),
         }
     }
     if !new_older.is_empty() {
@@ -4307,7 +5051,24 @@ pub fn older_messages_for_thread(
         trim_messages_to_cap(&mut merged, MAX_CACHED_MESSAGES_PER_CHAT);
         g.messages.insert(cache_key, merged);
     }
-    new_older
+    Ok(new_older)
+}
+
+fn input_message_reply(id: Option<&str>, quote: Option<&str>, position: Option<usize>) -> Option<Value> {
+    let id = id.and_then(|id| id.parse::<i64>().ok()).filter(|id| *id > 0)?;
+    let mut reply = json!({"@type":"inputMessageReplyToMessage","message_id":id});
+    if let Some(quote) = quote.filter(|quote| {
+        !quote.trim().is_empty() && quote.encode_utf16().count() <= 1024
+            && !quote.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    }) {
+        if let Some(position) = position.filter(|p| *p <= 65535) {
+            reply["quote"] = json!({
+                "@type":"inputTextQuote", "text":{"@type":"formattedText","text":quote,"entities":[]},
+                "position":position
+            });
+        }
+    }
+    Some(reply)
 }
 
 pub fn send_message(
@@ -4360,6 +5121,11 @@ pub fn send_message(
     // back to a handmade "now" row when the response is not a message.
     // updateNewMessage may also arrive while we wait — store_sent_message
     // and the update handler dedupe by id for outgoing messages.
+    let (formatted_text, formatted_entities) = if entities.is_empty() {
+        extras::parse_inline_markdown(text)
+    } else {
+        (text.to_string(), entities)
+    };
     let message_thread_id = request.message_thread_id.unwrap_or(0);
     let mut send_payload = json!({
         "@type": "sendMessage",
@@ -4373,21 +5139,17 @@ pub fn send_message(
             "@type": "inputMessageText",
             "text": {
                 "@type": "formattedText",
-                "text": text,
-                "entities": entities
+                "text": formatted_text,
+                "entities": formatted_entities
             }
         }
     });
-    if let Some(reply_to) = request.reply_to_message_id.as_ref() {
-        let rid = parse_chat_id(reply_to);
-        if rid != 0 {
-            send_payload["reply_to"] = json!({
-                "@type": "inputMessageReplyToMessage",
-                "message_id": rid
-            });
-        }
+    if let Some(reply) = input_message_reply(
+        request.reply_to_message_id.as_deref(), request.reply_quote.as_deref(), request.reply_quote_position,
+    ) {
+        send_payload["reply_to"] = reply;
     }
-    let response = td_request(inner, send_payload, Duration::from_secs(2))?;
+    let response = td_request(inner, send_payload, Duration::from_secs(8))?;
     let mut g = inner.lock().unwrap();
     let echo = if response.get("@type").and_then(Value::as_str) == Some("message") {
         g.parse_message(&response)
@@ -4413,6 +5175,7 @@ pub fn edit_message(
     let chat_id = parse_chat_id(&request.chat_id);
     let message_id = parse_chat_id(&request.message_id);
 
+    let (formatted_text, formatted_entities) = extras::parse_inline_markdown(text);
     let response = td_request(
         inner,
         json!({
@@ -4423,33 +5186,285 @@ pub fn edit_message(
                 "@type": "inputMessageText",
                 "text": {
                     "@type": "formattedText",
-                    "text": text,
-                    "entities": []
+                    "text": formatted_text,
+                    "entities": formatted_entities
                 }
             }
         }),
-        Duration::from_secs(3),
+        Duration::from_secs(8),
     )?;
 
     let mut g = inner.lock().unwrap();
     let echo = if response.get("@type").and_then(Value::as_str) == Some("message") {
         g.parse_message(&response)
     } else {
-        msg("me", text, "now", None, None)
+        let mut fallback = msg("me", &formatted_text, "now", None, None);
+        fallback.is_edited = Some(true);
+        fallback
     };
 
     let keys = message_cache_keys_for_chat(&g.messages, &request.chat_id);
     for (key, _) in keys {
         if let Some(msgs) = g.messages.get_mut(&key) {
             if let Some(m) = msgs.iter_mut().find(|m| m.id == request.message_id) {
-                m.text = text.to_string();
-                // The edit was sent without entities: the old ones point into text that is gone.
-                m.entities = None;
+                m.text = echo.text.clone();
+                m.entities = echo.entities.clone();
+                m.is_edited = Some(true);
             }
         }
     }
 
     Ok(echo)
+}
+
+pub fn set_chat_muted(runtime: &TelegramRuntime, request: TelegramMuteRequest) -> Result<(), String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let cid = parse_chat_id(&request.chat_id);
+    td_request(
+        inner,
+        json!({
+            "@type": "setChatNotificationSettings",
+            "chat_id": cid,
+            "notification_settings": {
+                "@type": "chatNotificationSettings",
+                "use_default_mute_for": false,
+                "mute_for": if request.muted { i32::MAX } else { 0 },
+                "use_default_sound": true,
+                "use_default_show_preview": true,
+                "use_default_mute_stories": true,
+                "use_default_story_sound": true,
+                "use_default_show_story_sender": true,
+                "use_default_disable_pinned_message_notifications": true,
+                "use_default_disable_mention_notifications": true
+            }
+        }),
+        Duration::from_secs(6),
+    )?;
+    let mut g = inner.lock().unwrap();
+    let target = if let Some(chat) = g.chats.get_mut(&request.chat_id) {
+        Some(chat)
+    } else {
+        g.archived_chats.get_mut(&request.chat_id)
+    };
+    if let Some(chat) = target {
+        chat.muted = request.muted;
+    }
+    g.emit("telegram-chat-update", json!({ "chatId": request.chat_id }));
+    Ok(())
+}
+
+pub fn set_chat_pinned(runtime: &TelegramRuntime, request: TelegramPinChatRequest) -> Result<(), String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let cid = parse_chat_id(&request.chat_id);
+    td_request(
+        inner,
+        json!({
+            "@type": "toggleChatIsPinned",
+            "chat_list": { "@type": "chatListMain" },
+            "chat_id": cid,
+            "is_pinned": request.pinned
+        }),
+        Duration::from_secs(6),
+    )?;
+    let mut g = inner.lock().unwrap();
+    if let Some(chat) = g.chats.get_mut(&request.chat_id) {
+        chat.favorite = request.pinned;
+    }
+    g.emit("telegram-chat-update", json!({ "chatId": request.chat_id }));
+    Ok(())
+}
+
+pub fn set_chat_marked_unread(runtime: &TelegramRuntime, request: TelegramMarkUnreadRequest) -> Result<(), String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let cid = parse_chat_id(&request.chat_id);
+    td_request(
+        inner,
+        json!({
+            "@type": "toggleChatIsMarkedAsUnread",
+            "chat_id": cid,
+            "is_marked_as_unread": request.unread
+        }),
+        Duration::from_secs(6),
+    )?;
+    let mut g = inner.lock().unwrap();
+    let target = if let Some(chat) = g.chats.get_mut(&request.chat_id) {
+        Some(chat)
+    } else {
+        g.archived_chats.get_mut(&request.chat_id)
+    };
+    if let Some(chat) = target {
+        chat.is_marked_unread = request.unread;
+    }
+    g.emit("telegram-chat-update", json!({ "chatId": request.chat_id }));
+    Ok(())
+}
+
+pub fn send_chat_action(runtime: &TelegramRuntime, request: TelegramChatActionRequest) {
+    let inner = &runtime.inner;
+    let mut g = inner.lock().unwrap();
+    if !g.authorized || g.td.is_none() {
+        return;
+    }
+    let td_action = match request.action.as_str() {
+        "typing" => "chatActionTyping",
+        "uploading_photo" => "chatActionUploadingPhoto",
+        "uploading_document" => "chatActionUploadingDocument",
+        _ => "chatActionCancel",
+    };
+    let tid = request.message_thread_id.unwrap_or(0);
+    let _ = g.send(json!({
+        "@type": "sendChatAction",
+        "chat_id": parse_chat_id(&request.chat_id),
+        "topic_id": if tid > 0 {
+            json!({ "@type": "messageTopicForum", "forum_topic_id": tid })
+        } else {
+            Value::Null
+        },
+        "action": { "@type": td_action }
+    }));
+}
+
+pub fn search_chat_messages(
+    runtime: &TelegramRuntime,
+    request: TelegramSearchMessagesRequest,
+) -> Result<Vec<TelegramMessage>, String> {
+    let query = request.query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let tid = request.message_thread_id.unwrap_or(0);
+    let limit = request.limit.unwrap_or(30).clamp(1, 50);
+    let response = td_request(
+        inner,
+        json!({
+            "@type": "searchChatMessages",
+            "chat_id": parse_chat_id(&request.chat_id),
+            "topic_id": if tid > 0 {
+                json!({ "@type": "messageTopicForum", "forum_topic_id": tid })
+            } else {
+                Value::Null
+            },
+            "query": query,
+            "from_message_id": 0,
+            "offset": 0,
+            "limit": limit
+        }),
+        Duration::from_secs(8),
+    )?;
+    let mut g = inner.lock().unwrap();
+    let rows = g.parse_messages(&response).ok_or("Unexpected Telegram search response")?;
+    Ok(if tid > 0 { forum_history_rows(rows, tid) } else { rows })
+}
+
+pub fn search_chats(
+    runtime: &TelegramRuntime,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<TelegramChat>, String> {
+    let query = query.trim();
+    if query.chars().count() < 2 {
+        return Ok(Vec::new());
+    }
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let limit = limit.unwrap_or(20).clamp(1, 40);
+    let mut ids: Vec<i64> = Vec::new();
+    for payload in [
+        json!({ "@type": "searchChatsOnServer", "query": query, "limit": limit }),
+        json!({ "@type": "searchPublicChats", "query": query }),
+    ] {
+        if let Ok(resp) = td_request(inner, payload, Duration::from_secs(5)) {
+            if let Some(arr) = resp.get("chat_ids").and_then(Value::as_array) {
+                for id in arr.iter().filter_map(Value::as_i64) {
+                    if !ids.contains(&id) && ids.len() < limit as usize {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    {
+        let g = inner.lock().unwrap();
+        for id in ids {
+            let key = id.to_string();
+            if let Some(chat) = g.chats.get(&key).or_else(|| g.archived_chats.get(&key)) {
+                out.push(chat.clone());
+            } else if missing.len() < 10 {
+                missing.push(id);
+            }
+        }
+    }
+    for id in missing {
+        if let Ok(raw) = td_request(inner, json!({ "@type": "getChat", "chat_id": id }), Duration::from_secs(4)) {
+            if raw.get("@type").and_then(Value::as_str) == Some("chat") {
+                out.push(parse_chat(&raw));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn storage_stats(runtime: &TelegramRuntime) -> Result<Value, String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let resp = td_request(inner, json!({ "@type": "getStorageStatisticsFast" }), Duration::from_secs(6))?;
+    Ok(json!({
+        "filesSize": resp.get("files_size").and_then(Value::as_i64).unwrap_or(0),
+        "fileCount": resp.get("file_count").and_then(Value::as_i64).unwrap_or(0),
+        "databaseSize": resp.get("database_size").and_then(Value::as_i64).unwrap_or(0),
+    }))
+}
+
+pub fn optimize_storage(runtime: &TelegramRuntime) -> Result<Value, String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let before = td_request(inner, json!({ "@type": "getStorageStatisticsFast" }), Duration::from_secs(6))
+        .ok()
+        .and_then(|v| v.get("files_size").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let _ = td_request(
+        inner,
+        json!({
+            "@type": "optimizeStorage",
+            "size": 268_435_456_i64,
+            "ttl": 2_592_000_i32,
+            "count": 2000_i32,
+            "immunity_delay": 604_800_i32,
+            "return_deleted_file_statistics": false,
+            "chat_limit": 40_i32
+        }),
+        Duration::from_secs(20),
+    )?;
+    let after = td_request(inner, json!({ "@type": "getStorageStatisticsFast" }), Duration::from_secs(6))
+        .ok()
+        .and_then(|v| v.get("files_size").and_then(Value::as_i64))
+        .unwrap_or(before);
+    Ok(json!({
+        "beforeBytes": before,
+        "afterBytes": after,
+        "freedBytes": (before - after).max(0),
+    }))
 }
 
 pub fn delete_messages(
@@ -4715,6 +5730,160 @@ pub fn send_callback_query(
     )
 }
 
+fn forum_topics_request(chat_id: i64, query: &str, cursor: Option<ForumTopicsCursor>) -> Value {
+    let offsets = cursor.unwrap_or(ForumTopicsCursor { date: 0, message_id: 0, topic_id: 0 });
+    json!({
+        "@type": "getForumTopics",
+        "chat_id": chat_id,
+        "query": query,
+        "offset_date": offsets.date,
+        "offset_message_id": offsets.message_id,
+        "offset_forum_topic_id": offsets.topic_id,
+        "limit": 50
+    })
+}
+
+fn forum_topics_page(mut response: Value, previous: Option<ForumTopicsCursor>) -> Result<Value, String> {
+    if response["@type"] != "forumTopics" || !response["topics"].is_array() {
+        return Err("Unexpected Telegram topics response".into());
+    }
+    let next = ForumTopicsCursor {
+        date: json_i64(response.get("next_offset_date")).unwrap_or(0),
+        message_id: json_i64(response.get("next_offset_message_id")).unwrap_or(0),
+        topic_id: json_i64(response.get("next_offset_forum_topic_id")).unwrap_or(0),
+    };
+    response["nextCursor"] = json!(
+        (next.topic_id > 0 && Some(next) != previous &&
+         response["topics"].as_array().is_some_and(|topics| !topics.is_empty())).then_some(next)
+    );
+    Ok(response)
+}
+
+fn community_full_update(update: &Value) -> Option<(i64, Vec<i64>)> {
+    let id = json_i64(update.get("community_id")).filter(|id| *id != 0)?;
+    let full = &update["community_full_info"];
+    let rows = full["chats"].as_array().or_else(|| full["chat_ids"].as_array())?;
+    let mut duplicates = HashSet::new();
+    let members = rows.iter().filter(|row| row["is_hidden"] != true && row["can_view_history"] != false)
+        .filter_map(|row| json_i64(row.get("chat_id")).or_else(|| json_i64(Some(row))))
+        .filter(|&id| id != 0 && duplicates.insert(id)).take(250).collect();
+    Some((id, members))
+}
+
+fn linked_topic_row(chat: &TelegramChat) -> Value {
+    json!({
+        "info": {
+            "forum_topic_id": 0,
+            "name": chat.title,
+            "subchat_id": chat.id,
+            "is_forum": chat.is_forum == Some(true),
+        },
+        "peer": chat,
+        "unread_count": chat.unread,
+        "last_message": {"content": {"text": {"text": chat.preview}}}
+    })
+}
+
+fn chat_supergroup_id(raw: &Value) -> Option<i64> {
+    (raw.pointer("/type/@type").and_then(Value::as_str) == Some("chatTypeSupergroup"))
+        .then(|| json_i64(raw.pointer("/type/supergroup_id"))).flatten().filter(|id| *id > 0)
+}
+
+fn group_full_links(full: &Value) -> (Option<i64>, Option<i64>) {
+    (
+        json_i64(full.get("community_id")).filter(|id| *id != 0),
+        json_i64(full.get("linked_chat_id")).filter(|id| *id != 0),
+    )
+}
+
+fn apply_group_metadata(chat: &mut TelegramChat, forum: Option<bool>, links: Option<(Option<i64>, Option<i64>)>) -> bool {
+    let previous = (chat.is_forum, chat.has_subchats, chat.linked_community_id.clone());
+    if let Some(is_forum) = forum {
+        chat.is_forum = Some(is_forum);
+    }
+    if let Some((community, linked_peer)) = links {
+        chat.linked_community_id = community.map(|id| id.to_string());
+        chat.has_subchats = Some(community.is_some() || linked_peer.is_some());
+    }
+    (chat.is_forum, chat.has_subchats, chat.linked_community_id.clone()) != previous
+}
+
+fn linked_topics(
+    inner: &Arc<Mutex<TelegramInner>>, request: &TelegramForumTopicsRequest, chat_id: i64,
+) -> Result<Value, String> {
+    // Opening the channel timeline does not depend on these secondary calls.
+    // They run only when the linked-chat picker is explicitly requested.
+    let budget = Duration::from_secs(2);
+    let epoch = inner.lock().unwrap().account_epoch;
+    let call = |request, timeout| td_request_scoped(inner, request, timeout, Some(epoch));
+    let raw = call(json!({"@type": "getChat", "chat_id": chat_id}), budget)?;
+    let Some(group_id) = chat_supergroup_id(&raw) else {
+        return Ok(json!({"@type":"forumTopics", "topics":[], "total_count":0, "nextCursor":null}));
+    };
+    let full = call(json!({"@type":"getSupergroupFullInfo", "supergroup_id":group_id}), budget)?;
+    if full["@type"] != "supergroupFullInfo" {
+        return Err("Unexpected Telegram group metadata".into());
+    }
+    let links = group_full_links(&full);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut ids = Vec::new();
+    if let Some(id) = links.0 {
+        let cached = || {
+            let g = inner.lock().unwrap();
+            (g.account_epoch == epoch).then(|| g.community_members.get(&id).cloned()).flatten()
+        };
+        if cached().is_none() {
+            call(json!({"@type":"loadCommunityFullInfo", "community_id":id}), budget)?;
+        }
+        // TDLib emits an update, not the list as the command reply. A worker
+        // response must not be interpreted as an empty community before that update.
+        let mut members = cached();
+        while members.is_none() && Instant::now() < deadline {
+            if inner.lock().unwrap().account_epoch != epoch {
+                return Err("Telegram account changed".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            members = cached();
+        }
+        let Some(members) = members else {
+            return Err("Telegram hasn't loaded the linked community; try again".into());
+        };
+        ids.extend(members);
+    }
+    ids.extend(links.1);
+    let mut dedup = HashSet::new();
+    let mut rows = Vec::new();
+    let query = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+    for id in ids.into_iter().filter(|id| *id != 0 && *id != chat_id && dedup.insert(*id)) {
+        let id_text = id.to_string();
+        let cached = {
+            let g = inner.lock().unwrap();
+            g.chats.get(&id_text).or_else(|| g.archived_chats.get(&id_text)).cloned()
+        };
+        let row = if let Some(cached) = cached {
+            Some(cached)
+        } else if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match call(json!({"@type":"getChat", "chat_id":id}), left.min(Duration::from_millis(450))) {
+                Ok(doc) if doc["@type"] == "chat" => Some(parse_chat(&doc)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(mut row) = row.filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query)) {
+            let g = inner.lock().unwrap();
+            let metadata = g.supergroup_chats.iter().find(|(_, id)| *id == &id_text)
+                .and_then(|(group, _)| g.group_forums.get(group).copied());
+            apply_group_metadata(&mut row, metadata, None);
+            rows.push(linked_topic_row(&row));
+        }
+    }
+    if inner.lock().unwrap().account_epoch != epoch {
+        return Err("Telegram account changed".into());
+    }
+    Ok(json!({"@type":"forumTopics", "total_count":rows.len(), "topics":rows, "nextCursor":null}))
+}
+
 pub fn get_forum_topics(
     runtime: &TelegramRuntime,
     request: TelegramForumTopicsRequest,
@@ -4724,80 +5893,20 @@ pub fn get_forum_topics(
         return Err("Telegram is not authorized".into());
     }
     let chat_id = parse_chat_id(&request.chat_id);
-    let query = request.query.unwrap_or_default();
-
-    let td_res = td_request(
-        inner,
-        json!({
-            "@type": "getForumTopics",
-            "chat_id": chat_id,
-            "query": query,
-            "offset_date": 0,
-            "offset_message_id": 0,
-            "offset_forum_topic_id": 0,
-            "limit": 100
-        }),
-        Duration::from_secs(10),
-    );
-
-    if let Ok(ref val) = td_res {
-        if val.get("topics").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false) {
-            return td_res;
-        }
+    if chat_id == 0 {
+        return Err("Invalid topics chat ID".into());
     }
-
-    // Community / linked subchats fallback
-    let guard = inner.lock().unwrap();
-    let parent_id = request.chat_id.clone();
-    let parent_chat = guard.chats.get(&parent_id);
-    let parent_title = parent_chat.map(|c| c.title.as_str()).unwrap_or("");
-
-    let mut subchats: Vec<Value> = guard.chats.values()
-        .filter(|c| {
-            if c.id == parent_id {
-                return false;
-            }
-            if let Some(ref l_id) = c.linked_community_id {
-                if l_id == &parent_id {
-                    return true;
-                }
-            }
-            if same_community_by_title(parent_title, &c.title) {
-                return true;
-            }
-            false
-        })
-        .map(|c| {
-            json!({
-                "info": {
-                    "message_thread_id": 0,
-                    "name": c.title,
-                    "subchat_id": c.id,
-                },
-                "unread_count": c.unread,
-                "last_message": {
-                    "content": {
-                        "text": { "text": c.preview }
-                    }
-                }
-            })
-        })
-        .collect();
-
-    if !subchats.is_empty() {
-        subchats.sort_by(|a, b| {
-            let na = a.pointer("/info/name").and_then(Value::as_str).unwrap_or("");
-            let nb = b.pointer("/info/name").and_then(Value::as_str).unwrap_or("");
-            na.cmp(nb)
-        });
-        return Ok(json!({
-            "@type": "forumTopics",
-            "total_count": subchats.len(),
-            "topics": subchats
-        }));
+    if request.linked_only {
+        return linked_topics(inner, &request, chat_id);
     }
-
-    td_res
+    // A real forum can be empty, filtered, or offline. Do not mix in chats
+    // or mask its error just because this result contains no topic rows.
+    let query = request.query.as_deref().unwrap_or("").trim();
+    let epoch = inner.lock().unwrap().account_epoch;
+    let response = td_request_scoped(
+        inner, forum_topics_request(chat_id, query, request.cursor), Duration::from_secs(7), Some(epoch),
+    )?;
+    forum_topics_page(response, request.cursor)
 }
 
 /// Group/supergroup members for the composer `@` autocomplete. Each entry
@@ -4965,14 +6074,10 @@ pub fn send_attachment(
         },
         "input_message_content": input_message_content
     });
-    if let Some(reply_to) = request.reply_to_message_id.as_ref() {
-        let rid = parse_chat_id(reply_to);
-        if rid != 0 {
-            send_payload["reply_to"] = json!({
-                "@type": "inputMessageReplyToMessage",
-                "message_id": rid
-            });
-        }
+    if let Some(reply) = input_message_reply(
+        request.reply_to_message_id.as_deref(), request.reply_quote.as_deref(), request.reply_quote_position,
+    ) {
+        send_payload["reply_to"] = reply;
     }
     let response = td_request(
         inner,
@@ -5355,6 +6460,7 @@ pub fn download_file(runtime: &TelegramRuntime, file_id: i32) -> Result<String, 
 
 pub fn get_config() -> TelegramConfig {
     let mut config = with_config_defaults(load_config());
+    config.api_hash_configured = !config.api_hash.trim().is_empty();
     config.api_hash.clear();
     config.proxy_password = None;
     config
@@ -5479,6 +6585,7 @@ pub fn switch_account(
         inner.last_td_load_failure = None;
         inner.chats.clear();
         inner.archived_chats.clear();
+        inner.clear_folder_runtime_state(true);
         inner.messages.clear();
         inner.users.clear();
         inner.user_statuses.clear();
@@ -5544,6 +6651,7 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
         inner.last_td_load_failure = None;
         inner.chats.clear();
         inner.archived_chats.clear();
+        inner.clear_folder_runtime_state(true);
         inner.messages.clear();
         inner.users.clear();
         inner.user_statuses.clear();
@@ -5768,6 +6876,14 @@ fn parse_chat(chat: &Value) -> TelegramChat {
         .get("pinned_message_id")
         .map(td_id_to_string)
         .filter(|id| !id.is_empty() && id != "0");
+    let last_read_outbox_message_id = chat
+        .get("last_read_outbox_message_id")
+        .map(td_id_to_string)
+        .filter(|id| !id.is_empty() && id != "0");
+    let is_marked_unread = chat
+        .get("is_marked_as_unread")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let (user_id, is_forum, member_count) = match chat_type.and_then(|t| t.get("@type")).and_then(Value::as_str) {
         Some("chatTypePrivate") | Some("chatTypeSecret") => {
@@ -5775,11 +6891,9 @@ fn parse_chat(chat: &Value) -> TelegramChat {
             (uid, Some(false), None)
         }
         Some("chatTypeSupergroup") => {
-            let is_forum = chat
-                .get("view_as_topics")
-                .and_then(Value::as_bool)
-                .or_else(|| chat_type.and_then(|t| t.get("is_forum")).and_then(Value::as_bool))
+            let is_forum = chat_type.and_then(|t| t.get("is_forum")).and_then(Value::as_bool)
                 .or_else(|| chat.get("is_forum").and_then(Value::as_bool))
+                .or_else(|| chat.get("view_as_topics").and_then(Value::as_bool))
                 .unwrap_or(false);
             let member_count = chat.get("member_count").and_then(Value::as_i64).map(|n| n as i32);
             (None, Some(is_forum), member_count)
@@ -5795,11 +6909,8 @@ fn parse_chat(chat: &Value) -> TelegramChat {
         .get("linked_community_id")
         .map(td_id_to_string)
         .or_else(|| chat_type.and_then(|t| t.get("linked_community_id")).map(td_id_to_string));
-    let has_subchats = if title.contains("Элиор") && kind == "channel" {
-        Some(true)
-    } else {
-        None
-    };
+    let has_subchats = chat.get("has_subchats").and_then(Value::as_bool);
+    let linked_community_id = linked_community_id.filter(|id| !id.is_empty() && id != "0");
 
     TelegramChat {
         id,
@@ -5822,6 +6933,11 @@ fn parse_chat(chat: &Value) -> TelegramChat {
         linked_community_id,
         has_subchats,
         pinned_message_id,
+        last_read_outbox_message_id,
+        last_read_inbox_message_id: json_i64(chat.get("last_read_inbox_message_id"))
+            .filter(|id| *id > 0).map(|id| id.to_string()),
+        has_protected_content: chat["has_protected_content"].as_bool().unwrap_or(false),
+        is_marked_unread,
     }
 }
 
@@ -5836,6 +6952,52 @@ fn parse_user_status(status: &Value) -> String {
             format!("was_online:{was_online}")
         }
         _ => "recently".into(),
+    }
+}
+
+fn parse_chat_folders_update(value: &Value) -> TelegramFoldersSnapshot {
+    let main_chat_list_position = value
+        .get("main_chat_list_position")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let folders = value
+        .get("chat_folders")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let id = entry.get("id").and_then(Value::as_i64).map(|v| v as i32)?;
+                    if id == 0 {
+                        return None;
+                    }
+                    let title = entry
+                        .pointer("/name/text/text")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.get("title").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let icon = entry
+                        .pointer("/icon/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(TelegramChatFolder {
+                        id,
+                        title,
+                        icon,
+                        unread: 0,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TelegramFoldersSnapshot {
+        folders,
+        main_chat_list_position,
     }
 }
 
@@ -5902,7 +7064,7 @@ fn parse_chat_kind(chat_type: Option<&Value>) -> String {
             if is_channel {
                 "channel".into()
             } else {
-                "group".into()
+                "supergroup".into()
             }
         }
         "chatTypeSecret" => "secret".into(),
@@ -6017,6 +7179,13 @@ fn parse_message_with(
         .map(td_id_to_string)
         .filter(|id| !id.is_empty() && id != "0");
     let is_pinned = message.get("is_pinned").and_then(Value::as_bool).filter(|&p| p);
+    let is_edited = message.get("edit_date").and_then(Value::as_i64).filter(|&d| d > 0).map(|_| true);
+    let sending_state = extras::parse_sending_state(message);
+    let forward_from = extras::parse_forward_origin(message, &HashMap::new(), &HashMap::new());
+    let views = message
+        .pointer("/interaction_info/view_count")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0);
 
     let (reactions, reaction_items, missing_custom_ids) = parse_reactions_full(
         message.get("interaction_info"),
@@ -6053,6 +7222,12 @@ fn parse_message_with(
         message_thread_id,
         media_album_id,
         is_pinned,
+        is_edited,
+        sending_state,
+        forward_from,
+        views,
+        can_be_saved: message["can_be_saved"].as_bool().unwrap_or(false),
+        can_retry: interaction::can_retry_without_side_effects(message),
     };
 
     (msg, missing_custom_ids)
@@ -6096,6 +7271,12 @@ fn msg(
         message_thread_id: None,
         media_album_id: None,
         is_pinned: None,
+        is_edited: None,
+        sending_state: None,
+        forward_from: None,
+        views: None,
+        can_be_saved: false,
+        can_retry: false,
     }
 }
 
@@ -6961,6 +8142,15 @@ impl TelegramModule {
         }
         sorted_chats(g.chats.values().cloned().collect())
     }
+
+    fn cached_folders_snapshot(&self) -> TelegramFoldersSnapshot {
+        wait_for_cache_restore(Duration::from_secs(2));
+        let Ok(rt) = self.rt() else {
+            return TelegramFoldersSnapshot::default();
+        };
+        let snap = rt.inner.lock().unwrap_or_else(|e| e.into_inner()).folders_snapshot();
+        snap
+    }
 }
 
 pub static TELEGRAM_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
@@ -7000,6 +8190,55 @@ mod tests {
     }
 
     #[test]
+    fn composer_access_uses_channel_role_not_group_defaults() {
+        let channel = json!({"type":{"@type":"chatTypeSupergroup","is_channel":true}});
+        let viewer = json!({"status":{"@type":"chatMemberStatusMember"}});
+        assert_eq!(chat_composer_access(&channel,&viewer).can_post,Some(false));
+        let admin = json!({"status":{"@type":"chatMemberStatusAdministrator","rights":{"can_post_messages":false,"can_edit_messages":true}}});
+        assert_eq!(chat_composer_access(&channel,&admin),TelegramComposerAccess{can_post:Some(false),can_edit_existing:Some(true)});
+        let admin_unknown = json!({"status":{"@type":"chatMemberStatusAdministrator","rights":{}}});
+        assert_eq!(chat_composer_access(&channel,&admin_unknown),TelegramComposerAccess::default());
+        let creator = json!({"status":{"@type":"chatMemberStatusCreator","is_member":true}});
+        assert_eq!(chat_composer_access(&channel,&creator).can_post,Some(true));
+    }
+
+    #[test]
+    fn missing_permissions_or_group_admin_never_false_positive_read_only() {
+        let basic = json!({"type":{"@type":"chatTypeBasicGroup"}});
+        let member = json!({"status":{"@type":"chatMemberStatusMember"}});
+        assert_eq!(chat_composer_access(&basic,&member),TelegramComposerAccess::default());
+        let basic_locked = json!({"type":{"@type":"chatTypeBasicGroup"},"permissions":{
+            "can_send_basic_messages":false,"can_send_photos":false,"can_send_documents":false,"can_send_other_messages":false}});
+        assert_eq!(chat_composer_access(&basic_locked,&member),TelegramComposerAccess{can_post:Some(false),can_edit_existing:None});
+        let admin = json!({"status":{"@type":"chatMemberStatusAdministrator"}});
+        assert_eq!(chat_composer_access(&basic_locked,&admin),TelegramComposerAccess::default());
+        let partial = json!({"status":{"@type":"chatMemberStatusRestricted","permissions":{"can_send_basic_messages":false}}});
+        assert_eq!(chat_composer_access(&basic_locked,&partial),TelegramComposerAccess::default());
+        let supergroup = json!({"type":{"@type":"chatTypeSupergroup","is_channel":false}});
+        let guest = json!({"join_to_send_messages":false,"status":{"@type":"chatMemberStatusLeft"}});
+        assert_eq!(chat_composer_access(&supergroup,&guest),TelegramComposerAccess::default());
+    }
+
+    #[test]
+    fn history_page_excludes_cursor_newer_and_duplicate_ids() {
+        let messages = ["110", "9", "100", "9", "20", "", "0", "-1", "99"]
+            .map(|id| {
+                let mut message = msg("", "", "", None, None);
+                message.id = id.into();
+                message
+            });
+        let page = strictly_older_messages(messages.to_vec(), 100);
+        assert_eq!(page.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["9", "20", "99"]);
+    }
+
+    #[test]
+    fn history_errors_are_not_reported_as_empty_chats() {
+        let offline = Some("TDLib request timed out".to_string());
+        assert_eq!(history_or_error(Vec::new(), offline).unwrap_err(), "TDLib request timed out");
+        assert!(history_or_error(Vec::new(), None).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_delete_request_without_revoke_is_not_for_everyone() {
         let messages: TelegramDeleteMessagesRequest =
             serde_json::from_str(r#"{"chatId":"1","messageIds":["2"]}"#).unwrap();
@@ -7021,13 +8260,61 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_title_prefix_matches_no_chat() {
-        assert!(!same_community_by_title("| Chat", "Anything"));
-        assert!(!same_community_by_title("  | Chat", "Anything"));
-        assert!(!same_community_by_title("", "Anything"));
-        assert!(same_community_by_title("Club | Chat", "Club news"));
-        assert!(!same_community_by_title("Club | Chat", "Other"));
-        assert!(!same_community_by_title("Club", "Club news"));
+    fn quote_payload_preserves_utf16_position_and_legacy_replies() {
+        let reply = input_message_reply(Some("123"), Some("🧪 example"), Some(17)).unwrap();
+        assert_eq!(reply["message_id"], 123);
+        assert_eq!(reply["quote"]["position"], 17);
+        assert_eq!(reply["quote"]["text"]["text"], "🧪 example");
+        assert!(input_message_reply(Some("123"), Some("\0hidden"), Some(0)).unwrap().get("quote").is_none());
+        assert!(input_message_reply(Some("123"), None, None).unwrap().get("quote").is_none());
+        assert!(input_message_reply(None, Some("abc"), Some(0)).is_none());
+    }
+
+    #[test]
+    fn forum_topics_carries_offsets_and_stops_on_stale_or_empty_pages() {
+        let first = json!({"@type":"forumTopics","topics":[{"info":{"forum_topic_id":12}}],
+            "next_offset_date":1700100000,"next_offset_message_id":"123456789012","next_offset_forum_topic_id":12});
+        let page = forum_topics_page(first.clone(), None).unwrap();
+        let cursor = serde_json::from_value::<ForumTopicsCursor>(page["nextCursor"].clone()).unwrap();
+        let req = forum_topics_request(-100123, "test", Some(cursor));
+        assert_eq!(req["offset_date"], 1700100000);
+        assert_eq!(req["offset_message_id"], 123456789012i64);
+        assert_eq!(req["offset_forum_topic_id"], 12);
+        assert_eq!(req["query"], "test");
+        assert!(forum_topics_page(first.clone(), Some(cursor)).unwrap()["nextCursor"].is_null());
+        let mut empty = first;
+        empty["topics"] = json!([]);
+        assert!(forum_topics_page(empty, None).unwrap()["nextCursor"].is_null());
+        assert!(forum_topics_page(json!({"@type":"error","topics":[]}), None).is_err());
+    }
+
+    #[test]
+    fn forum_updates_use_typed_id_before_sidebar_metadata_arrives() {
+        let forum = json!({"topic_id":{"@type":"messageTopicForum","forum_topic_id":42}});
+        let other = json!({"topic_id":{"@type":"messageTopicDirectMessages","forum_topic_id":42},"message_thread_id":42});
+        assert_eq!(forum_thread_for_update(&forum, None), Some(42));
+        assert_eq!(forum_thread_for_update(&other, None), None);
+        assert_eq!(forum_thread_for_update(&json!({"message_thread_id":42}), None), None);
+    }
+
+    #[test]
+    fn community_full_updates_read_only_explicit_peer_ids() {
+        let event = json!({"@type":"updateCommunityFullInfo","community_id":"42",
+            "community_full_info":{"chats":[{"@type":"communityChat","chat_id":"-10051","title":"different"},
+                {"chat_id":-10051},{"chat_id":0},{"title":"same name"},
+                {"chat_id":-10052,"is_hidden":true},{"chat_id":-10053,"can_view_history":false}]}});
+        assert_eq!(group_full_links(&json!({"community_id":42,"linked_chat_id":"-10051","direct_messages_chat_id":-10056})), (Some(42), Some(-10051)));
+        assert_eq!(community_full_update(&event), Some((42, vec![-10051])));
+        assert!(community_full_update(&json!({"community_id":42,"community_full_info":{"title":"fake"}})).is_none());
+    }
+
+    #[test]
+    fn forum_capability_is_not_cleared_by_the_view_as_messages_setting() {
+        let parsed = parse_chat(&json!({
+            "id":-10042,"type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_forum":true},
+            "view_as_topics":false,"title":"Fixture"}));
+        assert_eq!(parsed.is_forum, Some(true));
+        assert_eq!(parsed.kind, "supergroup");
     }
 
     #[test]
@@ -7188,6 +8475,10 @@ mod tests {
             linked_community_id: None,
             has_subchats: None,
             pinned_message_id: None,
+            last_read_outbox_message_id: None,
+            last_read_inbox_message_id: None,
+            has_protected_content: false,
+            is_marked_unread: false,
         };
         let snap = CachedChatsSnapshot {
             account_id: "default".into(),
@@ -7199,6 +8490,61 @@ mod tests {
         assert_eq!(decoded.chats.len(), 1);
         assert_eq!(decoded.chats[0].title, "Test Chat");
         assert_eq!(decoded.chats[0].photo_file_id, Some(7));
+    }
+
+    #[test]
+    fn parse_chat_folders_update_handles_modern_and_legacy_shapes() {
+        let payload = json!({
+            "@type": "updateChatFolders",
+            "main_chat_list_position": 1,
+            "chat_folders": [
+                {
+                    "id": 2,
+                    "name": { "@type": "chatFolderName", "text": { "@type": "formattedText", "text": "Работа" } },
+                    "icon": { "@type": "chatFolderIcon", "name": "Custom" }
+                },
+                {
+                    "id": 5,
+                    "title": "Учеба"
+                },
+                {
+                    "id": 0,
+                    "title": "Invalid"
+                }
+            ]
+        });
+        let snap = parse_chat_folders_update(&payload);
+        assert_eq!(snap.main_chat_list_position, 1);
+        assert_eq!(snap.folders.len(), 2);
+        assert_eq!(snap.folders[0].id, 2);
+        assert_eq!(snap.folders[0].title, "Работа");
+        assert_eq!(snap.folders[0].icon.as_deref(), Some("Custom"));
+        assert_eq!(snap.folders[1].id, 5);
+        assert_eq!(snap.folders[1].title, "Учеба");
+        assert_eq!(snap.folders[1].icon, None);
+    }
+
+    #[test]
+    fn record_single_folder_position_tracks_and_removes_members() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        inner.record_single_folder_position(
+            "100",
+            &json!({
+                "list": { "@type": "chatListFolder", "chat_folder_id": 7 },
+                "order": "500",
+                "is_pinned": true
+            }),
+        );
+        assert_eq!(inner.folder_positions[&7].get("100"), Some(&(500, true)));
+        inner.record_single_folder_position(
+            "100",
+            &json!({
+                "list": { "@type": "chatListFolder", "chat_folder_id": 7 },
+                "order": "0",
+                "is_pinned": false
+            }),
+        );
+        assert!(!inner.folder_positions[&7].contains_key("100"));
     }
 }
 
@@ -7229,12 +8575,19 @@ impl unidtk_api::Module for TelegramModule {
         // Read config ONCE for migration, runtime init, and readiness check.
         let config = load_config();
         // Before the switched-off gate, so a disabled module's setting moves too.
-        match ctx.settings() {
-            Ok(declared) => {
-                migrate_settings(declared.as_ref(), &config);
-                let _ = DECLARED.set(declared);
+        // The parent process already owns declared settings; the lazy worker process runs without them.
+        #[cfg(windows)]
+        let in_worker = worker_host::IN_WORKER_PROCESS.load(Ordering::Acquire);
+        #[cfg(not(windows))]
+        let in_worker = false;
+        if !in_worker {
+            match ctx.settings() {
+                Ok(declared) => {
+                    migrate_settings(declared.as_ref(), &config);
+                    let _ = DECLARED.set(declared);
+                }
+                Err(error) => unidtk_api::log(error),
             }
-            Err(error) => unidtk_api::log(format!("telegram: {error}")),
         }
         let runtime = TelegramRuntime::from_config(&config);
         let ready = is_config_tdlib_ready(&config);
@@ -7365,18 +8718,28 @@ impl unidtk_api::Module for TelegramModule {
                 return None;
             }
             return match cmd {
-                "telegram_set_ui_open" | "telegram_get_config" | "telegram_list_accounts" => {
-                    self.dispatch_command(cmd, args)
+                "telegram_set_ui_open"
+                | "telegram_get_config"
+                | "telegram_list_accounts"
+                | "telegram_open_file"
+                | "telegram_reveal_file"
+                | "telegram_pick_file" => self.dispatch_command(cmd, args),
+                "telegram_send_chat_action" => {
+                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(3), false) {
+                        Some(res)
+                    } else {
+                        Some(Ok(Value::Null))
+                    }
                 }
                 "telegram_status" => {
-                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(5)) {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(5), false) {
                         Some(Ok(val))
                     } else {
                         Some(serde_json::to_value(host.local_status(None)).map_err(|e| e.to_string()))
                     }
                 }
                 "telegram_chats" => {
-                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12)) {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12), false) {
                         Some(Ok(val))
                     } else {
                         Some(
@@ -7386,22 +8749,32 @@ impl unidtk_api::Module for TelegramModule {
                     }
                 }
                 "telegram_chats_archive" => {
-                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12)) {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(12), true) {
                         Some(Ok(val))
                     } else {
                         Some(Ok(json!([])))
                     }
                 }
+                "telegram_folders" => {
+                    if let Some(Ok(val)) = host.try_call_if_running(cmd, args, Duration::from_secs(5), false) {
+                        Some(Ok(val))
+                    } else {
+                        Some(
+                            serde_json::to_value(self.cached_folders_snapshot())
+                                .map_err(|e| e.to_string()),
+                        )
+                    }
+                }
                 "telegram_close_chat" => {
                     host.set_open_chat(false);
-                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(5)) {
+                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(5), false) {
                         Some(res)
                     } else {
                         Some(Ok(Value::Null))
                     }
                 }
                 "telegram_save_config" => {
-                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(10)) {
+                    if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(10), true) {
                         Some(res)
                     } else {
                         self.dispatch_command(cmd, args)

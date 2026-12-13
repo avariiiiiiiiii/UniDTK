@@ -461,6 +461,79 @@ pub fn window_is_attached(hwnd: isize) -> bool {
     }
 }
 
+/// A desktop child normally never becomes the foreground window itself.
+/// Accept the foreground shell root only when this HWND still actually
+/// occupies its live surface. Check the input desktop directly: inspector
+/// state and Windows' occlusion notifications can lag during a lock.
+pub(crate) fn can_report_visibility(hwnd: isize, frame: crate::desk::Placement) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::StationsAndDesktops::{
+        GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsChild, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    };
+
+    let h = HWND(hwnd as _);
+    if ![frame.x, frame.y, frame.w, frame.h].into_iter().all(f32::is_finite)
+        || frame.w < 18.0 || frame.h < 18.0 || !window_is_attached(hwnd)
+    {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        let root = GetAncestor(h, GA_ROOT);
+        if fg.0.is_null() || root.0.is_null() {
+            return false;
+        }
+        let fg_root = GetAncestor(fg, GA_ROOT);
+        // Some versions keep the secondary WorkerW and foreground Progman as
+        // sibling Explorer roots. Do not equate any other Explorer window.
+        if fg != h && fg_root != root
+            && (!rune::win32_occlusion::is_desktop_shell_class(&class_of(fg_root))
+                || !rune::win32_occlusion::is_desktop_shell_class(&class_of(root))
+                || window_pid(fg_root) != window_pid(root))
+        {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(h, None);
+        if tid == 0 {
+            return false;
+        }
+        let Ok(desk) = GetThreadDesktop(tid) else { return false };
+        let mut receiving_input = BOOL(0);
+        // GetThreadDesktop supplies a borrowed handle; do not close/switch it.
+        if GetUserObjectInformationW(HANDLE(desk.0), UOI_IO,
+            Some((&mut receiving_input as *mut BOOL).cast()), std::mem::size_of::<BOOL>() as u32, None
+        ).is_err() || !receiving_input.as_bool() {
+            return false;
+        }
+
+        let scale = window_scale(hwnd);
+        let hit = |fx: f64, fy: f64| {
+            let mut point = POINT {
+                x: ((f64::from(frame.x) + f64::from(frame.w) * fx) * scale).round() as i32,
+                y: ((f64::from(frame.y) + f64::from(frame.h) * fy) * scale).round() as i32,
+            };
+            if !ClientToScreen(h, &mut point).as_bool() {
+                return false;
+            }
+            let top = WindowFromPoint(point);
+            top == h || (!top.0.is_null() && IsChild(h, top).as_bool())
+        };
+        // Require the centre and the four inset corners. A regular covering
+        // foreground window was already excluded; this rejects partially
+        // covered surfaces and transient lock/backstop windows as well.
+        [(0.5, 0.5), (0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)]
+            .into_iter().all(|(x, y)| hit(x, y))
+            && GetForegroundWindow() == fg
+    }
+}
+
 /// Preserve the manual WS_CHILD style. winit's cached top-level style writer
 /// cannot be used after SetParent: it would turn this HWND back into a popup.
 pub fn enable_widget_input(hwnd: isize) -> Result<(), String> {

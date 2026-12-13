@@ -144,6 +144,18 @@ impl Host {
         ui: Arc<OnceLock<rune::AppHandle<Host>>>,
         types: &'static [&'static WidgetType],
     ) -> Host {
+        Self::new_inner(inspector, layout, canvas, scale, ui, types, true)
+    }
+
+    fn new_inner(
+        inspector: Arc<Inspector>,
+        layout: Option<Layout>,
+        canvas: (f32, f32),
+        scale: f32,
+        ui: Arc<OnceLock<rune::AppHandle<Host>>>,
+        types: &'static [&'static WidgetType],
+        probe_native_online: bool,
+    ) -> Host {
         let motion = layout.as_ref().map_or_else(|| crate::motion::Motion::new(crate::motion::Profile::Balanced, 1.0), |l| l.theme.motion());
         let mut host = Host {
             inspector,
@@ -193,7 +205,9 @@ impl Host {
             backdrop_for: None,
             backdrop_making: false,
         };
-        crate::desktop_host::refresh_online_async();
+        if probe_native_online {
+            crate::desktop_host::refresh_online_async();
+        }
         host.refresh_grain();
         host
     }
@@ -965,15 +979,42 @@ impl Host {
     /// Runs `f` on widget `id` and applies what it asked for; true when it asked to be drawn
     /// again (`Act::redraw`).
     fn with_dyn(&mut self, id: &str, tx: &mut Tx, f: impl FnOnce(&mut dyn Widget, &mut Act<'_>)) -> bool {
+        self.with_dyn_visibility(id, tx, None, f)
+    }
+
+    /// Only the regular tick gets a possible visibility capability. Event,
+    /// reply, inspector, and fixture dispatch use the denied default.
+    fn with_dyn_visibility(
+        &mut self, id: &str, tx: &mut Tx, visibility: Option<(isize, Placement)>,
+        f: impl FnOnce(&mut dyn Widget, &mut Act<'_>),
+    ) -> bool {
         let Some(slot) = self.widgets.get_mut(id) else { return false };
         let gen = slot.gen;
         let mut act = Act::new(id, tx);
+        act.visibility = visibility;
         f(slot.widget.as_mut(), &mut act);
         let ops = std::mem::take(&mut act.ops);
         drop(act);
         let redraw = ops.iter().any(|op| matches!(op, Op::Redraw));
         self.run_ops(id, gen, ops, tx);
         redraw
+    }
+
+    fn visibility_for_tick(&self, id: &str, now: Instant) -> Option<(isize, Placement)> {
+        if !self.window_shown || self.probe_forced || self.redraw_probe.is_some()
+            || self.menu.shown || self.menu.sheet_shown.is_some() || self.arrange.is_some()
+            || self.open.as_deref() != Some(id)
+            || !self.widgets.get(id).is_some_and(|slot| slot.visible)
+        {
+            return None;
+        }
+        let morph = self.morphs.iter().rev().next()?;
+        let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
+        if hwnd == 0 || morph.id != id || morph.is_overlay() {
+            return None;
+        }
+        let pose = morph.pose(now);
+        (pose.open && pose.done).then_some((hwnd, morph.frame))
     }
 
     /// A text field inside widget `id`, or the scratch field when it is gone.
@@ -1178,6 +1219,10 @@ impl Host {
         let _ = outbox.request_within(cmd, args, timeout, handler);
     }
 }
+
+#[cfg(feature = "test-fixtures")]
+#[path = "widget_fixture.rs"]
+mod widget_fixture;
 
 /// The fields `desk_apply`'s `position` takes; anything else is a widget's setting.
 fn position_fields(op: &Value) -> bool {
@@ -2048,7 +2093,8 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         if due.is_some_and(|due| instant >= due) {
             let time = state.time;
             let mut redraw = false;
-            state.with_dyn(&id, tx, |widget, act| redraw = widget.tick(&time, act));
+            let visibility = state.visibility_for_tick(&id, instant);
+            state.with_dyn_visibility(&id, tx, visibility, |widget, act| redraw = widget.tick(&time, act));
             changed |= redraw;
             if let Some(slot) = state.widgets.get_mut(&id) {
                 slot.due = None;
@@ -2199,6 +2245,15 @@ mod redraw_tests {
         settings: None,
     };
     static TYPES: &[&WidgetType] = &[&PROBE];
+
+    #[test]
+    fn plain_widget_dispatch_cannot_report_foreground_visibility() {
+        let mut tx = Tx::default();
+        assert!(!Act::new("probe", &mut tx).can_report_visibility());
+        assert!(!crate::desktop_host::can_report_visibility(0, Placement {
+            x: 0.0, y: 0.0, w: 200.0, h: 180.0,
+        }));
+    }
 
     // r[shell.redraw-on-change]: the host is one full-screen window, so an event that
     // changes nothing on screen must not present a frame.

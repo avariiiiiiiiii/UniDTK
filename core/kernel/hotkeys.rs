@@ -155,14 +155,188 @@ impl ControlForwarder {
     }
 }
 // Escape release stays with the original target across foreground changes.
+static WIN_SPACE_HELD: AtomicBool = AtomicBool::new(false);
+static SWITCH_CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum PendingCombo {
+    #[default]
+    None,
+    AltShift,
+    CtrlShift,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SwitchStep {
+    suppress_foreign_blur: bool,
+    refresh_layout: bool,
+    win_space_held: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LayoutSwitchTracker {
+    win_space_active: bool,
+    win_held: bool,
+    refresh_after_win_space: bool,
+    grace_until: Option<std::time::Instant>,
+    combo: PendingCombo,
+}
+
+impl LayoutSwitchTracker {
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(220);
+
+    fn reset_win_space(&mut self) {
+        self.win_space_active = false;
+        self.win_held = false;
+        self.grace_until = None;
+    }
+
+    fn cancel(&mut self) {
+        self.reset_win_space();
+        self.refresh_after_win_space = false;
+        self.combo = PendingCombo::None;
+    }
+
+    fn step(
+        &mut self,
+        vk: u32,
+        down: bool,
+        mods: Modifiers,
+        now: std::time::Instant,
+        input_focused: bool,
+    ) -> SwitchStep {
+        let is_win = matches!(vk, 0x5B | 0x5C);
+        let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
+        let is_alt = matches!(vk, 0x12 | 0xA4 | 0xA5);
+        let is_ctrl = matches!(vk, 0x11 | 0xA2 | 0xA3);
+        let is_space = vk == 0x20;
+        let is_switch_key = is_space || is_win || is_shift;
+
+        if !self.win_held && self.grace_until.is_some_and(|until| now > until) {
+            self.reset_win_space();
+            self.refresh_after_win_space = false;
+        }
+
+        if down && is_space && mods.win && !mods.ctrl && !mods.alt() {
+            self.refresh_after_win_space = true;
+            if input_focused || self.win_space_active {
+                self.win_space_active = true;
+                self.win_held = true;
+                self.grace_until = None;
+            }
+        }
+
+        let mut refresh_layout = false;
+
+        if self.win_space_active || self.refresh_after_win_space {
+            if down {
+                if !is_switch_key {
+                    self.reset_win_space();
+                    self.refresh_after_win_space = false;
+                } else if is_win {
+                    self.win_held = true;
+                    self.grace_until = None;
+                }
+            } else if is_win {
+                self.win_held = false;
+                if self.win_space_active {
+                    self.grace_until = Some(now + Self::GRACE);
+                }
+                if self.refresh_after_win_space {
+                    self.refresh_after_win_space = false;
+                    refresh_layout = true;
+                }
+            } else if is_space && !self.win_held && (self.refresh_after_win_space || self.win_space_active) {
+                self.refresh_after_win_space = false;
+                refresh_layout = true;
+            }
+        }
+
+        let is_mod = is_win || is_shift || is_alt || is_ctrl;
+        if down {
+            if is_mod {
+                let win_now = mods.win || is_win;
+                let ctrl_now = mods.ctrl || is_ctrl;
+                let alt_now = mods.alt() || is_alt;
+                let shift_now = mods.shift || is_shift;
+                if !win_now && ctrl_now && shift_now && !alt_now {
+                    self.combo = PendingCombo::CtrlShift;
+                } else if !win_now && alt_now && shift_now && !ctrl_now {
+                    self.combo = PendingCombo::AltShift;
+                } else {
+                    self.combo = PendingCombo::None;
+                }
+            } else {
+                self.combo = PendingCombo::None;
+            }
+        } else {
+            let triggered = match self.combo {
+                PendingCombo::AltShift => is_alt || is_shift,
+                PendingCombo::CtrlShift => is_ctrl || is_shift,
+                PendingCombo::None => false,
+            };
+            if triggered {
+                self.combo = PendingCombo::None;
+                refresh_layout = true;
+            }
+        }
+
+        let suppress_foreign_blur = self.win_space_active && is_switch_key;
+        SwitchStep {
+            suppress_foreign_blur,
+            refresh_layout,
+            win_space_held: self.win_held,
+        }
+    }
+}
+
 thread_local! {
     static ESC_TARGET: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
     static ESC_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ESC_NATIVE_GEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    // The layout the user last typed with in a foreign app. The desktop's foreground is
-    // Explorer's, whose HKL is stale after a layout switch elsewhere; the hook thread is
-    // the only writer and reader.
-    static LAST_FOREIGN_HKL: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+    static SWITCH_TRACKER: std::cell::RefCell<(u64, LayoutSwitchTracker)> =
+        std::cell::RefCell::new((0, LayoutSwitchTracker::default()));
+}
+
+pub(crate) fn cancel_layout_switch() {
+    SWITCH_CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    WIN_SPACE_HELD.store(false, Ordering::Release);
+}
+
+pub(crate) fn is_win_space_held() -> bool {
+    if !WIN_SPACE_HELD.load(Ordering::Acquire) {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+        if !win_down {
+            WIN_SPACE_HELD.store(false, Ordering::Release);
+            return false;
+        }
+    }
+    true
+}
+
+fn step_layout_switch(
+    vk: u32,
+    down: bool,
+    mods: Modifiers,
+    now: std::time::Instant,
+    input_focused: bool,
+) -> SwitchStep {
+    let epoch = SWITCH_CANCEL_EPOCH.load(Ordering::Acquire);
+    let step = SWITCH_TRACKER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.0 != epoch {
+            slot.0 = epoch;
+            slot.1.cancel();
+        }
+        slot.1.step(vk, down, mods, now, input_focused)
+    });
+    WIN_SPACE_HELD.store(step.win_space_held, Ordering::Release);
+    step
 }
 
 pub fn set_host_pid(pid: u32) {
@@ -327,6 +501,9 @@ fn describe_key(vk: u32, route: &str) {
 }
 
 fn apply_input_focus(focused: bool, reporter: &str) {
+    if !focused {
+        cancel_layout_switch();
+    }
     let was_focused = INPUT_FOCUSED.swap(focused, Ordering::SeqCst);
     let input_generation = INPUT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if focused != was_focused || focused {
@@ -349,6 +526,7 @@ fn apply_input_focus(focused: bool, reporter: &str) {
 
 /// The kernel takes the keyboard back from the desk; `reason` is logged when a field had it.
 pub fn reset_input_focus(reason: &str) {
+    cancel_layout_switch();
     let was_focused = INPUT_FOCUSED.swap(false, Ordering::SeqCst);
     let input_generation = INPUT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if was_focused {
@@ -585,20 +763,21 @@ fn text_translation_allowed(mods: Modifiers, vk: u32) -> bool {
     !mods.ctrl && !mods.lalt && !mods.win && !vk_is_chord(mods.ctrl, vk) && !vk_is_navigation(vk)
 }
 
-/// The layout to translate with. Over the desktop the foreground is Explorer's, whose
-/// HKL is stale after the user switched layout in a foreign app; the last foreign HKL
-/// the hook saw is the layout the user actually types with.
+/// The layout to translate with. Over the desktop, Explorer's `GetKeyboardLayout(Progman)`
+/// can stay stale across layout switches, so `crate::layout` merges TSF (`ITfLangBarMgr`),
+/// foreground window switches, and direct `Progman` changes without blocking the hook.
 fn translation_hkl() -> HKL {
+    #[cfg(test)]
+    if let Some(hkl) = TEST_HKL.with(|slot| slot.get()) {
+        return HKL(hkl as *mut _);
+    }
     unsafe {
         let fg = GetForegroundWindow();
-        let thread_id = if HWND::is_invalid(&fg) { 0 } else { GetWindowThreadProcessId(fg, None) };
-        let foreground = GetKeyboardLayout(thread_id);
         if matches!(foreground_class(), ForegroundClass::Desktop) {
-            if let Some(cached) = LAST_FOREIGN_HKL.with(|slot| slot.get()) {
-                return HKL(cached as *mut _);
-            }
+            return crate::layout::current_hkl_for_desktop(fg);
         }
-        foreground
+        let thread_id = if HWND::is_invalid(&fg) { 0 } else { GetWindowThreadProcessId(fg, None) };
+        GetKeyboardLayout(thread_id)
     }
 }
 
@@ -700,14 +879,28 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if vk >= 256 || (!down && !up) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
+    let mods = modifiers();
+    let switch_step = step_layout_switch(
+        vk,
+        down,
+        mods,
+        std::time::Instant::now(),
+        INPUT_FOCUSED.load(Ordering::SeqCst),
+    );
+    if switch_step.refresh_layout {
+        crate::layout::request_refresh(true);
+    }
     let foreground = foreground_class();
-    if matches!(foreground, ForegroundClass::Foreign) {
-        // Remember the layout the user actually types with; Explorer's own HKL goes
-        // stale after a layout switch in a foreign app (see translation_hkl).
+    if matches!(foreground, ForegroundClass::Foreign) && !switch_step.suppress_foreign_blur {
+        // Remember the layout the user actually types with when leaving to a foreign app;
+        // do not sample pre-switch HKLs while Windows' Win+Space switcher is active.
         let fg = GetForegroundWindow();
         if !HWND::is_invalid(&fg) {
-            let hkl = GetKeyboardLayout(GetWindowThreadProcessId(fg, None));
-            LAST_FOREIGN_HKL.with(|slot| slot.set(Some(hkl.0 as isize)));
+            let tid = GetWindowThreadProcessId(fg, None);
+            if tid != 0 {
+                let hkl = GetKeyboardLayout(tid);
+                crate::layout::note_foreign_hkl(hkl.0 as isize);
+            }
         }
         if down {
             describe_key(vk, "went to a foreign window");
@@ -798,7 +991,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         return CallNextHookEx(None, code, wparam, lparam);
     }
     if system_key(vk) { return CallNextHookEx(None, code, wparam, lparam); }
-    let mods = modifiers();
 
     // Global shortcuts run before text routing; callbacks execute off the hook.
     // A hotkey's Alt is the menu Alt (left); AltGr types text instead.
@@ -919,6 +1111,7 @@ fn minimize_all_windows() {
 }
 
 pub fn init() {
+    crate::layout::init();
     let forwarder = std::sync::Arc::new(ControlForwarder::new());
     let _ = HOST_FORWARDER.set(forwarder.clone());
     std::thread::Builder::new().name("host-key-forwarder".into()).spawn(move || {
@@ -985,6 +1178,7 @@ static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 
 /// Ask the hook thread to leave its message loop and unhook. Does not wait.
 pub fn shutdown() {
+    crate::layout::shutdown();
     let thread = HOOK_THREAD.swap(0, Ordering::SeqCst);
     if thread != 0 {
         unsafe {
@@ -1032,6 +1226,7 @@ fn translate_and_forward_test_key(
 thread_local! {
     static TEST_FOREGROUND: std::cell::Cell<Option<ForegroundClass>> = const { std::cell::Cell::new(None) };
     static TEST_MODIFIERS: std::cell::Cell<Option<Modifiers>> = const { std::cell::Cell::new(None) };
+    static TEST_HKL: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
     static START_MASKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TEST_HOST_SINK: std::cell::RefCell<Option<SyncSender<crate::host_supervisor::ControlMessage>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1275,6 +1470,194 @@ mod input_safety_tests {
         match forwarder.pop_blocking() {
             Some(ControlMessage::Wheel { generation: 1, x: 499, y: 20, delta: 15_000, touchpad: true }) => {}
             other => panic!("expected coalesced wheel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn win_space_keeps_input_focus_when_switcher_popup_takes_foreground() {
+        let _guard = crate::host_supervisor::test_lock();
+        KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
+        reset_input_focus("test");
+
+        let callback = |vk, msg| unsafe {
+            let record = KBDLLHOOKSTRUCT { vkCode: vk, scanCode: 0, ..Default::default() };
+            keyboard_hook_proc(0, WPARAM(msg as usize), LPARAM(&record as *const _ as isize)).0
+        };
+
+        INPUT_FOCUSED.store(true, Ordering::SeqCst);
+        TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::Desktop)));
+        TEST_MODIFIERS.with(|slot| slot.set(Some(Modifiers { win: true, ..Modifiers::default() })));
+
+        // Win down -> Space down on desktop
+        assert_ne!(callback(VK_LWIN.0 as u32, WM_KEYDOWN), 1);
+        assert_ne!(callback(0x20, WM_KEYDOWN), 1);
+        assert!(INPUT_FOCUSED.load(Ordering::SeqCst));
+
+        // Windows language switcher popup briefly takes foreground during Space/Win release
+        TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::Foreign)));
+        assert_ne!(callback(0x20, WM_KEYUP), 1);
+        assert!(
+            INPUT_FOCUSED.load(Ordering::SeqCst),
+            "Win+Space switcher popup must not blur UniDTK text input on Space release"
+        );
+        TEST_MODIFIERS.with(|slot| slot.set(Some(Modifiers::default())));
+        assert_ne!(callback(VK_LWIN.0 as u32, WM_KEYUP), 1);
+        assert!(
+            INPUT_FOCUSED.load(Ordering::SeqCst),
+            "Win+Space switcher popup must not blur UniDTK text input on Win release"
+        );
+
+        // A subsequent key in a real foreign app (not part of Win+Space) MUST still drop focus.
+        assert_ne!(callback(0x41, WM_KEYDOWN), 1);
+        assert!(!INPUT_FOCUSED.load(Ordering::SeqCst));
+
+        KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
+        TEST_MODIFIERS.with(|slot| slot.set(None));
+        TEST_FOREGROUND.with(|slot| slot.set(None));
+        reset_input_focus("test");
+    }
+
+    #[test]
+    fn win_space_with_win_released_before_space_still_keeps_focus_and_triggers_refresh() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let t0 = std::time::Instant::now();
+        let win_mods = Modifiers { win: true, ..Modifiers::default() };
+
+        // Win down -> Space down on focused field
+        let s1 = tracker.step(VK_LWIN.0 as u32, true, win_mods, t0, true);
+        assert!(!s1.refresh_layout);
+        let s2 = tracker.step(0x20, true, win_mods, t0 + std::time::Duration::from_millis(20), true);
+        assert!(s2.suppress_foreign_blur);
+        assert!(s2.win_space_held);
+
+        // User releases Win 15 ms before Space: focus remains protected within grace window.
+        let s3 = tracker.step(
+            VK_LWIN.0 as u32,
+            false,
+            Modifiers::default(),
+            t0 + std::time::Duration::from_millis(60),
+            true,
+        );
+        assert!(s3.suppress_foreign_blur);
+        assert!(s3.refresh_layout);
+        assert!(!s3.win_space_held);
+
+        let s4 = tracker.step(
+            0x20,
+            false,
+            Modifiers::default(),
+            t0 + std::time::Duration::from_millis(75),
+            true,
+        );
+        assert!(s4.suppress_foreign_blur);
+        assert!(s4.refresh_layout);
+
+        // Typing a letter on desktop immediately ends the Win+Space window.
+        let s5 = tracker.step(
+            0x46,
+            true,
+            Modifiers::default(),
+            t0 + std::time::Duration::from_millis(90),
+            true,
+        );
+        assert!(!s5.suppress_foreign_blur);
+
+        // After grace expires, a stray Space in a foreign window is no longer suppressed.
+        let _ = tracker.step(0x20, true, win_mods, t0, true);
+        let _ = tracker.step(VK_LWIN.0 as u32, false, Modifiers::default(), t0, true);
+        let s6 = tracker.step(
+            0x20,
+            false,
+            Modifiers::default(),
+            t0 + std::time::Duration::from_millis(300),
+            true,
+        );
+        assert!(!s6.suppress_foreign_blur);
+    }
+
+    #[test]
+    fn alt_shift_and_ctrl_shift_trigger_refresh_only_without_chords() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let t0 = std::time::Instant::now();
+
+        // Alt + Shift -> release Shift triggers layout refresh.
+        let _ = tracker.step(0xA4, true, Modifiers { lalt: true, ..Default::default() }, t0, true);
+        let _ = tracker.step(0xA0, true, Modifiers { lalt: true, shift: true, ..Default::default() }, t0, true);
+        let s_rel = tracker.step(0xA0, false, Modifiers { lalt: true, ..Default::default() }, t0, true);
+        assert!(s_rel.refresh_layout);
+        let s_alt_rel = tracker.step(0xA4, false, Modifiers::default(), t0, true);
+        assert!(!s_alt_rel.refresh_layout);
+
+        // Ctrl + Shift -> release Ctrl triggers layout refresh.
+        let _ = tracker.step(0xA2, true, Modifiers { ctrl: true, ..Default::default() }, t0, true);
+        let _ = tracker.step(0xA0, true, Modifiers { ctrl: true, shift: true, ..Default::default() }, t0, true);
+        let s_ctrl_rel = tracker.step(0xA2, false, Modifiers { shift: true, ..Default::default() }, t0, true);
+        assert!(s_ctrl_rel.refresh_layout);
+
+        // Ctrl + Shift + Z is an edit chord, not a layout switch.
+        let _ = tracker.step(0xA2, true, Modifiers { ctrl: true, ..Default::default() }, t0, true);
+        let _ = tracker.step(0xA0, true, Modifiers { ctrl: true, shift: true, ..Default::default() }, t0, true);
+        let _ = tracker.step(0x5A, true, Modifiers { ctrl: true, shift: true, ..Default::default() }, t0, true);
+        let s_z_rel = tracker.step(0xA0, false, Modifiers { ctrl: true, ..Default::default() }, t0, true);
+        assert!(!s_z_rel.refresh_layout);
+    }
+
+    #[test]
+    fn unrelated_modifiers_cancel_an_armed_layout_switch() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let now = std::time::Instant::now();
+        let alt_shift = Modifiers { lalt: true, shift: true, ..Default::default() };
+        tracker.step(0xA0, true, alt_shift, now, true);
+        let all_three = Modifiers { ctrl: true, ..alt_shift };
+        tracker.step(0xA2, true, all_three, now, true);
+        let released = tracker.step(0xA0, false, Modifiers { shift: false, ..all_three }, now, true);
+        assert!(!released.refresh_layout);
+
+        let win_altgr = Modifiers { win: true, ralt: true, ..Default::default() };
+        let space = tracker.step(0x20, true, win_altgr, now, true);
+        assert!(!space.win_space_held);
+        assert!(!space.suppress_foreign_blur);
+    }
+
+    #[test]
+    fn win_e_cancels_switch_tracking_and_still_triggers_explorer() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let t0 = std::time::Instant::now();
+        let win_mods = Modifiers { win: true, ..Modifiers::default() };
+
+        // Even if Win+Space happened earlier within grace, Win+E immediately exits Win+Space tracking.
+        let _ = tracker.step(0x20, true, win_mods, t0, true);
+        let s_e = tracker.step(0x45, true, win_mods, t0 + std::time::Duration::from_millis(10), true);
+        assert!(!s_e.suppress_foreign_blur);
+        assert!(!s_e.win_space_held);
+    }
+
+    #[test]
+    fn translate_key_strings_reflects_active_layout_change() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+        let _guard = crate::host_supervisor::test_lock();
+        let installed = unsafe {
+            let n = GetKeyboardLayoutList(None);
+            if n <= 0 {
+                Vec::new()
+            } else {
+                let mut buf = vec![HKL::default(); n as usize];
+                let got = GetKeyboardLayoutList(Some(&mut buf));
+                buf.truncate(got.max(0) as usize);
+                buf.into_iter().map(|h| h.0 as isize).collect()
+            }
+        };
+        if installed.contains(&0x0409_0409) && installed.contains(&0x0419_0419) {
+            TEST_HKL.with(|slot| slot.set(Some(0x0409_0409)));
+            let (en_text, en_base) = unsafe { translate_key_strings(0x46, 0x21, Modifiers::default()) };
+            assert_eq!(en_text.as_deref(), Some("f"));
+            assert_eq!(en_base, Some('f'));
+
+            TEST_HKL.with(|slot| slot.set(Some(0x0419_0419)));
+            let (ru_text, ru_base) = unsafe { translate_key_strings(0x46, 0x21, Modifiers::default()) };
+            assert_eq!(ru_text.as_deref(), Some("а"));
+            assert_eq!(ru_base, Some('а'));
+            TEST_HKL.with(|slot| slot.set(None));
         }
     }
 }

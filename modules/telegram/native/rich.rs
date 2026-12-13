@@ -4,12 +4,13 @@
 use rune::{Color, Link, Span, TextStyle};
 use serde_json::Value;
 
-/// Everything the message text draws: styled ranges, pressable links and strikes.
+/// Everything the message text draws: styled ranges, pressable links, strikes and spoiler flag.
 #[derive(Default)]
 pub struct Formatted {
     pub spans: Vec<Span>,
     pub links: Vec<Link>,
     pub strikes: Vec<(usize, usize)>,
+    pub has_spoiler: bool,
 }
 
 /// The UTF-8 byte offset of UTF-16 code unit `unit`.
@@ -44,14 +45,29 @@ fn link_url(entity: &Value, raw: &str) -> Option<String> {
         }
         "emailAddress" => Some(format!("mailto:{raw}")),
         "phoneNumber" => Some(format!("tel:{raw}")),
+        "mention" => {
+            let handle = raw.trim().trim_start_matches('@');
+            if !handle.is_empty() && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                Some(format!("tg://resolve?domain={handle}"))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
-/// Builds the spans and links for `text`'s `entities`, as the old `tgBuildFormattedHtml` did:
-/// nested entities keep their union (a link inside bold is both bold and a link), an unknown
-/// kind is left as plain text, and every offset is clamped to the text.
-pub fn format(text: &str, entities: Option<&[Value]>, ink: Color, mono: TextStyle) -> Formatted {
+/// Builds the spans and links for `text`'s `entities`. Nested entities keep their union,
+/// unknown kinds stay plain text, offsets clamp to `text`, and unrevealed spoilers mask text
+/// colour behind a tinted block until clicked.
+pub fn format(
+    text: &str,
+    entities: Option<&[Value]>,
+    ink: Color,
+    accent: Color,
+    mono: TextStyle,
+    reveal_spoilers: bool,
+) -> Formatted {
     let mut out = Formatted::default();
     let Some(entities) = entities else { return out };
     for entity in entities {
@@ -72,11 +88,18 @@ pub fn format(text: &str, entities: Option<&[Value]>, ink: Color, mono: TextStyl
                 out.strikes.push((start, end));
                 Span::new(start, end)
             }
-            "code" | "pre" | "preCode" => Span::new(start, end).mono().bg(ink.alpha(0.12), 3.0),
-            "spoiler" => Span::new(start, end).bg(ink.alpha(0.18), 2.0),
-            "blockQuote" | "expandableBlockQuote" => Span::new(start, end).bg(ink.alpha(0.08), 3.0),
-            "textUrl" | "url" | "emailAddress" | "phoneNumber" => Span::new(start, end).underline(ink),
-            "mention" | "mentionName" | "hashtag" | "cashtag" | "botCommand" => Span::new(start, end).color(ink.alpha(0.85)),
+            "code" | "pre" | "preCode" => Span::new(start, end).mono().bg(ink.alpha(0.12), 4.0),
+            "spoiler" => {
+                out.has_spoiler = true;
+                if reveal_spoilers {
+                    Span::new(start, end).bg(ink.alpha(0.10), 3.0)
+                } else {
+                    Span::new(start, end).color(ink.alpha(0.0)).bg(ink.alpha(0.32), 3.0)
+                }
+            }
+            "blockQuote" | "expandableBlockQuote" => Span::new(start, end).italic().bg(ink.alpha(0.08), 4.0),
+            "textUrl" | "url" | "emailAddress" | "phoneNumber" => Span::new(start, end).color(accent).underline(accent.alpha(0.75)),
+            "mention" | "mentionName" | "hashtag" | "cashtag" | "botCommand" => Span::new(start, end).color(accent),
             _ => continue,
         };
         if let Some(url) = link_url(entity, raw) {
@@ -84,7 +107,7 @@ pub fn format(text: &str, entities: Option<&[Value]>, ink: Color, mono: TextStyl
         }
         out.spans.push(span);
     }
-    let _ = (ink, mono);
+    let _ = mono;
     out
 }
 
@@ -95,27 +118,28 @@ mod tests {
 
     #[test]
     fn utf16_offsets_become_utf8_bytes() {
-        // "Привет" is 6 UTF-16 units and 12 UTF-8 bytes; "🙂" is 2 units and 4 bytes.
         let text = "Привет 🙂!";
         assert_eq!(byte_of_utf16(text, 0), 0);
         assert_eq!(byte_of_utf16(text, 6), 12);
-        assert_eq!(byte_of_utf16(text, 10), 18, "after the emoji and a space");
-        assert_eq!(byte_of_utf16(text, 99), text.len(), "clamped");
+        assert_eq!(byte_of_utf16(text, 10), 18);
+        assert_eq!(byte_of_utf16(text, 99), text.len());
     }
 
     #[test]
-    fn entities_map_to_spans_links_and_strikes() {
-        let text = "bold link strike";
+    fn entities_map_to_spans_links_strikes_and_spoiler() {
+        let text = "bold link strike @durov";
         let entities = vec![
             json!({ "kind": "bold", "offset": 0, "length": 4 }),
             json!({ "kind": "textUrl", "offset": 5, "length": 4, "url": "https://example.test" }),
             json!({ "kind": "strikethrough", "offset": 10, "length": 6 }),
             json!({ "kind": "spoiler", "offset": 0, "length": 4 }),
+            json!({ "kind": "mention", "offset": 17, "length": 6 }),
             json!({ "kind": "unknown", "offset": 0, "length": 1 }),
         ];
-        let formatted = format(text, Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
-        assert_eq!(formatted.spans.len(), 4, "bold, link, strike, spoiler; unknown dropped");
-        assert_eq!(formatted.links.len(), 1, "the textUrl is the only navigable range");
+        let formatted = format(text, Some(&entities), Color::WHITE, Color::WHITE, TextStyle::new(13.0, 400.0), false);
+        assert_eq!(formatted.spans.len(), 5);
+        assert_eq!(formatted.links.len(), 2);
+        assert!(formatted.has_spoiler);
         assert_eq!(formatted.strikes, vec![(10, 16)]);
     }
 
@@ -126,8 +150,8 @@ mod tests {
             json!({ "kind": "url", "offset": 11, "length": 12, "url": "javascript:alert(1)" }),
             json!({ "kind": "textUrl", "offset": 24, "length": 4, "url": "tg://resolve?domain=unidtk" }),
         ];
-        let formatted = format("example.test javascript:alert(1) open", Some(&entities), Color::WHITE, TextStyle::new(13.0, 400.0));
-        assert_eq!(formatted.links.len(), 2, "http(s) and tg:// links are navigable; script scheme refused");
+        let formatted = format("example.test javascript:alert(1) open", Some(&entities), Color::WHITE, Color::WHITE, TextStyle::new(13.0, 400.0), true);
+        assert_eq!(formatted.links.len(), 2);
         assert_eq!(link_url(&entities[2], "open").as_deref(), Some("tg://resolve?domain=unidtk"));
     }
 }

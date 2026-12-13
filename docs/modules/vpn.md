@@ -1,13 +1,13 @@
 # The VPN Module: From a Subscription Link to a Running Tunnel
 
-This chapter explains the `vpn` module step by step. It shows how a subscription link becomes a sing-box configuration, why an elevated helper process is needed, how the app waits for the old tunnel to disappear before it starts a new one, and what happens at shutdown. The last part keeps the earlier guide for the third-party Happ Desktop client, because this module has to coexist with Happ.
+This chapter explains the `vpn` module step by step. It shows how a subscription link selects the bundled sing-box or Xray engine, why an elevated helper process is needed, how the app waits for the old tunnel to disappear before it starts a new one, and what happens at shutdown. The last part keeps the earlier guide for the third-party Happ Desktop client, because this module has to coexist with Happ.
 
 Every mechanism here is taken from the code. Line numbers refer to the files as they are in this repository.
 
 ## What you will understand by the end
 
 - Why the module needs a second process, and why that process is a GUI-subsystem binary.
-- How a subscription is decoded (base64 or plain text) and parsed into servers.
+- How plain or base64-encoded links and Xray JSON become selectable servers.
 - What the generated sing-box configuration routes, and in which order.
 - How connect, disconnect, and shutdown wait for the elevated helper, and what the timeouts are.
 - How auto-connect and the shutdown budget work.
@@ -16,9 +16,11 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 
 | File | Role |
 | :--- | :--- |
-| [modules/vpn/rust/vpn.rs](../../modules/vpn/rust/vpn.rs) | The module: subscription, configuration, connect, disconnect, status, shutdown (2,240 lines). |
+| [modules/vpn/rust/vpn.rs](../../modules/vpn/rust/vpn.rs) | The module: subscription, configuration, connect, disconnect, status, shutdown. |
+| [subscription_xray.rs](../../modules/vpn/rust/subscription_xray.rs) | Decode Xray profiles; use the compact sing-box representation only when lossless. |
+| [xray_core.rs](../../modules/vpn/rust/xray_core.rs) | Validate native graphs, generate app-owned listeners, check the pinned executable and test the configuration. |
 | [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache. |
-| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops `unidtk-vpn-core.exe` (our bundled sing-box binary) with the rights of its scheduled task. |
+| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops either bundled VPN engine with the rights of its scheduled task. |
 | [modules/vpn/native/lib.rs](../../modules/vpn/native/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
 | [modules/vpn/native/settings.rs](../../modules/vpn/native/settings.rs) | The native menu pane for the subscription, auto-connect, and the home server. |
 | [scheduler-tasks/UniDTKSingboxTask.xml](../../scheduler-tasks/UniDTKSingboxTask.xml) | Task `UniDTKSingbox`, which runs `vpn-helper.exe start`. |
@@ -32,7 +34,7 @@ The VPN stores settings and the server cache in its `ModuleDb` slice. Each setti
 
 The Rune panel reads `subscription_revision` from `vpn_status` on open and on its three-second poll while visible. A new revision closes the picker, discards its previous tags and latency measurements, and prompts a visible panel to fetch the current list. List, ping and connect requests from Rune pass the revision in `subscriptionRevision`. The kernel checks it before acting, and the panel ignores replies for revisions it has discarded. Older clients can omit the argument and continue to receive the existing response shapes.
 
-Binaries live next to the program (`unidtk-vpn-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
+Binaries live next to the program (`unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
 
 | State file | Written by | Meaning |
 | :--- | :--- | :--- |
@@ -92,15 +94,23 @@ The subscriptions are the declared setting `subscriptions`, a list of up to eigh
 
 ### 2.1 Fetching
 
-`subscription::fetch` downloads the subscription with `ureq`, using the User-Agent `v2box/1.0` (it selects the base64 list; a Clash User-Agent gets YAML), a 15-second timeout and a 4 MiB cap on the body. It sends the device headers a provider's device limit counts (Remnawave, [docs.rw, HWID device limit](https://docs.rw/docs/features/hwid-device-limit/)): `x-hwid`, `x-device-os: Windows`, `x-ver-os` (from the registry's `CurrentVersion`), `x-device-model` (the BIOS product name, printable ASCII, "PC" for a firmware placeholder). `x-hwid` (`hwid.rs`) is the first 32 hex characters of SHA-256 over the machine's `MachineGuid` (read from the 64-bit registry view), a fixed salt and the provider's host, so two providers cannot tell they serve one machine and the id survives a reinstall. When the machine's id cannot be read, a random id made once and kept in the module's store (`device_secret`) takes its place, never a hash of nothing. The settings pane shows the id under the link, so the person can find this device in the provider's list. Without the headers, the user's provider answered with three placeholders and `X-Hwid-Not-Supported: true`; with them, with `X-Hwid-Max-Devices-Reached: true` (session 152).
+For a resolver path (`/x/` or `/s/` followed by a 64-digit hexadecimal key), UniDTK fetches the saved URL with a UniDTK User-Agent, does not follow redirects and sends no device headers. It reads the resolver's cached response. The resolver, not the picker or the settings pane, owns provider polling and the registered device identity. The app does not discover or query the provider links behind this URL.
+
+For direct provider links, `subscription::fetch` downloads the subscription with `ureq`, using the User-Agent `v2box/1.0` (it selects the base64 list; a Clash User-Agent gets YAML), a 15-second timeout and a 4 MiB cap on the body. It sends the device headers a provider's device limit counts (Remnawave, [docs.rw, HWID device limit](https://docs.rw/docs/features/hwid-device-limit/)): `x-hwid`, `x-device-os: Windows`, `x-ver-os` (from the registry's `CurrentVersion`), `x-device-model` (the BIOS product name, printable ASCII, "PC" for a firmware placeholder). `x-hwid` (`hwid.rs`) is the first 32 hex characters of SHA-256 over the machine's `MachineGuid` (read from the 64-bit registry view), a fixed salt and the provider's host, so two providers cannot tell they serve one machine and the id survives a reinstall. When the machine's id cannot be read, a random id made once and kept in the module's store (`device_secret`) takes its place, never a hash of nothing. The settings pane shows the id under the link, so the person can find this device in the provider's list. Without the headers, the user's provider answered with three placeholders and `X-Hwid-Not-Supported: true`; with them, with `X-Hwid-Max-Devices-Reached: true` (session 152).
 
 The answer is split into servers and the provider's notes (`subscription::Notes`): its `profile-title` and `announce` headers (plain or `base64:` UTF-8), and its placeholders, entries that cannot be dialled (`0.0.0.0`, `::`, port 0 or 1) or carry an all-zero id, whose names are the provider's message ("❌ Ваше приложение не поддерживается", "📱 Лимит устройств достигнут"). `x-hwid-max-devices-reached` or `x-hwid-not-supported` becomes the notes' refusal. Placeholders never enter the server list, so a connect, the check and the fallback to the first server never pick one. A provider's answer is accepted even with no servers: only a transport failure is an error, and only a transport failure falls back to the cached list (a provider that now refuses this device would otherwise be hidden behind servers that no longer let it in). An answer marks the revision as fetched, so a list of placeholders is not fetched again on every call; the panel's "ОБНОВИТЬ" (`vpn_refresh_servers`) asks again. A connect or a check with no servers answers with the refusal or the first note. Every URL in a fetch error is cut back to its scheme and host, a `user:password@` included (`subscription::redact_urls`), before it is logged or returned.
 
-`vpn_groups` (read_ui) answers, per subscription, its provider's words, its server count and the device id this machine sends it, without the address and without fetching. `vpn_list_servers` is served on the socket and answers `ServerView` records: tag, protocol, host, port, transport and security, never the id, password or keys, which stay in the module and its cache. The panel draws the refusal and the notes as rows nobody can pick, above the servers; with no servers, its button reads "ОБНОВИТЬ" instead of "ПРОВЕРИТЬ ВСЕ", and its picker shows the provider's words instead of "Выберите сервер". The subscription field and the home server's id and keys are secure fields shown in plain text (`.secure().revealed(true)`): `udtk host tree` cannot read them, and they do not copy or undo. The page (WebView2) is frozen until G5 and shows none of this.
+`vpn_groups` (read_ui) answers, per subscription, its provider's words, its server count and the device id this machine sends it (absent for a resolver), without the address and without fetching. `vpn_list_servers` is served on the socket and answers `ServerView` records: tag, protocol, host, port, transport and security, never the id, password or keys, which stay in the module and its cache. The panel draws the refusal and the notes as rows nobody can pick, above the servers; with no servers, its button reads "ОБНОВИТЬ" instead of "ПРОВЕРИТЬ ВСЕ", and its picker shows the provider's words instead of "Выберите сервер". The subscription field and the home server's id and keys are secure fields shown in plain text (`.secure().revealed(true)`): `udtk host tree` cannot read them, and they do not copy or undo. The page (WebView2) is frozen until G5 and shows none of this.
 
 ### 2.2 Decoding: plain text or base64
 
-Subscriptions come in two shapes. Some providers send the list of links as plain text, others send the same text encoded in base64. `decode_subscription` handles both, in this order:
+The decoder recognizes an Xray JSON object or array, also after base64 decoding. Each element is one profile, not one row per outbound. It keeps the title and subscription order. A profile containing a chain, custom DNS or routing stays a single selectable server.
+
+The compact path handles single VLESS or Trojan TCP profiles, including TLS and REALITY. The native path keeps Hysteria 2, finalMask fragmentation, xHTTP, WebSocket, gRPC and supported dialer chains as structured Xray data. It does not silently remove routing or weaken TLS. The graph stays in the private module cache, not the list IPC. Remote listeners and log destinations are not reused. Unsupported or unsafe profiles count as skipped.
+
+The list and status carry a server generation as well as a subscription revision. Replacing an old cache with a fresh response advances the generation even when the saved URL stays the same. The native picker discards older replies and reloads on its next visible poll.
+
+Link lists also come in two shapes. Some providers send the list of links as plain text, others send the same text encoded in base64. `decode_subscription` handles both, in this order:
 
 ```rust
 fn decode_subscription(raw: &str) -> Result<String, String> {
@@ -140,7 +150,13 @@ The parsed list is kept in the module's store (`servers_cache`), so a restart do
 
 ---
 
-## Step 3: The sing-box configuration
+## Step 3: Choosing the engine
+
+Native profiles use the Xray version pinned by executable SHA-256. Before stopping a previous tunnel, the module runs the engine in configuration-test mode. The helper accepts only the versioned profile plan and a private /30, validates it again, generates its own loopback SOCKS and TUN inbounds and writes the resulting configuration to the child process on stdin. The original DNS and routing graph takes precedence; single-outbound profiles without routing get the app's local .ru exception. The two engines share the lifecycle, PID marker and readiness checks. Adoption requires a matching engine and, for Xray, the same saved graph.
+
+A latency check is different from a connection. It uses only ephemeral loopback SOCKS inputs. Independent chains get independent engines so that their DNS or routing cannot affect the other probes. The module bounds that fan-out. A successful configuration check proves format support, not remote reachability.
+
+### The sing-box configuration
 
 `build_singbox_config` builds one JSON document. Each part does one job, and the order of the rules matters, because sing-box checks rules from the first to the last.
 
@@ -208,7 +224,7 @@ Everything else goes to `final: "proxy"`.
 
 ### 3.5 Validation before use
 
-The configuration is written as pretty JSON to `singbox_config.json`, and then `validate_singbox_config` runs `sing-box check -c <file>`. If sing-box rejects it, the first line of its stderr becomes the error message: `sing-box rejected the config: ...`. A broken configuration never reaches the helper.
+The module writes the selected plan to `singbox_config.json`. The sing-box branch runs `sing-box check -c <file>` for diagnostics if the tunnel fails to start and the process exited early or emitted a new log entry. The Xray branch instead validates the generated configuration before changing the current tunnel.
 
 ---
 
@@ -320,6 +336,8 @@ The helper is a small Rust program, not a script. Its first line is the crate at
 With this attribute Windows does not create a console window for the process, so a hidden task cannot flash a black window. The helper runs elevated but writes into the user's own data directory, so before every write (its log, the PID file, the done marker, the core's start) it refuses a directory that is a junction or a symlink (`safe_dir`): a link there would point an administrator's write anywhere on the disk. The header comment of `helper/main.rs` gives the history: the old chain was `wscript.exe` → a VBS file → `powershell.exe` → a `.ps1` script. Starting that chain used WMI and .NET and took seconds, which did not fit into the time Windows allows for shutdown. The Rust helper starts and stops in milliseconds.
 
 ### 6.1 `start`
+
+A native Xray plan takes the validated stdin path described in Step 3. This example shows the sing-box branch only.
 
 ```rust
 match Command::new(&exe)

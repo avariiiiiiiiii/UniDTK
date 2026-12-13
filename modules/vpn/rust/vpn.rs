@@ -10,6 +10,8 @@ use unidtk_api::paths::vpn_helper_exe;
 mod hwid;
 mod settings;
 mod subscription;
+/// Verified native profiles and trusted helper hand-off.
+pub mod xray_core;
 use settings::{store, SettingsStore, Snapshot, VpnSettings};
 use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 
@@ -288,6 +290,15 @@ pub struct VpnServer {
     /// Its subscription's id.
     #[serde(default)]
     pub group: String,
+    // Preserve the historical behavior for cached URI entries. New Xray JSON
+    // uses verified TLS, and may deliberately omit an ALPN override.
+    #[serde(default = "legacy_tls_insecure")]
+    pub tls_insecure: bool,
+    #[serde(default)]
+    pub tls_alpn: Option<Vec<String>>,
+    /// Raw outbound graph only, stored in the private cache, never ServerView.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xray: Option<serde_json::Value>,
 }
 
 /// A server as the list commands show it: no id, password or key. `vpn_list_servers` is
@@ -317,6 +328,8 @@ impl From<&VpnServer> for ServerView {
         }
     }
 }
+
+fn legacy_tls_insecure() -> bool { true }
 
 fn default_protocol_vless() -> String {
     "vless".into()
@@ -348,7 +361,9 @@ pub struct VpnStatus {
     pub auto_connect: bool,
     /// The current subscription, when the settings snapshot is available.
     pub subscription_revision: Option<u64>,
-    /// Subscription entries that are not VLESS or Trojan, or do not parse.
+    /// A refresh can add profiles while the subscription URL (revision) is unchanged.
+    pub servers_generation: u64,
+    /// Subscription entries that cannot be represented safely by either engine.
     #[serde(rename = "skippedServers")]
     pub skipped_servers: usize,
 }
@@ -365,6 +380,7 @@ pub struct VpnRuntime {
 struct RuntimeInner {
     servers: Vec<VpnServer>,
     servers_revision: u64,
+    servers_generation: u64,
     selected_tag: Option<String>,
     proxy_latency_ms: Option<u32>,
     proxy_error: Option<String>,
@@ -373,6 +389,7 @@ struct RuntimeInner {
     connected: bool,
     /// The revision used to start the live tunnel. Meaningful while connected.
     connected_revision: u64,
+    connected_native: bool,
     connecting: bool,
     last_error: Option<String>,
     /// Entries of the last subscription this module could not use.
@@ -439,6 +456,7 @@ impl RuntimeInner {
             // Two subscriptions can use the same tag for different servers.
             if self.connected
                 && self.connected_revision == snapshot.revision
+                && self.connected_native == server.xray.is_some()
                 && self.selected_tag.as_deref() == Some(server.key.as_str())
             {
                 unidtk_api::log(format!("vpn: connect to '{}' ignored: already connected to it", server.tag));
@@ -546,6 +564,9 @@ fn parse_vless_line(line: &str) -> Option<VpnServer> {
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
+        tls_insecure: true,
+        tls_alpn: None,
+        xray: None,
     })
 }
 
@@ -587,19 +608,24 @@ fn parse_trojan_line(line: &str) -> Option<VpnServer> {
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
+        tls_insecure: true,
+        tls_alpn: None,
+        xray: None,
     })
 }
 
 /// A subscription body is base64 of a link list, or the plain list itself.
 fn decode_subscription(raw: &str) -> Result<String, String> {
-    let body = raw.trim();
-    if body.lines().any(|l| l.trim_start().starts_with("vless://") || l.trim_start().starts_with("trojan://")) {
+    let body = raw.trim().trim_start_matches('\u{feff}').trim_start();
+    if body.starts_with(['[', '{']) || body.lines().any(|l| l.trim_start().starts_with("vless://") || l.trim_start().starts_with("trojan://")) {
         return Ok(body.to_string());
     }
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(body)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(body))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(body))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body))
         .map_err(|e| format!("subscription decode failed: {e}"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -960,7 +986,7 @@ fn resolve_dials(servers: &[VpnServer]) -> std::collections::HashMap<String, Res
     use std::collections::HashMap;
     let mut dials = HashMap::new();
     for server in servers {
-        if dials.contains_key(&server.host) {
+        if server.xray.is_some() || dials.contains_key(&server.host) {
             continue;
         }
         let dial = resolve_ipv4(&server.host);
@@ -973,6 +999,7 @@ fn resolve_dials(servers: &[VpnServer]) -> std::collections::HashMap<String, Res
 }
 
 fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_json::Value {
+    assert!(server.xray.is_none(), "native Xray profiles cannot be flattened");
     let mut outbound = if server.protocol == "trojan" {
         json!({
             "type": "trojan",
@@ -1016,10 +1043,16 @@ fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_js
         outbound["tls"] = json!({
             "enabled": true,
             "server_name": name,
-            "insecure": true,
-            "utls": { "enabled": true, "fingerprint": fingerprint },
-            "alpn": ["h2", "http/1.1"]
+            "insecure": server.tls_insecure,
         });
+        if server.tls_alpn.is_none() || !server.fp.is_empty() {
+            outbound["tls"]["utls"] = json!({ "enabled": true, "fingerprint": fingerprint });
+        }
+        match &server.tls_alpn {
+            Some(alpn) if !alpn.is_empty() => outbound["tls"]["alpn"] = json!(alpn),
+            Some(_) => {},
+            None => outbound["tls"]["alpn"] = json!(["h2", "http/1.1"]),
+        }
     }
 
     match server.network.as_str() {
@@ -1578,8 +1611,12 @@ fn process_state(_pid: u32) -> ProcessState {
 
 /// True if any running process has the bundled VPN core's executable name.
 /// Used on `bring_up` to skip the ~5-6 s elevated stop task on a clean cold boot.
-#[cfg(windows)]
 fn any_vpn_core_running() -> bool {
+    vpn_core_running(None)
+}
+
+#[cfg(windows)]
+fn vpn_core_running(want_native: Option<bool>) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1589,7 +1626,8 @@ fn any_vpn_core_running() -> bool {
     let target = unidtk_api::paths::VPN_CORE_EXE_NAME;
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return true;
+            // Err towards cleanup, but never adopt an unknown process.
+            return want_native.is_none();
         };
         let mut entry = PROCESSENTRY32W::default();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -1598,7 +1636,9 @@ fn any_vpn_core_running() -> bool {
         while ok {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case(target) {
+            if (want_native != Some(true) && name.eq_ignore_ascii_case(target))
+                || (want_native != Some(false) && name.eq_ignore_ascii_case(unidtk_api::paths::XRAY_CORE_EXE_NAME))
+            {
                 found_match = true;
                 break;
             }
@@ -1610,7 +1650,7 @@ fn any_vpn_core_running() -> bool {
 }
 
 #[cfg(not(windows))]
-fn any_vpn_core_running() -> bool {
+fn vpn_core_running(_want_native: Option<bool>) -> bool {
     false
 }
 
@@ -2240,12 +2280,20 @@ fn try_adopt_running_core(
         }
         return None;
     }
-    if !singbox_config_path().exists() {
-        unidtk_api::log("vpn: adopt skipped (singbox_config.json missing)");
+    // A provider can reuse a tag after changing transports. A matching key
+    // alone must not adopt a sing-box session in place of a native graph.
+    let config = singbox_config_path();
+    let matches_plan = std::fs::symlink_metadata(&config)
+        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+        && std::fs::read(&config).ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|p| xray_core::matches_boot_plan(server, &p));
+    if !matches_plan {
+        unidtk_api::log("vpn: adopt skipped (missing or mismatched engine plan)");
         return None;
     }
-    if !any_vpn_core_running() {
-        unidtk_api::log("vpn: adopt skipped (no running sing-box core)");
+    if !vpn_core_running(Some(server.xray.is_some())) {
+        unidtk_api::log("vpn: adopt skipped (requested VPN engine not running)");
         return None;
     }
     match active_happ_tun_present() {
@@ -2281,7 +2329,7 @@ fn try_adopt_running_core(
             break;
         }
         let now = Instant::now();
-        if !any_vpn_core_running() {
+        if !vpn_core_running(Some(server.xray.is_some())) {
             unidtk_api::log(format!(
                 "vpn: adopt skipped (pre-boot sing-box exited after {}ms)",
                 wait_started.elapsed().as_millis()
@@ -2390,7 +2438,11 @@ fn bring_up(
 
     // Start dial resolution and baseline direct-IP lookup here so both overlap
     // stop/Happ checks (`#538`); IPv4 literals fast-path without spawning a thread.
-    let dial_lookup = begin_dial_resolution(&server.host);
+    if let Some(profile) = &server.xray {
+        // Validate the actual engine before stopping a prior tunnel.
+        xray_core::preflight(profile)?;
+    }
+    let dial_lookup = server.xray.is_none().then(|| begin_dial_resolution(&server.host));
     // Baseline reading — whatever this machine's exit IP is right now (ISP or
     // a still-live previous tunnel). Compared against the "post-connect"
     // reading after the probe; result feeds `ip_unverified` (informational).
@@ -2442,7 +2494,7 @@ fn bring_up(
     if CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
         return Err("VPN was disconnected while connecting".into());
     }
-    let dial = finish_dial_resolution(dial_lookup)?;
+    let dial = dial_lookup.map(finish_dial_resolution).transpose()?;
 
     // The TUN is chosen now, after the old adapter is gone (its address must not
     // block the candidate) and before the config is written.
@@ -2450,7 +2502,11 @@ fn bring_up(
     let (tun, tun_literal) = pick_tun_address(&occupied);
     unidtk_api::log(format!("vpn: tun address {tun} ({} held ranges)", occupied.len()));
 
-    let singbox_cfg = build_singbox_config(server, &dial, &tun);
+    let singbox_cfg = if let Some(profile) = &server.xray {
+        xray_core::plan(profile, &tun)
+    } else {
+        build_singbox_config(server, dial.as_deref().ok_or("missing sing-box dial")?, &tun)
+    };
     std::fs::write(
         singbox_config_path(),
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
@@ -2598,9 +2654,11 @@ fn bring_up(
     }
     if !tun_ready {
         unidtk_api::log("vpn: wallpaper TUN interface never became connected");
-        let has_new_log = log_singbox_delta("singbox", &log_path, log_offset, 40);
+        let has_new_log = server.xray.is_none() && log_singbox_delta("singbox", &log_path, log_offset, 40);
         spawn_network_snapshot("singbox-failed");
-        let schema_err = if spawned_exited_early || has_new_log {
+        let schema_err = if server.xray.is_some() {
+            Some("Xray did not bring up the TUN interface; check the VPN helper status".to_owned())
+        } else if spawned_exited_early || has_new_log {
             let err = validate_singbox_config(&singbox_config_path()).err();
             if let Some(ref e) = err {
                 unidtk_api::log(format!("vpn: config validation failed: {e}"));
@@ -2774,6 +2832,7 @@ fn build_multi_ping_config(
     let mut rules = Vec::new();
 
     for (i, server) in servers.iter().enumerate() {
+        if server.xray.is_some() { continue; }
         let port = start_port + i as u16;
         let in_tag = format!("in_{i}");
         let out_tag = format!("out_{i}");
@@ -2965,65 +3024,72 @@ pub fn ping_all(
 
     let base_port = find_free_port_range(servers.len());
     let dials = resolve_dials(&servers);
-    let cfg = build_multi_ping_config(&servers, base_port, &dials);
-    let cfg_path = ping_dir().join(format!("singbox_ping_{base_port}.json"));
-    if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
-        return Err(format!("write multi ping config failed: {e}"));
-    }
-
-    let child = match Command::new(singbox_exe())
-        .args(["run", "-c"])
-        .arg(&cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        Ok(child) => {
-            dies_with_kernel(&child);
-            child
+    let _xray_probes = xray_core::start_probes(&servers, base_port)?;
+    let guard = if servers.iter().any(|server| server.xray.is_none()) {
+        let cfg = build_multi_ping_config(&servers, base_port, &dials);
+        let cfg_path = ping_dir().join(format!("singbox_ping_{base_port}.json"));
+        if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
+            return Err(format!("write multi ping config failed: {e}"));
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&cfg_path);
-            return Err(format!("spawn sing-box for ping failed: {e}"));
-        }
-    };
 
-    // RAII: the temp process and its config must die even if a probe panics.
-    struct PingChildGuard {
-        child: Option<std::process::Child>,
-        cfg_path: std::path::PathBuf,
-    }
-    impl Drop for PingChildGuard {
-        fn drop(&mut self) {
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+        let child = match Command::new(singbox_exe())
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(child) => {
+                dies_with_kernel(&child);
+                child
             }
-            let _ = std::fs::remove_file(&self.cfg_path);
-        }
-    }
-    let mut guard = PingChildGuard {
-        child: Some(child),
-        cfg_path: cfg_path.clone(),
-    };
+            Err(e) => {
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(format!("spawn sing-box for ping failed: {e}"));
+            }
+        };
 
-    // Wait briefly for inbounds to initialize; bail immediately if sing-box exits
-    // (e.g., rejected config) and run `check` only on that error path.
-    for _ in 0..60 {
-        if let Some(child) = guard.child.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() {
-                validate_singbox_config(&cfg_path)?;
-                return Err("sing-box exited before binding ping inbounds".into());
+        // RAII: the temp process and its config must die even if a probe panics.
+        struct PingChildGuard {
+            child: Option<std::process::Child>,
+            cfg_path: std::path::PathBuf,
+        }
+        impl Drop for PingChildGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_file(&self.cfg_path);
             }
         }
-        let any_open = (0..servers.len()).any(|i| port_is_open(base_port + i as u16));
-        if any_open {
-            break;
+        let mut guard = PingChildGuard {
+            child: Some(child),
+            cfg_path: cfg_path.clone(),
+        };
+
+        // Wait briefly for inbounds to initialize; bail immediately if sing-box exits
+        // (e.g., rejected config) and run `check` only on that error path.
+        for _ in 0..60 {
+            if let Some(child) = guard.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    validate_singbox_config(&cfg_path)?;
+                    return Err("sing-box exited before binding ping inbounds".into());
+                }
+            }
+            let any_open = servers.iter().enumerate().any(|(i, s)| s.xray.is_none() && port_is_open(base_port + i as u16));
+            if any_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+
+        Some(guard)
+    } else {
+        None
+    };
 
     let results: Mutex<Vec<Option<VpnPingResult>>> = Mutex::new(vec![None; servers.len()]);
 
@@ -3047,7 +3113,7 @@ pub fn ping_all(
                     let port = base_port + i as u16;
                     // A server whose name cannot be dialled is not probed: its reason is
                     // the answer, and probing it only burned the budget.
-                    let unreachable = match dials.get(&servers[i].host) {
+                    let unreachable = match dials.get(&servers[i].host).filter(|_| servers[i].xray.is_none()) {
                         Some(Err(reason)) => Some(reason.clone()),
                         _ => None,
                     };
@@ -3147,7 +3213,7 @@ fn groups_view(inner: &RuntimeInner) -> serde_json::Value {
             })
         })
         .collect();
-    json!({ "groups": groups })
+    json!({ "groups": groups, "servers_generation": inner.servers_generation })
 }
 
 pub fn list_servers(runtime: &VpnRuntime, subscription_revision: Option<u64>) -> Result<serde_json::Value, String> {
@@ -3187,7 +3253,7 @@ fn groups_status(runtime: &VpnRuntime) -> serde_json::Value {
                 "error": group.and_then(|g| g.error.clone()),
                 "fetched": group.is_some(),
                 "servers": inner.servers.iter().filter(|s| current && s.group == sub.id).count(),
-                "device_id": hwid::id_for(&host),
+                "device_id": (!subscription::is_resolver_link(&sub.url)).then(|| hwid::id_for(&host)),
             })
         })
         .collect();
@@ -3254,6 +3320,7 @@ fn try_populate_from_cache(
         return CacheResolution::Ready { spawn_bg_refresh: false };
     }
     if inner.servers.is_empty() {
+        inner.servers_generation = inner.servers_generation.wrapping_add(1);
         inner.servers = cached_servers;
         inner.groups = cached_groups;
         inner.fetched = false;
@@ -3327,9 +3394,26 @@ fn ensure_servers(
 /// A subscription's servers with their keys (`<subscription id>/<tag>`): two providers
 /// may name a server the same.
 fn keyed(servers: Vec<VpnServer>, id: &str) -> Vec<VpnServer> {
+    // The picker and latency map use keys rather than array indexes. Two
+    // different transports can share a label. Keep the first key stable, and
+    // never take a suffix that already belongs to an actual provider label.
+    let reserved: std::collections::HashSet<_> = servers.iter().map(|s| s.tag.clone()).collect();
+    let mut counts = std::collections::HashMap::<String, usize>::new();
     servers
         .into_iter()
         .map(|mut server| {
+            let next = counts.entry(server.tag.clone()).or_default();
+            *next += 1;
+            if *next > 1 {
+                loop {
+                    let alternative = format!("{} ({})", server.tag, next);
+                    if !reserved.contains(&alternative) {
+                        server.tag = alternative;
+                        break;
+                    }
+                    *next += 1;
+                }
+            }
             server.key = format!("{id}/{}", server.tag);
             server.group = id.to_string();
             server
@@ -3410,6 +3494,9 @@ fn fetch_into(runtime: &VpnRuntime, settings_store: &SettingsStore, snapshot: &S
         let failed = (servers.is_empty() && groups.iter().all(|g| g.error.is_some()))
             .then(|| groups.iter().find_map(|g| g.error.clone()))
             .flatten();
+        if failed.is_none() {
+            inner.servers_generation = inner.servers_generation.wrapping_add(1);
+        }
         inner.servers = servers;
         inner.groups = groups;
         inner.skipped_servers = skipped;
@@ -3493,6 +3580,7 @@ pub fn status(runtime: &VpnRuntime) -> VpnStatus {
         error: inner.last_error.clone(),
         auto_connect: auto_connect_on(),
         subscription_revision,
+        servers_generation: inner.servers_generation,
         skipped_servers: if subscription_revision == Some(inner.servers_revision) {
             inner.skipped_servers
         } else {
@@ -3582,6 +3670,7 @@ fn connect_internal(
         Ok(outcome) => {
             inner.connected = true;
             inner.connected_revision = snapshot.revision;
+            inner.connected_native = server.xray.is_some();
             CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
             inner.selected_tag = Some(server.key.clone());
             inner.proxy_latency_ms = outcome.latency_ms;
@@ -3976,6 +4065,15 @@ pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
         severity: unidtk_api::manifest::DependencySeverity::Mandatory,
         kind: unidtk_api::manifest::DependencyKind::Executable {
             file_name: unidtk_api::paths::VPN_CORE_EXE_NAME,
+            probe_args: Some(&["version"]),
+        },
+    },
+    unidtk_api::manifest::ModuleDependency {
+        id: "vpn:xray",
+        description: "Xray TUN and native subscription engine",
+        severity: unidtk_api::manifest::DependencySeverity::Mandatory,
+        kind: unidtk_api::manifest::DependencyKind::Executable {
+            file_name: unidtk_api::paths::XRAY_CORE_EXE_NAME,
             probe_args: Some(&["version"]),
         },
     },

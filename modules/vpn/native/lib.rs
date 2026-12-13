@@ -41,6 +41,7 @@ struct Ping {
 #[derive(Default)]
 struct Vpn {
     subscription_revision: Option<u64>,
+    servers_generation: u64,
     /// The server keys (`<subscription id>/<tag>`) for that revision, every subscription's.
     servers: Option<Vec<String>>,
     /// Each subscription's words and servers, in the order of the settings.
@@ -232,6 +233,12 @@ impl Vpn {
         self.loading = false;
         match result {
             Ok(list) => {
+                if let Some(generation) = list["servers_generation"].as_u64() {
+                    if generation < self.servers_generation {
+                        return None; // A late cache reply must not replace the fresh list.
+                    }
+                    self.servers_generation = generation;
+                }
                 let groups: Vec<Value> = list["groups"].as_array().cloned().unwrap_or_default();
                 self.names = groups.iter()
                     .flat_map(|group| group["servers"].as_array().cloned().unwrap_or_default())
@@ -272,9 +279,27 @@ impl Vpn {
         if let Some(revision) = revision {
             match self.subscription_revision {
                 Some(previous) if previous > revision => return false,
-                Some(previous) if previous == revision => {}
+                Some(previous) if previous == revision => {
+                    // A settings-pane or background refresh may change the picker
+                    // without changing the saved URL or its subscription revision.
+                    if let Some(generation) = status["servers_generation"].as_u64() {
+                        if generation < self.servers_generation {
+                            return false;
+                        }
+                        if generation > self.servers_generation {
+                            self.servers_generation = generation;
+                            self.servers = None;
+                            self.names.clear();
+                            self.groups.clear();
+                            self.pings = None;
+                            self.failed = false;
+                            self.menu = false;
+                        }
+                    }
+                }
                 _ => {
                     self.subscription_revision = Some(revision);
+                    self.servers_generation = status["servers_generation"].as_u64().unwrap_or(0);
                     self.servers = None;
                     self.groups.clear();
                     self.names.clear();
@@ -872,6 +897,50 @@ mod tests {
         // A new subscription forgets the old provider's words.
         assert!(vpn.receive_status(Ok(json!({ "subscription_revision": 5 }))));
         assert!(vpn.groups.is_empty());
+    }
+
+    #[test]
+    #[ignore = "read only a local VPN server view on stdin, not an installed application"]
+    fn picker_accepts_private_backend_view() {
+        use std::io::Read;
+        let mut bytes=Vec::new();
+        std::io::stdin().take(2*1024*1024).read_to_end(&mut bytes).unwrap();
+        let data:Value=serde_json::from_slice(&bytes).unwrap();
+        let expected=data["groups"].as_array().unwrap().iter().map(|g|g["servers"].as_array().unwrap().len()).sum::<usize>();
+        let mut vpn=Vpn { visible:true,..Vpn::default() };
+        assert!(vpn.receive_status(Ok(json!({"subscription_revision":1,"skippedServers":0}))));
+        assert!(vpn.receive_servers(1,Ok(data)).is_none());
+        let keys=vpn.groups.iter().flat_map(|g|vpn.ordered(&g.keys)).collect::<Vec<_>>();
+        assert_eq!(vpn.servers.as_ref().map(Vec::len),Some(expected));
+        assert_eq!(keys.len(),expected);
+        assert_eq!(vpn.names.len(),expected);
+        for key in keys {
+            vpn.selected=Some(key.clone());
+            let (label,enabled)=vpn.picker_label();
+            assert!(enabled && !label.is_empty() && label==vpn.name(&key));
+        }
+        println!("PICKER_COUNT={expected}");
+    }
+
+    #[test]
+    fn background_refresh_replaces_the_old_menu_even_when_the_url_is_unchanged() {
+        let mut vpn = Vpn { visible: true, ..Vpn::default() };
+        let status = |generation: u64| json!({"subscription_revision": 5, "servers_generation": generation});
+        let mut cache = list(&["cached"]);
+        cache["servers_generation"] = json!(1);
+        assert!(vpn.receive_status(Ok(status(1))));
+        vpn.receive_servers(5, Ok(cache.clone()));
+        vpn.menu = true;
+        assert!(vpn.receive_status(Ok(status(2))));
+        assert!(!vpn.menu && vpn.servers.is_none() && vpn.names.is_empty());
+        vpn.receive_servers(5, Ok(cache));
+        assert!(vpn.servers.is_none());
+        let mut fresh = list(&["cached", "new"]);
+        fresh["servers_generation"] = json!(2);
+        vpn.receive_servers(5, Ok(fresh));
+        assert!(!vpn.receive_status(Ok(status(1))));
+        assert!(!vpn.receive_status(Ok(status(2))));
+        assert_eq!(vpn.servers.as_ref().unwrap().len(), 2);
     }
 
     #[test]

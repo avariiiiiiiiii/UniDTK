@@ -204,19 +204,17 @@ impl GenericPane {
             }
             "text_list" => {
                 let rows = self.value(&key).as_array().cloned().unwrap_or_default();
-                let mut list = col().gap(4.0);
+                let mut list = col().w_full().min_w(0.0).gap(4.0);
                 for (index, row_value) in rows.iter().enumerate() {
                     let shown = row_value.as_str().unwrap_or_default().to_string();
                     let remove_key = key.clone();
-                    let mut line = text(shown).font(look.font(13.0, 400.0)).color(look.fg).single_line().truncate().grow(1.0).min_w(0.0);
+                    let mut line = text(shown).font(look.font(13.0, 400.0)).color(look.fg).single_line().truncate();
                     if spec.secret {
                         line = line.secure().revealed(true);
                     }
-                    list = list.child(
-                        row().w_full().gap(8.0).items_center().px(10.0).py(6.0).radius(9.0).fill(look.well.alpha(0.18))
-                            .child(line)
-                            .child(controls::small_button(look, format!("hit:setting-{key}-remove-{index}"), "×", ButtonKind::Normal, view.on(move |pane: &mut Self, act| pane.remove_row(&remove_key, index, act)))),
-                    );
+                    let remove = controls::small_button(look, format!("hit:setting-{key}-remove-{index}"), "×", ButtonKind::Normal, view.on(move |pane: &mut Self, act| pane.remove_row(&remove_key, index, act)))
+                        .role("button").label(format!("Удалить: {}, {}", spec.label, index + 1));
+                    list = list.child(setting_list_row(look.well.alpha(0.18), line, remove));
                 }
                 let edit = self.edits.get(&key)?;
                 let placeholder = spec.kind["placeholder"].as_str().unwrap_or_default().to_string();
@@ -225,7 +223,7 @@ impl GenericPane {
                 let add_field = well(look, &add_key, input(look, edit, &spec.label, &placeholder, spec.secret, add_key.clone())
                     .on_edit(view.edit(move |pane: &mut Self| pane.edits.entry(k1.clone()).or_default()))
                     .on_submit(view.on(move |pane: &mut Self, act| pane.add_row(&k2, act))));
-                col().gap(6.0)
+                col().w_full().min_w(0.0).gap(6.0)
                     .child(controls::field_label(look, &spec.label, ""))
                     .child(list)
                     .child(add_field)
@@ -320,6 +318,40 @@ fn well(look: &Look, focus_key: &str, field: El) -> El {
             tx.focus(focus_key.clone(), false);
         })
         .child(field)
+}
+
+fn setting_list_row(fill: rune::Color, line: El, remove: El) -> El {
+    // Long, non-breaking values share the remaining width, never the action slot.
+    row().w_full().min_w(0.0).gap(8.0).items_center().px(10.0).py(6.0).radius(9.0)
+        .fill(fill)
+        .child(el().grow(1.0).min_w(0.0).child(line.w_full().min_w(0.0)))
+        .child(remove.w(32.0).min_w(32.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_subscription_url_leaves_the_remove_hitbox_inside_the_row() {
+        let long = format!("https://example.invalid/{}", "a".repeat(600));
+        for width in [160.0, 320.0] {
+            let mut rt = rune::Runtime::new((long.clone(), width), |(url, width): &(String, f32), _| {
+                col().size(*width, 60.0).child(setting_list_row(
+                    rune::Color::TRANSPARENT,
+                    text(url.clone()).key("url").single_line().truncate(),
+                    row().key("remove").h(28.0).child(text("×")),
+                ).key("list-row"))
+            }, (width, 60.0), rune::Env::default());
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let bounds = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let [x, _, w, _] = bounds("remove");
+            let [url_x, _, url_w, _] = bounds("url");
+            assert!(w >= 31.0 && x + w <= width, "{width}: remove hitbox = {x}..{}", x + w);
+            assert!(url_x + url_w < x, "{width}: the URL must not overlap remove");
+        }
+    }
 }
 
 fn switch_row(look: &Look, name: &str, sub: &str, switch: El) -> El {

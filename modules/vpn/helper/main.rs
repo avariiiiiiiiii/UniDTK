@@ -13,15 +13,15 @@
 //!
 //! It is launched by the `UniDTKSingbox` / `UniDTKVpnStop` scheduler tasks with a single
 //! argument:
-//! * `start [--data <dir>]`      — launch `sing-box.exe` with `singbox_config.json` as a separate process
+//! * `start [--data <dir>]`      — launch the selected VPN engine from `singbox_config.json` as a separate process
 //!   (no window, survives this process) and remember its PID;
-//! * `stop [--data <dir>]`       — kill the remembered `sing-box` (verifying the process image and PID so that
+//! * `stop [--data <dir>]`       — stop the recorded VPN engine (verifying the process image and PID so that
 //!   nothing else is affected) and write the same nonce to `vpn_stop.done` that the
 //!   application-side protocol expects;
 //! * `boot-start [--data <dir>]` — run at Windows boot (`SYSTEM`) before logon: checks `vpn_boot.json`,
-//!   waits up to 45 s for a usable non-virtual IPv4 default route, then launches `sing-box.exe`.
+//!   waits up to 45 s for a usable non-virtual IPv4 default route, then launches the selected VPN engine.
 //!
-//! Layout: binaries (`sing-box.exe`, itself) come from the program directory
+//! Layout: binaries (both VPN engines and the helper) come from the program directory
 //! ([`unidtk_api::paths::install_dir`]); state (PID, config, markers) lives in `--data <dir>`
 //! when provided (used by `SYSTEM` boot tasks) or [`unidtk_api::paths::data_dir`].
 #![windows_subsystem = "windows"]
@@ -176,7 +176,7 @@ fn acquire_helper_lock(_dir: &Path, _budget: Duration) -> Option<()> {
     Some(())
 }
 
-/// Spawn sing-box detached and remember its PID. Exits immediately: the core
+/// Spawn the selected VPN engine detached and remember its PID. Exits immediately: the core
 /// must outlive this helper (exactly like the old VBS launch), and a resident
 /// helper would keep the `UniDTKSingbox` task "running" forever.
 fn start_in(dir: &Path) -> i32 {
@@ -187,6 +187,11 @@ fn start_in(dir: &Path) -> i32 {
     }
     let _lock = acquire_helper_lock(dir, Duration::from_secs(5));
     start_in_locked(dir, &logs)
+}
+
+fn is_our_core(path: &str) -> bool {
+    [singbox_exe(), unidtk_api::paths::xray_exe()].iter()
+        .any(|exe| path.eq_ignore_ascii_case(&exe.to_string_lossy()))
 }
 
 fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
@@ -202,10 +207,43 @@ fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
     }
     // Check whether the core is already running BEFORE rotating its log files.
     if let Some(pid) = read_pid(dir) {
-        if process_is_singbox(pid) {
-            helper_log_in(dir, &format!("start: sing-box pid {pid} already running"));
+        if process_is_vpn_core(pid) {
+            helper_log_in(dir, &format!("start: VPN core pid {pid} already running"));
             return 0;
         }
+    }
+
+    // No executable, listeners or log path are taken from the profile. Read
+    // the plan once, then validate it again and send the generated JSON on stdin.
+    use std::os::windows::fs::MetadataExt;
+    if !std::fs::symlink_metadata(&config).is_ok_and(|m|
+        m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 2 * 1024 * 1024) {
+        helper_log_in(dir,"start: invalid VPN plan file");
+        return 1;
+    }
+    let Some(plan) = std::fs::read(&config).ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        helper_log_in(dir,"start: invalid VPN plan JSON");
+        return 1;
+    };
+    if plan.get("engine").is_some() {
+        let flags = CREATE_NO_WINDOW | DETACHED_PROCESS | NORMAL_PRIORITY_CLASS;
+        return match unidtk_mod_vpn::xray_core::start_plan(&plan, flags) {
+            Ok(mut child) => {
+                if std::fs::write(dir.join("vpn_core.pid"), child.id().to_string()).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    helper_log_in(dir,"start: native VPN PID write failed; child stopped");
+                    return 1;
+                }
+                helper_log_in(dir,&format!("start: spawned Xray pid {}", child.id()));
+                0
+            }
+            Err(_) => {
+                helper_log_in(dir,"start: Xray launch or validation failed");
+                1
+            }
+        };
     }
 
     rotate(&dir.join("singbox.log"), CORE_LOG_LIMIT);
@@ -273,8 +311,8 @@ fn boot_start(dir: &Path) -> i32 {
         return 0;
     }
     if let Some(pid) = read_pid(dir) {
-        if process_is_singbox(pid) {
-            helper_log_in(dir, &format!("boot-start: sing-box pid {pid} already running"));
+        if process_is_vpn_core(pid) {
+            helper_log_in(dir, &format!("boot-start: VPN core pid {pid} already running"));
             return 0;
         }
     }
@@ -302,10 +340,10 @@ fn boot_start(dir: &Path) -> i32 {
                 return 0;
             }
             if let Some(pid) = read_pid(dir) {
-                if process_is_singbox(pid) {
+                if process_is_vpn_core(pid) {
                     helper_log_in(
                         dir,
-                        &format!("boot-start: sing-box pid {pid} already started during wait"),
+                        &format!("boot-start: VPN core pid {pid} already started during wait"),
                     );
                     return 0;
                 }
@@ -331,7 +369,7 @@ fn boot_start(dir: &Path) -> i32 {
     }
 }
 
-/// Kill the recorded sing-box and echo the stop nonce. Always writes the
+/// Stop the recorded VPN engine and echo the stop nonce. Always writes the
 /// done-marker: the app's waiter treats it as "the stop has run", and a hung
 /// kill would otherwise stall every connect/disconnect for its full timeout.
 fn stop_in(dir: &Path) -> i32 {
@@ -358,20 +396,18 @@ fn stop_in(dir: &Path) -> i32 {
     }
 
     if let Some(pid) = read_pid(dir) {
-        match terminate_matching_process(pid, |path| {
-            path.ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME)
-        }) {
+        match terminate_matching_process(pid, is_our_core) {
             Ok(TerminateOutcome::Terminated) => {
-                helper_log_in(dir, &format!("stop: terminated sing-box pid {pid}"));
+                helper_log_in(dir, &format!("stop: terminated VPN core pid {pid}"));
             }
             Ok(TerminateOutcome::AlreadyExited | TerminateOutcome::AlreadyExiting) => {
-                helper_log_in(dir, &format!("stop: sing-box pid {pid} already exited"));
+                helper_log_in(dir, &format!("stop: VPN core pid {pid} already exited"));
             }
             Ok(TerminateOutcome::ImageMismatch) => {
-                helper_log_in(dir, &format!("stop: pid {pid} is not sing-box; not killing"));
+                helper_log_in(dir, &format!("stop: pid {pid} is not a bundled VPN engine; not killing"));
             }
             Err(error) => {
-                helper_log_in(dir, &format!("stop: could not terminate sing-box pid {pid}: {error}"));
+                helper_log_in(dir, &format!("stop: could not terminate VPN core pid {pid}: {error}"));
             }
         }
         let _ = std::fs::remove_file(dir.join("vpn_core.pid"));
@@ -384,7 +420,7 @@ fn stop_in(dir: &Path) -> i32 {
     // exact image path, so nothing else is ever touched.
     let swept = sweep_orphaned_cores(dir);
     if swept > 0 {
-        helper_log_in(dir, &format!("stop: swept {swept} orphaned sing-box process(es)"));
+        helper_log_in(dir, &format!("stop: swept {swept} orphaned VPN engine process(es)"));
     }
 
     // Plain UTF-8, no BOM: the app compares the trimmed contents to the nonce.
@@ -514,7 +550,7 @@ fn firewall_rule_exists(app_needle_lower: &str) -> bool {
 #[cfg(not(windows))]
 fn ensure_firewall_rule(_data: &Path, _exe: &Path) {}
 
-/// Every running process whose image is our bundled `sing-box.exe`, terminated.
+/// Stop only our bundled engines; another application with the same basename is not ours.
 /// The PID file covers the normal case; this covers a core that outlived it.
 #[cfg(windows)]
 fn sweep_orphaned_cores(data: &Path) -> usize {
@@ -523,8 +559,6 @@ fn sweep_orphaned_cores(data: &Path) -> usize {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    let exe = singbox_exe();
-    let wanted = exe.to_string_lossy().to_ascii_lowercase();
     let mut swept = 0;
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -535,8 +569,14 @@ fn sweep_orphaned_cores(data: &Path) -> usize {
         let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
         while found {
             let pid = entry.th32ProcessID;
-            if pid != 0 && pid != std::process::id() {
-                match terminate_matching_process(pid, |path| path == wanted) {
+            let end = entry.szExeFile.iter().position(|&w| w == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            // Narrow the candidate list before opening process handles. The
+            // full installed path is still verified on the opened handle.
+            let candidate = name.eq_ignore_ascii_case(unidtk_api::paths::VPN_CORE_EXE_NAME)
+                || name.eq_ignore_ascii_case(unidtk_api::paths::XRAY_CORE_EXE_NAME);
+            if candidate && pid != 0 && pid != std::process::id() {
+                match terminate_matching_process(pid, is_our_core) {
                     Ok(TerminateOutcome::Terminated) => swept += 1,
                     Ok(
                         TerminateOutcome::ImageMismatch
@@ -544,7 +584,7 @@ fn sweep_orphaned_cores(data: &Path) -> usize {
                         | TerminateOutcome::AlreadyExiting,
                     ) => {}
                     Err(error) => {
-                        helper_log_in(data, &format!("stop: could not sweep sing-box pid {pid}: {error}"));
+                        helper_log_in(data, &format!("stop: could not sweep VPN core pid {pid}: {error}"));
                     }
                 }
             }
@@ -591,18 +631,18 @@ fn query_image_lower(handle: windows::Win32::Foundation::HANDLE) -> Option<Strin
 }
 
 #[cfg(windows)]
-fn process_is_singbox(pid: u32) -> bool {
+fn process_is_vpn_core(pid: u32) -> bool {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let Ok(raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return false;
     };
     let handle = OwnedHandle(raw);
     query_image_lower(handle.0)
-        .is_some_and(|path| path.ends_with(unidtk_api::paths::VPN_CORE_EXE_NAME))
+        .is_some_and(|path| is_our_core(&path))
 }
 
 /// Enables `SeDebugPrivilege` on the helper's token once so an elevated
-/// Administrator `stop` can terminate a `sing-box.exe` started at boot by `SYSTEM`.
+/// Administrator `stop` can terminate a bundled VPN engine started at boot by `SYSTEM`.
 #[cfg(windows)]
 fn enable_debug_privilege(dir: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();

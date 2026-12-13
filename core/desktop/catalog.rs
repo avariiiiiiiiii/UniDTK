@@ -17,7 +17,8 @@ pub fn install(table: &str) {
 /// Every module with a readable `metadata.json`, sorted by id; `explorer` included.
 pub fn modules() -> &'static [ModuleInfo] {
     TABLE.get_or_init(|| {
-        if cfg!(test) {
+        // A widget crate runs the host as a dependency (its cfg(test) is false).
+        if cfg!(any(test, feature = "test-fixtures")) {
             unidtk_api::modules::read_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules"))
         } else {
             Vec::new()

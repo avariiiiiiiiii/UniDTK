@@ -15,3 +15,6 @@ path = "lib.rs"
 unidtk-shell = { path = "../../../core/desktop" }
 rune = { path = "../../../core/rune/rune" }
 serde_json = "1"
+
+[dev-dependencies]
+unidtk-shell = { path = "../../../core/desktop", features = ["test-fixtures"] }

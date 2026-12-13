@@ -9,6 +9,9 @@ use serde::Serialize;
 
 use super::{decode_subscription, parse_subscription, VpnServer};
 
+#[path = "subscription_xray.rs"]
+mod xray;
+
 /// The longest subscription body read: a thousand servers are far below it.
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 
@@ -232,20 +235,46 @@ pub fn split_placeholders(entries: Vec<VpnServer>) -> (Vec<VpnServer>, Vec<Strin
     (servers, comments)
 }
 
+/// Decode the same body formats regardless of HTTP Content-Type.
+fn parse_body(raw: &str) -> Result<(Vec<VpnServer>, usize), String> {
+    let decoded = decode_subscription(raw)?;
+    let decoded = decoded.trim().trim_start_matches('\u{feff}').trim_start();
+    if decoded.starts_with(['[', '{']) {
+        xray::parse(decoded)
+    } else {
+        Ok(parse_subscription(decoded))
+    }
+}
+
+/// A private cache reader is not a provider enrollment. The resolver owns its
+/// device identity. A reader must not forward a hardware ID or follow redirects.
+pub(crate) fn is_resolver_link(url: &str) -> bool {
+    let Some((_, tail)) = url.split_once("://") else { return false; };
+    let Some((_, path)) = tail.split_once('/') else { return false; };
+    path.strip_prefix("x/").or_else(|| path.strip_prefix("s/"))
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Fetches a subscription with the device headers for its provider. A provider's answer
 /// is `Ok` even with no servers (a device limit, placeholders only): only a transport
 /// failure is an error, and only then may the caller fall back to a cached list.
 pub fn fetch(url: &str) -> Result<Fetched, String> {
     let host = provider_host(url);
-    let mut request = ureq::get(url)
-        .set("User-Agent", "v2box/1.0")
-        .timeout(Duration::from_secs(15));
-    for (name, value) in super::hwid::headers(&host) {
-        request = request.set(name, &value);
-    }
+    let request = if is_resolver_link(url) {
+        ureq::AgentBuilder::new().redirects(0).build().get(url).set("User-Agent", "UniDTK/1.0")
+    } else {
+        let mut req = ureq::get(url).set("User-Agent", "v2box/1.0");
+        for (name, value) in super::hwid::headers(&host) {
+            req = req.set(name, &value);
+        }
+        req
+    }.timeout(Duration::from_secs(15));
     let response = request
         .call()
         .map_err(|error| redact_urls(&format!("subscription request failed: {error}")))?;
+    if !(200..300).contains(&response.status()) {
+        return Err("subscription endpoint did not return a successful response".into());
+    }
     let flag = |name: &str| response.header(name).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     let refusal = if flag("x-hwid-max-devices-reached") {
         Some("Лимит устройств подписки исчерпан: удалите старое устройство у провайдера".to_string())
@@ -270,13 +299,14 @@ pub fn fetch(url: &str) -> Result<Fetched, String> {
     let (entries, skipped) = if raw.trim().is_empty() {
         (Vec::new(), 0)
     } else {
-        parse_subscription(&decode_subscription(&raw)?)
+        parse_body(&raw)?
     };
     let (servers, placeholders) = split_placeholders(entries);
     let mut comments: Vec<String> = announce.into_iter().collect();
     comments.extend(placeholders);
     if servers.is_empty() && comments.is_empty() && refusal.is_none() {
-        return Err("no usable VLESS/Trojan servers found in subscription".into());
+        return Err(if skipped != 0 { format!("no compatible servers; {skipped} entries use unsupported settings") }
+                   else { "no usable VPN profiles found in subscription".into() });
     }
     Ok(Fetched { servers, notes: Notes { title, comments, refusal }, skipped })
 }

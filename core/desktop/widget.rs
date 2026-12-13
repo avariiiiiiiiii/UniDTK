@@ -422,6 +422,8 @@ impl<'a> View<'a> {
 pub struct Act<'t> {
     pub(crate) id: String,
     pub(crate) ops: Vec<Op>,
+    /// Granted only by the live shell when dispatching a visible widget's tick.
+    pub(crate) visibility: Option<(isize, Placement)>,
     pub tx: &'t mut Tx,
 }
 
@@ -442,7 +444,15 @@ pub(crate) enum Op {
 
 impl<'t> Act<'t> {
     pub(crate) fn new(id: &str, tx: &'t mut Tx) -> Act<'t> {
-        Act { id: id.to_string(), ops: Vec::new(), tx }
+        Act { id: id.to_string(), ops: Vec::new(), visibility: None, tx }
+    }
+
+    /// Whether a visibility-dependent side effect may be reported now. Denied
+    /// outside a live foreground tick, e.g. preview, probe and covered/locked
+    /// desktop. This does not say which rows are visible; the widget measures
+    /// them and must obtain this guard again immediately before reporting.
+    pub fn can_report_visibility(&self) -> bool {
+        self.visibility.is_some_and(|(hwnd, frame)| crate::desktop_host::can_report_visibility(hwnd, frame))
     }
 
     /// Its desk id.

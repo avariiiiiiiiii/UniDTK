@@ -1,8 +1,6 @@
 # Telegram: The TDLib Client, Forum Topics, and Communities
 
-This chapter explains how the `telegram` module talks to Telegram. It covers how the TDLib library is loaded, how one background thread receives every update, how forum topics and communities become a three-column view, and how the module keeps a local ByeDPI proxy in step with the VPN.
-
-The original design note was written on 2026-09-01. This version was re-checked against the code on 2026-11-02. Where the old note described something the code no longer does, the code is described here, and the difference is named.
+The current client is a native Rune panel backed by a lazy TDLib worker. The loader and proxy notes below date to the November 2026 design review. The routing, interaction and verification sections describe the 13 December working tree; they are not a claim about the installed release.
 
 ## What you will understand by the end
 
@@ -10,20 +8,23 @@ The original design note was written on 2026-09-01. This version was re-checked 
 - Why one receiver thread routes every reply and every update.
 - How a group becomes a forum, and how a community becomes a list of subchats.
 - How the managed ByeDPI proxy is started, probed, and stopped, and how the VPN state changes it.
-- How the three-column layout is built in the widget.
+- How the two-pane widget preserves the reading position, draft and selected conversation.
 
 ## Files involved
 
 | File | Role |
 | :--- | :--- |
-| [modules/telegram/rust/telegram.rs](../../modules/telegram/rust/telegram.rs) | The module: TDLib loader, receiver, requests, updates, proxy, forum and community logic (6,257 lines). |
-| [modules/telegram/ui/widget.js](../../modules/telegram/ui/widget.js) | The widget: chat list, topic column, thread view (7,086 lines). |
-| [modules/telegram/ui/telegram.css](../../modules/telegram/ui/telegram.css) | Layout, including the topic grid (3,713 lines). |
+| [modules/telegram/rust/telegram.rs](../../modules/telegram/rust/telegram.rs) | TDLib, worker state, forum pages, linked chats and history. |
+| [modules/telegram/rust/interaction.rs](../../modules/telegram/rust/interaction.rs) | Scoped receipt, permissions, retry and public-link operations. |
+| [modules/telegram/native/lib.rs](../../modules/telegram/native/lib.rs) | Navigation, state transitions and requests to the worker. |
+| [modules/telegram/native/model.rs](../../modules/telegram/native/model.rs) | Conversation identity, draft scope, history, topic list and cursor. |
+| [modules/telegram/native/view.rs](../../modules/telegram/native/view.rs) | The dock strip, two-pane Rune surface, selection and actions. |
+| [modules/telegram/native/visual_tests.rs](../../modules/telegram/native/visual_tests.rs) | Real Rune layout, synthetic interaction and optional GPU capture. |
 | [core/api/src/paths.rs](../../core/api/src/paths.rs) | Locations of the data directory, the TDLib folder, and the ByeDPI binary. |
 
 Native binaries sit in the repository's `opt/` folder. [toolchain/build.rs](../../toolchain/build.rs) copies them next to the built executable: the `copy_native_binaries` function scans `opt/tdlib-native/win32-x64`, `opt/onnxruntime`, `opt/singbox`, and `opt/byedpi` for `*.dll` and `*.exe` files. The TDLib folder contains `tdjson.dll`, `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `z.dll`, loaded lazily inside `unidtk-tg-worker.exe`.
 
-The old note lists `xray.exe` in `opt/`. That file is not in the repository now. Its role is taken by `sing-box.exe` (see [the VPN chapter](vpn.md)). The old note also mentions `scripts/update-deps.ps1`. There is no `scripts/` folder in the repository, so that updater does not exist.
+For current VPN engine packaging, see [the VPN chapter](vpn.md). Telegram does not select or install a VPN engine.
 
 ---
 
@@ -233,160 +234,42 @@ When the state returns to `ready`, the counters are reset.
 
 ## Step 6: Forum topics
 
-### 6.1 How a group becomes a forum
+The sidebar always stays visible. Selecting a known forum shows its topics in the right pane. An explicit action opens the whole history instead. `supergroup.is_forum` records capability; the view-as-topics preference alone must not erase a known capability. Metadata updates also update the matching cached chat.
 
-In TDLib's JSON API, a supergroup is a forum when its `view_as_topics` field is true. The code also accepts an `is_forum` field, in two places, in case a payload carries it. `parse_chat` checks all three in this order:
+`telegram_get_forum_topics` calls `getForumTopics` and returns the date, message and forum topic offsets together as `nextCursor`. The client merges pages by peer/topic identity and refuses a repeated cursor. A new search invalidates old results, clears the cursor, and waits briefly for the user to finish typing. Loading, no results and retry are distinct states. A timeout does not open a different conversation.
 
-```rust
-let is_forum = chat
-    .get("view_as_topics")
-    .and_then(Value::as_bool)
-    .or_else(|| chat_type.and_then(|t| t.get("is_forum")).and_then(Value::as_bool))
-    .or_else(|| chat.get("is_forum").and_then(Value::as_bool))
-    .unwrap_or(false);
-```
-
-The flag can change later. An `updateChatViewAsTopics` update sets `chat.is_forum` again in `handle_chat_update`.
-
-### 6.2 Reading the topics
-
-`get_forum_topics` asks TDLib for the topics with `getForumTopics`, with a limit of 100. If TDLib returns at least one topic, that answer is used as it is.
-
-### 6.3 Messages in a topic
-
-A message in a forum carries a `message_thread_id`. The module keeps it only for forum chats:
-
-```rust
-let thread_id = if is_forum {
-    parsed.message_thread_id.filter(|id| *id != 0)
-} else {
-    None
-};
-let cache_key = cache_key_for(&chat_id, thread_id);
-```
-
-`cache_key_for` joins the chat ID and the thread ID with `::`: `chatId::threadId` for a topic, and the bare `chatId` otherwise. Messages of different topics are therefore cached separately.
-
----
+An individual topic uses its actual `forum_topic_id`. History, older pages, search, jump, pinned messages, updates and outgoing messages must retain that topic. Topic rows are not selected by matching their title. The draft scope includes account, chat and topic. Returning from a topic restores its list, query and scroll offset.
 
 ## Step 7: Communities and subchats
 
-A community, such as `Re:Zero | Элиор`, is a set of related channels and groups. TDLib links each channel to its community with a `linked_community_id` field. This is the field the module reads, in `handle_chat_update` and `parse_chat`.
+A peer with a linked chat still has its own history. The linked-chat button asks for `linkedOnly` rather than reinterpreting a failed forum query. The worker looks up the peer's supergroup and its full information. It follows `linked_chat_id` for a discussion and `community_id` for a community. `loadCommunityFullInfo` triggers a later update. A successful command reply is not the member list.
 
-The problem is that a community is not a forum. Asking TDLib for its topics fails with `The chat is not a forum`. `get_forum_topics` therefore has a fallback:
-
-1. If `getForumTopics` returns an error or no topics, the module looks through the chats it has already loaded.
-2. It collects every chat whose `linked_community_id` equals the parent's ID, and also every chat whose title matches the parent's title pattern.
-3. It returns those chats in the same shape as topics, with `subchat_id` set to the chat's ID, sorted by name.
-
-The title pattern is hard-coded:
-
-```rust
-(parent_title.contains("Элиор") && c.title.contains("Элиор")) ||
-(parent_title.contains('|') && c.title.starts_with(parent_title.split('|').next()...))
-```
-
-The first part matches any title that contains `Элиор`. The second matches a title that starts with the part of the parent's title before `|`. This is a heuristic written for one set of communities. It is not a TDLib feature, and a community with other names will not be found by it. Only the `linked_community_id` match is structural.
-
-The same `Элиор` rule sets the `has_subchats` flag in `parse_chat`: a channel whose title contains `Элиор` is marked as having subchats. The widget uses that flag (Step 8.3), so the heuristic affects the UI as well.
-
-When a subchat is opened, the widget passes its `subchat_id` as a chat ID to `telegram_messages`, so the same thread view shows it.
-
----
+The worker excludes hidden, inaccessible, duplicate and self entries. A linked row carries the Telegram chat ID, not a title or a community ID. A linked forum first opens its own topics; Back from a thread returns to that forum before returning to the community. The worker rejects responses belonging to a replaced account. An inaccessible or slow peer can be absent; the client never guesses from similar names.
 
 ## Step 8: The widget
 
-### 8.1 The grid
+### History and visibility
 
-A chat with topics or subchats switches the widget to three columns. The class `forum-topics` is added to `.tg-layout`, and the CSS sets:
+The outer card keeps the desktop's open/close motion. The virtual history commits size changes instantly, with stable message/album keys. A media box reserves its final dimensions before the file arrives. Loading, decoding and retry use the same bounds. The initial jump targets the first available unread incoming row when possible; later messages rely on actual bottom stickiness, not a distance threshold.
 
-```css
-.tg-layout.forum-topics {
-  grid-template-columns: 46px min(164px, calc(42% - 46px)) minmax(0, 1fr);
-}
-```
+An ordinary history opening is not a read action. `reads.rs` measures visible rows against the actual thread viewport for 240 ms. The host checks a live foreground window, input desktop and sample points for occlusion at delivery. An inactive pane, probe, modal, detached jump, search or topic does not issue automatic receipts. Because read marks are cumulative, a gap or missing older unread page stops the batch. The worker verifies chat, account, incoming IDs and cache before calling `viewMessages` with `force_read: false`. The explicit mark-as-read command remains separate.
 
-- **Column 1** (`.tg-chat-list`) shrinks to a 46-pixel rail of avatars. The text parts of each row are hidden.
-- **Column 2** (`.tg-topics-list`) holds the topics or subchats. Its width is `min(164px, calc(42% - 46px))`, not the fixed 200 pixels in the old note. The width depends on the widget's size.
-- **Column 3** (`.tg-thread`) takes the remaining width. The widget does not rebuild it when a topic is opened, so the messages stay on screen.
+### Message actions
 
-Widths change with a transition on the grid, so the switch between two and three columns is animated.
+Context menus use the panel's drawn rectangle and the pointer's window coordinates. They flip and clamp to the panel, including at non-100% scaling. Rich text and album captions have selectable keys; protected text and hidden spoilers do not. A selected quote is checked against the exact text before converting its byte position to a UTF-16 offset. Public Telegram links use the worker allowlist. Resolving a link does not join a group, start a bot or send anything.
 
-### 8.2 The header and the back button
+`getMessageProperties` supplies action rights. Delete and forward require a second, destination-specific interaction; old confirmations are invalid after a route change. Editing text parks the ordinary composer, including replies, mentions and attachments. A stale picker cannot turn an edit into a new upload. Failed messages can be retried only when TDLib permits an unpaid retry without changing their meaning.
 
-The topics column starts with a button that returns to the full chat list:
+### Media
 
-```html
-<button type="button" class="tg-topics-back-btn" data-action="back-to-chats" aria-label="Назад к чатам">
-  ...
-  <span>Все чаты</span>
-</button>
-```
-
-The visible text is `Все чаты` (All chats). The arrow is an SVG icon. The `aria-label` is `Назад к чатам` (Back to chats). The old note showed a literal `←` character in the text; it is not in the code.
-
-The button's handler is wired in `wireTelegramTopicsSection`. It sets `forumOpenChatId` to `null` and redraws the widget. The column closes, but the selected topic is kept, with its reading position, so the thread on the right does not change. The chat list has a separate handler for a `back-to-chats` element (around `widget.js` line 2787), which clears the topic selection for that chat. Opening a plain chat that is not a forum also clears `forumOpenChatId`.
-
-### 8.3 Which chats open the column
-
-A click on a chat row checks three flags:
-
-```javascript
-if (chat?.isForum || chat?.hasSubchats || chat?.linkedCommunityId) {
-  telegramRuntime.forumOpenChatId = chat.id;
-  loadForumTopics(chat.id);
-  ...
-}
-```
-
-`hasSubchats` is the flag set by the `Элиор` heuristic (Step 7). `linkedCommunityId` comes from TDLib. Any of the three opens the column.
-
-### 8.4 Which thread is shown
-
-`setTelegramForumThread` stores the selected topic in `forumTopicByChat`, a map from chat ID to thread ID. A thread ID of `0` or an empty value is treated as "no topic". `telegramForumThreadId` reads the map.
-
-The message loader does not receive the thread ID as a parameter. `refreshTelegramMessages(card, widgetId, chatId, force)` reads the topic from the map and sends it to the `telegram_messages` command as `threadId`. Its message cache key comes from the same map (`telegramMessageCacheKey`). The old note said the thread ID was passed in; the code reads it from the map.
-
-### 8.5 The tail first, the head after the morph
-
-The browser lays out a freshly inserted message row for about 0.3 ms, measured live: 73 rows took 23 ms, 30 rows 9 ms. A click that builds the whole cached history (up to 300 messages) therefore holds the main thread before the first frame of the morph. So two clicks build only the end of the history:
-
-- the open of the panel (`renderTelegramWidget` with `preparing`);
-- a chat switch inside the open panel (`telegramSetActiveChat`, the morph path).
-
-`telegramPreparedTailStart` picks the first row: the last `TELEGRAM_PREPARED_TAIL_MESSAGES` (30) messages, reaching back to the saved reading position and to a pending jump target, and never starting inside an album. `buildMessagesInnerHtml(chat, messages, from)` renders from that row. Each row still sees its real predecessor, and the reply map covers the whole history, so a tail row is the same markup it has in the full list. The load-earlier button belongs to the head and is left out.
-
-When the surface is open (`activateTelegramExpandedRender`) or the morph commits, `fillTelegramHistoryHead` writes the rows above the tail, adds the height they take to `scrollTop`, and wires only the new rows. The tail's nodes and media stay. It writes nothing when the history changed since the tail was built: it rebuilds the tail markup from the current data and compares it with the markup on screen. Then the section cache still holds the tail, and the next `updateTelegramWidget` rebuilds the list in full. A rebuild of the scroller drops the pending request, so a head is never written twice.
-
-When the history changes while the chat is open (a new message, an edit of the last one, a refresh that arrives during the open), `patchTelegramThreadRows` brings the rows up to date in place. It builds the new markup as a head plus one string per row (`telegramMessageRowStrings`), finds the first byte where it differs from `_tgSectionCache.thread` (the markup the DOM was written from), and rewrites only the rows from the row that holds that byte. Older rows keep their nodes, media and scroll anchor (`captureTelegramScroll` / `restoreTelegramScroll` around the edit), and only the new nodes are wired. With a head fill pending, the cache holds the tail markup, so the comparison runs on the tail and the fill request is renewed with the new markup. The function returns `false`, and `updateTelegramWidget` rewrites the whole list, when the DOM cannot be proven to match: an error or loading state, a pending jump anchor, a changed head (the load-earlier button appears or goes), or a child count that is not the row count after the edit.
-
-While a head fill is pending the scroller carries `tg-history-filling` (`setTelegramHeadFill`) and its scrollbar colour is transparent: the thumb size would jump when the head arrives. The avatar flight (`flyTelegramAvatars`) carries the avatar only: badges (`em`, `i`, the row's `.tg-row-unread`) are removed from the ghost, hidden at both ends for the flight, and fade in after it. Unread chips: a chat with sound is the light chip, a muted one the ink chip; the jelly rules restate both because they outrank the Classic `.muted` rule.
-
-A click reverses an open or a close in flight. While the card opens, only the panel's `.tg-layout` is inert (`setTelegramPanelInert`), so the fold button in the panel header answers from the first frame (it is wired during the prepared render, not at activation). While the card folds, the surface keeps pointer events (`keepPointerOnClose`), and a capture-phase click listener on the card calls `toggleTelegramWidget`, which reopens from the sampled point; the click never reaches the controls under it.
-
-Time labels use two module-level `Intl.DateTimeFormat` objects. `toLocaleTimeString` with options builds a new formatter on every call, about 0.5 ms each, and that was half of the click before session 136.
-
----
+A background download never opens a file. Only the current explicit request can open a photo or the Rune player. The player runs above the thread and stops on close or navigation. Decoder support depends on the Windows runtime. A protected attachment is not passed to Explorer or an external player. Documents require a fresh click after download, and unknown or executable file types are not launched through file associations.
 
 ## Step 9: The verification record
 
-The original note recorded a five-stage check, run on 2026-09-01. It is copied here as history. It was not run again for this rewrite. The commands it names (`shell act click`) are from an older CLI.
+Use the release unit suites for `unidtk-mod-telegram` and `unidtk-native-telegram`. The `test-fixtures` development feature constructs an isolated Rune host with a synthetic account. It does not open the inspector listener, production desktop or TDLib. The optional ignored `capture_synthetic_widget` test takes `UNIDTK_FIXTURE_PNG_DIR` pointing to an empty scratch directory. Rune snapshots are not live `udtk shot --host` captures.
 
-| Stage | Command or method | Result as recorded |
-| :--- | :--- | :--- |
-| 1. Static check | `cargo check`, `node --check` | No errors, 0 warnings |
-| 2. Full build | `cargo build --release` | Exit code 0, 2 min 30 s |
-| 3. Runtime diagnostics | `shell doctor` | All DLLs found, IPC active |
-| 4. Forum testing | click `qbc`, then `General` | 4 topics in the column; messages of the General thread loaded |
-| 5. Community testing | click `Re:Zero \| Элиор`, then `Ледяной лес Элиор` | 3 community channels shown; the subchat opened |
-| 6. Back navigation | click `Назад к чатам` | Topic column closed; chat list back |
-
----
+For installed verification, first review the entire checkout: `udtk build` installs and restarts the suite, not just this widget. After an approved installation, use the normal dock entry on the unlocked desktop. Verify a known read-only conversation, a forum, a linked chat, and a long history at several scales. Never forward, edit or remove a real message as a test. Keep screenshots synthetic or private. See [the session log](../sessions.md) for what actually ran.
 
 ## Summary
 
-- TDLib is loaded at runtime from a list of candidate paths. Its four JSON functions are called through function pointers.
-- One thread reads everything. Replies are matched to requests by `@extra`, and all other messages are updates.
-- The local ByeDPI proxy is used only when the VPN is down. Its port is verified with a SOCKS5 greeting, not just a TCP connect.
-- A forum is a supergroup with `view_as_topics`. A community is found by `linked_community_id`, and by a title heuristic that is specific to one set of communities.
-- The widget shows three columns for a forum or community, keeps the thread on screen, and caches messages under `chatId::threadId`.
+The worker owns Telegram identities, permissions and history. The native panel keeps a stable reading position, places menus at the click, and scopes drafts and delayed actions to the conversation. Synthetic tests validate the interface without acting on a real account.

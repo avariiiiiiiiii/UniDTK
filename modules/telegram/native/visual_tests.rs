@@ -1,0 +1,566 @@
+//! Exercise the real Telegram view, its handlers, and Rune layout on synthetic data only.
+//! No desktop window, TDLib, real chats, clipboard, or inspector listener are opened.
+
+use super::{model, Telegram, WIDGET};
+use rune::el::El;
+use rune::runtime::{Cx, Env};
+use rune::{App, AppSpec, PointerButton, Runtime};
+use serde_json::{json, Value};
+use unidtk_shell::{widget::WidgetType, Host};
+
+const CANVAS: (f32, f32) = (884.0, 704.0);
+const ID: &str = "telegram";
+const BODY: &str = "Синтетический текст для выделения, с emoji 🔔 и длинным хвостом.";
+static TYPES: &[&WidgetType] = &[&WIDGET];
+
+fn fixture(loading: bool, dark: bool) -> Host {
+    let widget = Telegram::default();
+    {
+        let mut m = widget.model.borrow_mut();
+        m.authorized = true;
+        m.auth_state = "Ready".into();
+        m.active_account_id = "fixture-account".into();
+        m.my_user_id = Some("101".into());
+        m.open_chat = Some("101".into());
+        m.open_title = "Fixture: saved messages".into();
+        m.can_post = Some(true);
+        m.chats = [
+            json!({"id":"101","title":"Fixture: saved messages","kind":"private","initials":"S"}),
+            json!({"id":"102","title":"Мастерская","kind":"supergroup","initials":"C",
+                "isForum":true,"unread":4,"memberCount":19,"preview":"Как собрать прототип?"}),
+        ]
+        .iter()
+        .map(|j| model::chat_of(j).unwrap())
+        .collect();
+        if loading {
+            m.loading_messages = true;
+        } else {
+            m.take_messages(&history());
+        }
+    }
+    let theme = if dark {
+        Value::Null
+    } else {
+        json!({"id":"sea-glass","schemaVersion":4})
+    };
+    Host::widget_fixture(TYPES, Box::new(widget), CANVAS, theme).unwrap()
+}
+
+fn history() -> Value {
+    json!([
+        {"id":"1","from":"fixture-bot","canBeSaved":true,"text":BODY,"time":"1767438000"},
+        {"id":"2","from":"me","canBeSaved":true,"text":"Посмотрю вечером","time":"1767438240",
+            "isEdited":true,"reactionItems":[{"emoji":"👍","count":2,"chosen":true}]},
+        {"id":"3","from":"fixture-bot","canBeSaved":true,"text":"Макет обложки","time":"1767524400",
+            "attachmentKind":"photo","attachmentFileId":12,"attachmentWidth":1280,"attachmentHeight":720}
+    ])
+}
+
+fn view(host: &Host, _: &mut Cx<Host>) -> El {
+    host.widget_fixture_view(ID, 1.0, true)
+}
+
+fn opening(host: &Host, _: &mut Cx<Host>) -> El {
+    host.widget_fixture_view(ID, 0.18, true)
+}
+
+fn runtime(host: Host, view: fn(&Host, &mut Cx<Host>) -> El) -> Runtime<Host> {
+    let mut rt = Runtime::new(host, view, CANVAS, Env::new(true, 1.25));
+    advance(&mut rt);
+    rt
+}
+
+fn advance(rt: &mut Runtime<Host>) {
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn rect(rt: &Runtime<Host>, key: &str) -> [f32; 4] {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("missing Rune layout element {key}"))
+        .0
+}
+
+fn assert_same_rect(a: [f32; 4], b: [f32; 4]) {
+    assert!(
+        a.into_iter().zip(b).all(|(x, y)| (x - y).abs() <= 1.0),
+        "{a:?} vs {b:?}"
+    );
+}
+
+fn point(rt: &Runtime<Host>, key: &str) -> (f32, f32) {
+    rt.find(key)
+        .unwrap_or_else(|| panic!("missing Rune pointer target {key}"))
+}
+
+fn click(rt: &mut Runtime<Host>, (x, y): (f32, f32), button: PointerButton) {
+    rt.pointer_move(x, y);
+    rt.button_down(x, y, button);
+    rt.button_up(x, y, button);
+    advance(rt);
+}
+
+fn within(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    inner[0] >= outer[0] - 1.0
+        && inner[1] >= outer[1] - 1.0
+        && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0
+        && inner[1] + inner[3] <= outer[1] + outer[3] + 1.0
+}
+
+#[test]
+fn initial_history_keeps_the_viewport_during_opening_and_on_publication() {
+    let early = runtime(fixture(false, true), opening);
+    let mut loaded = runtime(fixture(true, true), view);
+    let before = rect(&loaded, "telegram-thread-scroll");
+    let panel_before = rect(&loaded, "telegram-panel-root");
+    assert!(loaded.find("telegram-message:1").is_none());
+    loaded.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .merge_initial_history(&history());
+    });
+    advance(&mut loaded);
+    let after = rect(&loaded, "telegram-thread-scroll");
+    assert_same_rect(panel_before, rect(&loaded, "telegram-panel-root"));
+    assert_same_rect(before, after);
+    assert_same_rect(rect(&early, "telegram-thread-scroll"), after);
+    assert!(within(after, rect(&loaded, "telegram-message:1")));
+    assert!(loaded.find("telegram-text:1").is_some());
+    assert!(loaded.find("telegram-media:3").is_some());
+}
+
+#[test]
+fn secondary_menu_anchors_to_pointer_inside_shifted_window_panel() {
+    for (row, key) in [
+        ("telegram-chat:102", "telegram-chat-menu"),
+        ("telegram-message:1", "telegram-message-menu"),
+    ] {
+        let mut rt = runtime(fixture(false, true), view);
+        let panel = rect(&rt, "telegram-panel-root");
+        assert!(
+            panel[0] > 8.0 || panel[1] > 8.0,
+            "test requires a translated surface"
+        );
+        let p = point(&rt, row);
+        click(&mut rt, p, PointerButton::Secondary);
+        let menu = rect(&rt, key);
+        assert!(
+            within(panel, menu),
+            "{key} leaves shifted panel: {panel:?} / {menu:?}"
+        );
+        let edge_distance =
+            |point: f32, start: f32, size: f32| (start - point).max(point - start - size).max(0.0);
+        let dx = edge_distance(p.0, menu[0], menu[2]);
+        let dy = edge_distance(p.1, menu[1], menu[3]);
+        assert!(
+            dx <= 24.0 && dy <= 24.0,
+            "{key} is detached from pointer ({dx},{dy})"
+        );
+    }
+}
+
+#[test]
+fn dragging_inside_rich_message_selects_only_a_substring() {
+    let mut rt = runtime(fixture(false, true), view);
+    let [x, y, w, h] = rect(&rt, "telegram-text:1");
+    assert!(w > 60.0 && h > 8.0);
+    let y = y + 7.0;
+    rt.pointer_down(x + 2.0, y);
+    rt.pointer_move(x + 41.0, y);
+    rt.pointer_move(x + 68.0, y);
+    rt.pointer_up(x + 68.0, y);
+    advance(&mut rt);
+    let sel = rt
+        .selection()
+        .expect("a text drag must select part of the bubble");
+    assert_eq!(
+        sel.texts().iter().filter(|part| part.is_selected()).count(),
+        1
+    );
+    let selected = sel.text().trim();
+    assert!(!selected.is_empty() && selected.len() < BODY.len() && BODY.contains(selected));
+    let expected = selected.to_owned();
+    click(&mut rt, (x + 23.0, y), PointerButton::Secondary);
+    let widget = rt.state.widget_fixture_state::<Telegram>(ID);
+    assert_eq!(
+        widget.menu_anchor.selected_for("1").map(str::trim),
+        Some(expected.as_str())
+    );
+    assert!(rt.find("telegram-message-copy").is_some());
+}
+
+#[test]
+fn destructive_actions_stay_hidden_until_scoped_rights_and_require_a_second_click() {
+    let mut rt = runtime(fixture(false, true), view);
+    let p = point(&rt, "telegram-message:2");
+    click(&mut rt, p, PointerButton::Secondary);
+    assert!(rt.find("telegram-delete-everyone").is_none());
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID).interaction.fixture_rights("2", json!({
+            "can_be_deleted_for_all_users":true, "can_be_forwarded":true,
+            "can_be_copied":true, "can_be_edited":true, "can_be_replied":true, "can_be_pinned":true
+        }));
+    });
+    advance(&mut rt);
+    assert!(rt.find("telegram-delete-self").is_none());
+    assert!(rt.find("telegram-message-edit").is_some());
+    let panel = rect(&rt, "telegram-panel-root");
+    assert!(within(panel, rect(&rt, "telegram-message-menu")));
+    let delete = point(&rt, "telegram-delete-everyone");
+    click(&mut rt, delete, PointerButton::Primary);
+    assert!(rt.find("telegram-confirm").is_some());
+    let widget = rt.state.widget_fixture_state::<Telegram>(ID);
+    assert!(matches!(
+        widget.model.borrow().confirm,
+        Some(model::ConfirmAction::Delete { revoke: true, .. })
+    ));
+    assert!(widget.model.borrow().message("2").is_some());
+    assert!(!widget.busy);
+}
+
+#[test]
+fn late_pin_connection_and_read_only_rights_do_not_resize_history() {
+    let mut rt = runtime(fixture(false, true), view);
+    let initial = rect(&rt, "telegram-thread-scroll");
+    let first = rect(&rt, "telegram-message:1");
+    for state in ["connecting", "ready"] {
+        rt.update(|host, _| {
+            let mut m = host.widget_fixture_state::<Telegram>(ID).model.borrow_mut();
+            m.connection = state.into();
+            m.can_post = Some(false);
+            m.pinned = m.messages.first().cloned();
+        });
+        advance(&mut rt);
+        assert_same_rect(initial, rect(&rt, "telegram-thread-scroll"));
+        assert_same_rect(first, rect(&rt, "telegram-message:1"));
+    }
+    assert!(rt.find("telegram-pin-bar").is_some());
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .error = Some("Сеть недоступна".into());
+    });
+    advance(&mut rt);
+    assert_same_rect(initial, rect(&rt, "telegram-thread-scroll"));
+    assert_same_rect(first, rect(&rt, "telegram-message:1"));
+    let error = point(&rt, "telegram-error-banner");
+    click(&mut rt, error, PointerButton::Primary);
+    assert!(rt.find("telegram-error-banner").is_none());
+    assert!(rt.find("telegram-pin-bar").is_some());
+    assert_same_rect(first, rect(&rt, "telegram-message:1"));
+}
+
+#[test]
+fn decoding_an_image_keeps_its_reserved_geometry() {
+    struct TempImage {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+    impl Drop for TempImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "unidtk-telegram-visual-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let tmp = TempImage {
+        path: dir.join("fixture.png"),
+        dir,
+    };
+    rune::render::write_png(&tmp.path, 16, 9, &vec![220; 16 * 9 * 4]).unwrap();
+
+    let mut rt = runtime(fixture(false, true), view);
+    let watch = [
+        "telegram-thread-scroll",
+        "telegram-message:1",
+        "telegram-media:3",
+    ];
+    let placeholders = watch.map(|key| rect(&rt, key));
+    let image = rt.state.widget_fixture_decode(&tmp.path, 320.0);
+    image.wait().expect("synthetic image must decode");
+    rt.update(|host, _| {
+        let widget = host.widget_fixture_state::<Telegram>(ID);
+        let mut m = widget.model.borrow_mut();
+        m.messages
+            .iter_mut()
+            .find(|msg| msg.id == "3")
+            .unwrap()
+            .attachment_path = Some(tmp.path.to_string_lossy().into_owned());
+        m.revision += 1;
+    });
+    advance(&mut rt);
+    for (key, before) in watch.into_iter().zip(placeholders) {
+        assert_same_rect(before, rect(&rt, key));
+    }
+}
+
+fn topics(host: &mut Host) {
+    let widget = host.widget_fixture_state::<Telegram>(ID);
+    let mut m = widget.model.borrow_mut();
+    m.open_chat = Some("102".into());
+    m.open_title = "Мастерская".into();
+    m.show_topics = true;
+    m.topics = vec![
+        model::ForumTopic {
+            thread_id: 77,
+            subchat_id: None,
+            is_forum: false,
+            closed: false,
+            pinned: false,
+            latest: None,
+            name: "Вопросы по проекту".into(),
+            unread: 3,
+            preview: "Как собрать прототип?".into(),
+        },
+        model::ForumTopic {
+            thread_id: 0,
+            subchat_id: Some("103".into()),
+            is_forum: false,
+            closed: false,
+            pinned: false,
+            latest: None,
+            name: "Новости команды".into(),
+            unread: 1,
+            preview: "Связанный канал".into(),
+        },
+    ];
+    m.revision += 1;
+}
+
+#[test]
+fn forum_and_linked_community_rows_replace_only_the_history_pane() {
+    let mut rt = runtime(fixture(false, false), view);
+    let sidebar = rect(&rt, "telegram-sidebar");
+    let header = rect(&rt, "telegram-header");
+    rt.update(|host, _| topics(host));
+    advance(&mut rt);
+    assert_same_rect(sidebar, rect(&rt, "telegram-sidebar"));
+    assert_same_rect(header, rect(&rt, "telegram-header"));
+    assert!(rt.find("telegram-thread-scroll").is_none());
+    assert!(rt.find("telegram-topics-scroll").is_some());
+    for name in ["Вопросы по проекту", "Новости команды"] {
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some(name)));
+    }
+}
+
+#[test]
+fn older_history_and_new_incoming_do_not_move_a_scrolled_variable_height_row() {
+    fn page(start: u32, stop: u32) -> Value {
+        Value::Array((start..stop).map(|id| {
+            let text = if id % 4 == 0 { BODY.repeat(4) } else { format!("Fixture {id}") };
+            json!({"id":id.to_string(),"from":"fixture-bot","text":text,"time":"1767438000","canBeSaved":true})
+        }).collect())
+    }
+    let mut rt = runtime(fixture(true, true), view);
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .take_messages(&page(100, 145));
+    });
+    advance(&mut rt);
+    rt.update(|_, tx| tx.scroll_center_in_instant("telegram-thread-scroll", "118"));
+    advance(&mut rt);
+    let at = rect(&rt, "telegram-message:118");
+    assert!(within(rect(&rt, "telegram-thread-scroll"), at));
+    rt.update(|host, _| {
+        let mut m = host.widget_fixture_state::<Telegram>(ID).model.borrow_mut();
+        m.prepend_older_messages(&page(60, 100));
+    });
+    advance(&mut rt);
+    assert_same_rect(at, rect(&rt, "telegram-message:118"));
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .push_message(
+                &json!({"id":"145","from":"fixture-bot","text":BODY,"time":"1767438000"}),
+            );
+    });
+    advance(&mut rt);
+    assert_same_rect(at, rect(&rt, "telegram-message:118"));
+}
+
+#[test]
+fn protected_text_and_concealed_spoilers_do_not_leak_to_selection() {
+    for protected in [false, true] {
+        let mut host = fixture(false, true);
+        {
+            let mut m = host.widget_fixture_state::<Telegram>(ID).model.borrow_mut();
+            if protected {
+                m.chats[0].protected = true;
+            } else {
+                m.messages[0].entities =
+                    Some(vec![json!({"kind":"spoiler","offset":0,"length":10})]);
+            }
+        }
+        let mut rt = runtime(host, view);
+        let [x, y, _, _] = rect(&rt, "telegram-text:1");
+        rt.pointer_down(x + 2.0, y + 7.0);
+        rt.pointer_move(x + 57.0, y + 7.0);
+        rt.pointer_up(x + 57.0, y + 7.0);
+        advance(&mut rt);
+        assert!(rt.selection().is_none_or(|sel| sel.text().is_empty()));
+        let target = point(&rt, "telegram-message:1");
+        click(&mut rt, target, PointerButton::Secondary);
+        assert!(rt.find("telegram-message-copy").is_none());
+    }
+}
+
+#[test]
+fn right_click_on_an_album_tile_uses_the_tile_not_the_first_caption() {
+    let mut host = fixture(false, true);
+    host.widget_fixture_state::<Telegram>(ID).model.borrow_mut().take_messages(&json!([
+        {"id":"11","from":"peer","text":"First","canBeSaved":true,"mediaAlbumId":"8","attachmentKind":"photo"},
+        {"id":"12","from":"peer","text":"Second","canBeSaved":true,"mediaAlbumId":"8","attachmentKind":"photo"}
+    ]));
+    let mut rt = runtime(host, view);
+    for key in ["telegram-text:11", "telegram-text:12", "telegram-media:11"] {
+        assert!(rt.find(key).is_some());
+    }
+    let target = point(&rt, "telegram-media:12");
+    click(&mut rt, target, PointerButton::Secondary);
+    assert_eq!(
+        rt.state
+            .widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow()
+            .menu_for
+            .as_deref(),
+        Some("12")
+    );
+}
+
+#[test]
+fn offline_topics_distinguish_empty_error_and_pagination() {
+    let mut host = fixture(true, false);
+    topics(&mut host);
+    let mut rt = runtime(host, view);
+    rt.update(|host, _| {
+        let mut m = host.widget_fixture_state::<Telegram>(ID).model.borrow_mut();
+        m.topics.clear();
+        m.topics_error = Some("Fixture: unavailable".into());
+    });
+    advance(&mut rt);
+    assert!(rt.find("telegram-topics-retry").is_some());
+    assert!(rt.find("telegram-topics-empty").is_none());
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .topics_error = None;
+    });
+    advance(&mut rt);
+    assert!(rt.find("telegram-topics-empty").is_some());
+    rt.update(|host, _| {
+        topics(host);
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .next_cursor = Some(json!({"topicId":77}));
+    });
+    advance(&mut rt);
+    assert!(rt.find("telegram-topics-more").is_some());
+    assert!(rt.find("telegram-topic-search").is_some());
+}
+
+#[test]
+#[ignore = "optional GPU snapshot of synthetic data; set UNIDTK_FIXTURE_PNG_DIR to a scratch directory"]
+fn capture_synthetic_widget() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("UNIDTK_FIXTURE_PNG_DIR").expect("scratch directory required"),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    // Rune's own GPU capture (--snap), not the live Win32 inspector door used by udtk shot.
+    // The scripted context click is dispatched by Rune, never by Windows.
+    let menu_script = dir.join("telegram-fixture-menu-input.json");
+    let script = json!([{"t":0.08,"type":"secondary-click","key":"telegram-message:1"}]);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&menu_script)
+        .unwrap();
+    serde_json::to_writer(&mut file, &script).unwrap();
+    drop(file);
+    for (name, state, draw) in [
+        ("01-loading", 0, view as fn(&Host, &mut Cx<Host>) -> El),
+        ("02-opening", 1, opening),
+        ("03-thread", 1, view),
+        ("04-topics", 2, view),
+        ("05-error", 3, view),
+        ("06-context-menu", 4, view),
+    ] {
+        let file = dir.join(format!("telegram-fixture-{name}.png"));
+        let tree = file.with_extension("json");
+        assert!(
+            !file.exists() && !tree.exists(),
+            "use an empty scratch directory"
+        );
+        let init = move || {
+            let mut host = fixture(state == 0, state != 2);
+            if state == 2 {
+                topics(&mut host);
+            }
+            if state == 3 {
+                host.widget_fixture_state::<Telegram>(ID)
+                    .model
+                    .borrow_mut()
+                    .error = Some("Не удалось загрузить сообщения".into());
+            }
+            host
+        };
+        let mut args = vec![
+            "--snap".to_string(),
+            file.to_string_lossy().into_owned(),
+            "--at".into(),
+            "0.3".into(),
+            "--crop".into(),
+            "telegram-panel-root".into(),
+            "--scale".into(),
+            "1.25".into(),
+        ];
+        if state == 4 {
+            args.extend([
+                "--script".into(),
+                menu_script.to_string_lossy().into_owned(),
+                "--tree".into(),
+                tree.to_string_lossy().into_owned(),
+            ]);
+        }
+        let spec = AppSpec::new(
+            "UniDTK Telegram synthetic fixture",
+            CANVAS,
+            || fixture(false, true),
+            draw,
+        );
+        App::new(spec).init(init).args(args).try_run().unwrap();
+        let png = std::fs::read(file).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() >= 24);
+        assert!(
+            png.len() <= 8 * 1024 * 1024,
+            "keep captures within the native inspector's ordinary bound"
+        );
+        if state == 4 {
+            let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+            assert!(tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"] == "telegram-message-menu"));
+        }
+    }
+}

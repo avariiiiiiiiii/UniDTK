@@ -215,9 +215,25 @@ fn send_mouse_input(msg: u32, point: POINT, w_param: WPARAM) {
             ) {
                 let action = native_click_policy(true, hits_host, is_desktop_class(hwnd_under_cursor));
                 if action == NativePointerAction::KeepFocusHostOwnsClick {
+                    if !crate::hotkeys::is_win_space_held() {
+                        let fg = WindowsAndMessaging::GetForegroundWindow();
+                        if !HWND::is_invalid(&fg) && !is_desktop_class(fg) {
+                            let mut pid = 0u32;
+                            let tid = WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+                            if pid != std::process::id() && !crate::hotkeys::is_host_pid(pid) && tid != 0 {
+                                let hkl = KeyboardAndMouse::GetKeyboardLayout(tid);
+                                crate::layout::note_foreign_hkl(hkl.0 as isize);
+                            }
+                        }
+                    }
                     crate::hotkeys::host_pressed();
+                    crate::layout::request_refresh(false);
                 } else {
+                    crate::hotkeys::cancel_layout_switch();
                     crate::hotkeys::reset_input_focus("a click outside the desk host");
+                    if !is_desktop_class(hwnd_under_cursor) {
+                        crate::layout::request_refresh(true);
+                    }
                 }
                 if action == NativePointerAction::BlurFocusAndCloseTop {
                     if let Some(generation) = crate::host_supervisor::active_generation() {
