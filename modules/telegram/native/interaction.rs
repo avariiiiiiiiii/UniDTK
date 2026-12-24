@@ -184,6 +184,9 @@ impl Telegram {
         point: rune::PointerEvent,
         act: &mut Act<'_>,
     ) {
+        self.dismiss_accounts(act);
+        self.dismiss_chat_menu(act);
+        self.dismiss_forward(act);
         self.menu_anchor.capture(point, act.tx, Some(id));
         {
             let mut m = self.model.borrow_mut();
@@ -192,7 +195,11 @@ impl Telegram {
             m.show_accounts = false;
             m.menu_for = Some(id.to_string());
         }
+        self.last_menu_id = Some(id.to_string());
         self.request_message_actions(id.to_owned(), false, act);
+        let target = self.message_menu_rect();
+        let origin = unidtk_shell::surface::project_origin(self.menu_anchor.point_origin(20.0), target);
+        act.open_popup("tg-message-menu", target, origin, 10.0, 12.0);
         act.redraw();
     }
 
@@ -229,6 +236,11 @@ impl Telegram {
                     return;
                 }
                 t.interaction.properties = result.ok();
+                if !edit && t.model.borrow().menu_for.as_deref() == Some(&id) {
+                    let target = t.message_menu_rect();
+                    let origin = unidtk_shell::surface::project_origin(t.menu_anchor.point_origin(20.0), target);
+                    act.open_popup("tg-message-menu", target, origin, 10.0, 12.0);
+                }
                 if edit && t.draft.text.is_empty() && t.model.borrow().editing.is_none() {
                     if t.interaction.may(&id, "can_be_edited") {
                         t.edit_message(id, act);
@@ -299,21 +311,29 @@ impl Telegram {
         if !self.interaction.may(&id, permission) {
             return;
         }
-        let mut m = self.model.borrow_mut();
-        let Some(chat_id) = m.open_chat.clone() else {
-            return;
-        };
-        if m.menu_for.as_deref() != Some(&id) {
+        if self.model.borrow().menu_for.as_deref() != Some(&id) {
             return;
         }
-        m.menu_for = None;
-        m.confirm = Some(ConfirmAction::Delete {
-            account: m.active_account_id.clone(),
-            chat_id,
-            message: id,
-            route: self.view_request,
-            revoke,
-        });
+        let menu_frame = self.message_menu_rect();
+        let confirm = {
+            let m = self.model.borrow();
+            let Some(chat_id) = m.open_chat.clone() else {
+                return;
+            };
+            ConfirmAction::Delete {
+                account: m.active_account_id.clone(),
+                chat_id,
+                message: id,
+                route: self.view_request,
+                revoke,
+            }
+        };
+        self.dismiss_message_menu(act);
+        self.model.borrow_mut().confirm = Some(confirm.clone());
+        self.last_confirm = Some(confirm);
+        let target = crate::CONFIRM_RECT;
+        let origin = unidtk_shell::surface::project_origin(menu_frame, target);
+        act.open_popup("tg-confirm", target, origin, 9.0, 12.0);
         act.redraw();
     }
 
@@ -321,25 +341,32 @@ impl Telegram {
         if !self.interaction.may(&id, "can_be_forwarded") {
             return;
         }
-        let mut m = self.model.borrow_mut();
-        let Some(chat_id) = m.open_chat.clone() else {
-            return;
-        };
-        if m.forward_for.as_deref() != Some(&id) {
+        if self.model.borrow().forward_for.as_deref() != Some(&id) {
             return;
         }
-        let Some(recipient) = m.find_chat(&to) else {
-            return;
+        let confirm = {
+            let m = self.model.borrow();
+            let Some(chat_id) = m.open_chat.clone() else {
+                return;
+            };
+            let Some(recipient) = m.find_chat(&to) else {
+                return;
+            };
+            ConfirmAction::Forward {
+                account: m.active_account_id.clone(),
+                chat_id,
+                message: id,
+                route: self.view_request,
+                to,
+                title: m.display_chat_title(recipient).to_owned(),
+            }
         };
-        let title = m.display_chat_title(recipient).to_owned();
-        m.confirm = Some(ConfirmAction::Forward {
-            account: m.active_account_id.clone(),
-            chat_id,
-            message: id,
-            route: self.view_request,
-            to,
-            title,
-        });
+        self.dismiss_forward(act);
+        self.model.borrow_mut().confirm = Some(confirm.clone());
+        self.last_confirm = Some(confirm);
+        let target = crate::CONFIRM_RECT;
+        let origin = unidtk_shell::surface::project_origin(crate::FORWARD_RECT, target);
+        act.open_popup("tg-confirm", target, origin, 9.0, 12.0);
         act.redraw();
     }
 
@@ -348,7 +375,7 @@ impl Telegram {
             return;
         }
         let (account, chat) = {
-            let mut m = self.model.borrow_mut();
+            let m = self.model.borrow();
             if !m.message(&id).is_some_and(|msg| {
                 msg.outgoing && msg.can_retry && msg.sending_state.as_deref() == Some("failed")
             }) {
@@ -357,9 +384,9 @@ impl Telegram {
             let Some(chat) = m.open_chat.clone() else {
                 return;
             };
-            m.menu_for = None;
             (m.active_account_id.clone(), chat)
         };
+        self.dismiss_message_menu(act);
         let route = self.view_request;
         self.busy = true;
         act.call_within::<Telegram>(

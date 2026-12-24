@@ -133,7 +133,7 @@ The one read after a write in a transition is the position of each new copy, whi
 
 The body of a surface that is still opening is not live (`.surface-opening`): the mask reveals it, but a click on a shortcut under a half-open mask would launch something the user cannot see yet.
 
-**Who uses it.** Desk cards (folders, VPN, the clock) go through `toggleWidget()`. Other callers (the Telegram dock, the explorer's morphs, the settings menu, popups) still run their own morph code and move onto this mechanism one at a time (section 12).
+**Who uses it.** On the retired WebView page desk cards (folders, VPN, the clock) went through `toggleWidget()` while other callers had their own morph code. On the native Rune desk every surface and inner popup/transition uses `surface::Morph` (see [shell one-morph](shell.md#r-shell.one-morph)): the core menu, arrange popover and folder menu, VPN picker, MP3/Explorer context menus, Telegram's popups and pane transitions, and Explorer opened from a shortcut.
 
 ---
 
@@ -271,7 +271,7 @@ These are the places where the code and this standard differ. They are listed he
 3. **Coordinates (Rule 2.5).** `relayoutWidgets()` can reach `syncWidgets()`, which clears `widgetsCanvas`.
 4. **Player popup duration.** The code uses `"motion"`, not `"layout"`.
 5. **Escape chain.** The settings menu and "Collapse widgets" are desktop steps, not stack entries (section 9). A menu opened over a closable surface is not on the stack, so Escape closes that surface first.
-6. **The container transform is not universal yet.** Desk cards, including the clock, use it. The Telegram dock still flies its avatars with its own code (`flyTelegramAvatars`), the explorer has its own morphs (`morphToDirectory`, `morphToThisPc`, `playTabTransition`), the settings menu slides with CSS, and popups use the plain reveal. The classic material has no colour wash, so a card there changes its colour in one step. Tracked in issue 535.
+6. **The container transform is universal on the native desk.** The WebView page had separate morphs for Telegram avatars, Explorer (`morphToDirectory`, `morphToThisPc`, `playTabTransition`), the CSS-sliding settings menu and plain popups; on the native Rune desk all of them run on the one `surface::Morph` engine (cards, overlays, local popups and pane transitions), with the classic material keeping its one-step colour (the jelly wash is Sea Glass's). The historical WebView issue 535 is superseded by the native surface contract.
 7. **Not re-checked for this rewrite.** The Telegram modals and context menus named in [section 1 of Motion](motion.md#1-two-kinds-of-objects), the numeric values in [the motion backlog](../history/rfcs/motion-plan.md), and the performance claims elsewhere in the older text.
 
 ---

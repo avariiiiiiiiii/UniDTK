@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use rune::el::{col, el, row, text, Align, El};
 use rune::{Color, Family, Key, ScrollSpec, SurfaceFit, TextStyle};
+use unidtk_shell::surface::{Clip, Pose as MorphPose};
 use unidtk_shell::theme::Theme;
-use unidtk_shell::widget::View;
+use unidtk_shell::widget::{Placement, View};
 
 use crate::icons;
 use crate::model::{
@@ -67,6 +68,8 @@ pub fn grid_cell_width(viewport_w: f32, cols: usize) -> f32 {
 
 pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let theme = v.theme;
+    widget.last_canvas.set(v.canvas);
+    widget.last_radius.set(theme.radius_card.min(16.0));
     let (w, h) = (v.frame.w, v.frame.h);
     let m = widget.model.borrow();
     let show_preview = m.show_preview && w >= 720.0;
@@ -1508,7 +1511,10 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
         }
     }
     let m = widget.model.borrow();
-    let menu = m.context_menu.as_ref()?;
+    if m.context_menu.is_none() && !v.morph_alive("explorer-context-menu") {
+        return None;
+    }
+    let menu = m.context_menu.as_ref().or(m.context_menu_closing.as_ref())?;
     let theme = v.theme;
     let ink = v.ink;
     let in_folder = m.tab().path != MY_PC;
@@ -1547,18 +1553,22 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
     let menu_h = 10.0 + actions.len() as f32 * 32.0;
     let x = menu.x.clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
     let y = menu.y.clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
+    let target = Placement { x, y, w: menu_w, h: menu_h };
+    let radius = theme.radius_card.min(16.0);
+    let (frame, pose) = v.morph("explorer-context-menu").unwrap_or((
+        target,
+        MorphPose { clip: Clip { insets: [0.0; 4], radius }, progress: 1.0, opacity: 1.0, wash: 0.0, done: true, open: true },
+    ));
 
     let mut list = col()
-        .key("hit:explorer-ctx")
-        .label("Контекстное меню")
-        .absolute(x, y)
-        .w(menu_w)
+        .key("explorer-ctx-content")
+        .w(frame.w)
+        .h(frame.h)
         .padding(5.0)
-        .radius(theme.radius_card.min(16.0))
+        .radius(radius)
         .fill(theme.panel_surface_color().alpha(0.98))
         .border(1.0, theme.bg_elevated.alpha(0.18))
         .border_layout()
-        .shadow(14.0, 36.0, theme.scrim.alpha(0.42))
         .on_press(|_: &mut unidtk_shell::Host| {});
 
     for (idx, (act_kind, label, danger)) in actions.into_iter().enumerate() {
@@ -1584,7 +1594,7 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
                 ),
         );
     }
-    Some(list)
+    Some(unidtk_shell::surface::clip_el("hit:explorer-ctx", frame, pose, list).label("Контекстное меню"))
 }
 
 #[cfg(test)]

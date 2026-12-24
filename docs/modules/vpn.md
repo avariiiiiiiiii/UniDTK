@@ -35,6 +35,8 @@ The VPN stores settings and the server cache in its `ModuleDb` slice. Each setti
 
 The Rune panel reads `subscription_revision` from `vpn_status` on open and on its three-second poll while visible. A new revision closes the picker, discards its previous tags and latency measurements, and prompts a visible panel to fetch the current list. List, ping and connect requests from Rune pass the revision in `subscriptionRevision`. The kernel checks it before acting, and the panel ignores replies for revisions it has discarded. Older clients can omit the argument and continue to receive the existing response shapes.
 
+The server picker popup is drawn through the shell's local popup morph (`r[shell.one-morph](../reference/shell.md#r-shell.one-morph)`): its target frame and list height are measured on the panel draw, it opens as a patch projected from the drawn picker button, and it folds back into that button when the picker toggles, a server is chosen, subscription data refreshes, or Escape/outside closes it.
+
 Binaries live next to the program (`unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
 
 | State file | Written by | Meaning |

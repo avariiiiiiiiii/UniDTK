@@ -254,6 +254,12 @@ The outer card keeps the desktop's open/close motion. The virtual history commit
 
 An ordinary history opening is not a read action. `reads.rs` measures visible rows against the actual thread viewport for 240 ms. The host checks a live foreground window, input desktop and sample points for occlusion at delivery. An inactive pane, probe, modal, detached jump, search or topic does not issue automatic receipts. Because read marks are cumulative, a gap or missing older unread page stops the batch. The worker verifies chat, account, incoming IDs and cache before calling `viewMessages` with `force_read: false`. The explicit mark-as-read command remains separate.
 
+### Morphs and transitions
+
+Every inner popup and navigation switch runs through the shell's canonical local morph (`r[shell.one-morph](../reference/shell.md#r-shell.one-morph)`): the account popover grows out of the account button; chat and message menus grow out of the clicked row/point (or the header actions button); the forward picker, confirmation dialog, lightbox, `@mention` list and player each open from the trigger rectangle and fold back into it. While a popup closes its last content snapshot is drawn inert, so Escape and outside clicks step back LIFO without cutting the animation. Content that changes after async data (message actions arriving from Telegram, the mention member list) retargets the open popup from its visible box instead of restarting from the trigger.
+
+The right pane switches — opening a chat, forum topics, a topic/thread, linked community, all messages, back, settings and back to auth — are opaque clip transitions from the clicked element (its tracked drawn rectangle, projected into the pane when the trigger lies in the sidebar or header). Filter tabs morph the chat list from the tab; a settled transition starts over from the next clicked origin, a running one turns from its live clip, and the existing offset/draft snapshots keep scroll positions and composer drafts across the switch.
+
 ### Message actions
 
 Context menus use the panel's drawn rectangle and the pointer's window coordinates. They flip and clamp to the panel, including at non-100% scaling. Rich text and album captions have selectable keys; protected text and hidden spoilers do not. A selected quote is checked against the exact text before converting its byte position to a UTF-16 offset. Public Telegram links use the worker allowlist. Resolving a link does not join a group, start a bot or send anything.

@@ -42,7 +42,7 @@ Four entry points converge on the same `explorer-open` event:
 
 When the event arrives and is not a reconnect snapshot, `Explorer::open_for_path` normalises the path, calls `act.open_canvas_overlay((1120.0, 680.0))` on first open, then restores the saved sort and tabs. On subsequent opens it switches to a matching tab or opens the requested folder.
 
-The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas_overlay_frame`) and opens it through the same single `surface::Morph` clip morph as every other surface (r[shell.one-morph](../reference/shell.md#r-shell.one-morph)). `Widget::content` returns `None`; the overlay is drawn by `Widget::overlay`, and its context menu by `Widget::overlay_popup`. The tab bar has no title label: it starts directly with the tabs.
+The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas_overlay_frame`) and opens it through the same single `surface::Morph` clip morph as every other surface (r[shell.one-morph](../reference/shell.md#r-shell.one-morph)). Launched from a desk folder shortcut, the shortcut's drawn rectangle and 13 pt radius are passed as the morph origin; Win+E uses the centred origin. `Widget::content` returns `None`; the overlay is drawn by `Widget::overlay`, and its context menu by `Widget::overlay_popup`. The tab bar has no title label: it starts directly with the tabs.
 
 ---
 
@@ -156,7 +156,7 @@ The overlay keeps its own clipboard (`paths`, `cut`) and also publishes paths to
 
 ## Step 10: Context menu and keyboard
 
-`overlay_popup` draws the context menu at the pointer's window coordinates (`PointerEvent::window_x/window_y`), clamped by the shell's `overlay_popup` layer, with the old `cm-*` action icons. A right click on an item selects it and targets it; a right click on empty space targets the current folder.
+`overlay_popup` draws the context menu through the shell's local popup morph: it opens from the clicked point/row patch, keeps its target frame while async or closing state uses a snapshot, and folds back on Escape, outside click, navigation or an action. A right click on an item selects it and targets it; a right click on empty space targets the current folder. The menu carries the old `cm-*` action icons.
 
 - Item menu: Open, Open terminal, Rename, Copy, Cut, Copy path, Compress to ZIP / Extract here, Delete to Recycle Bin.
 - Empty-space menu: New folder, New file, Paste, Open terminal here, Refresh.

@@ -28,6 +28,7 @@ use serde_json::Value;
 pub use crate::arrange::Edge;
 pub use crate::desk::{LocalTime, Placement};
 pub use crate::motion::{Motion, Token};
+pub use crate::surface::Pose as MorphPose;
 pub use crate::theme::{CardColorMode, Theme};
 pub use crate::Host;
 
@@ -370,6 +371,37 @@ impl<'a> View<'a> {
         self.on_secondary(f)
     }
 
+    /// Binds a layout report (`El::on_layout_tx`) to this widget, with the laid-out rectangle.
+    pub fn on_layout<W: Widget>(&self, f: impl Fn(&mut W, [f32; 4], &mut Act<'_>) + 'static) -> impl Fn(&mut Host, [f32; 4], &mut Tx) + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, rect: [f32; 4], tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, rect, act));
+        }
+    }
+
+    /// Binds a drawn-layout report (`El::on_drawn_layout_tx`) to this widget.
+    pub fn on_drawn_layout<W: Widget>(&self, f: impl Fn(&mut W, [f32; 4], &mut Act<'_>) + 'static) -> impl Fn(&mut Host, [f32; 4], &mut Tx) + 'static {
+        self.on_layout(f)
+    }
+
+    /// A local morph owned by this widget (`Act::open_popup` / `Act::open_transition`):
+    /// its box and pose while it exists (including while it is closing).
+    pub fn morph(&self, key: &str) -> Option<(Placement, MorphPose)> {
+        let local = self.host.local_morph(self.id, key)?;
+        let pose = local.morph.pose(std::time::Instant::now());
+        if pose.done && !pose.open {
+            return None;
+        }
+        Some((local.morph.frame, pose))
+    }
+
+    /// Whether this widget's local morph `key` exists (open or closing).
+    pub fn morph_alive(&self, key: &str) -> bool {
+        self.host.local_morph(self.id, key).is_some_and(|local| {
+            local.morph.is_open() || !local.morph.pose(std::time::Instant::now()).done
+        })
+    }
+
     /// Binds enter/leave to this widget. Use with `El::on_hover_change`.
     pub fn on_hover_change<W: Widget>(&self, f: impl Fn(&mut W, bool, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, bool, &mut Tx) + 'static {
         let id = self.id.to_string();
@@ -446,6 +478,8 @@ pub(crate) enum Op {
     Open,
     OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
     OpenCanvasOverlay { size: (f32, f32) },
+    OpenLocalMorph { key: String, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, view: bool },
+    CloseLocalMorph { key: String },
     ResizeOverlay { size: (f32, f32) },
     Close,
     Hide,
@@ -527,6 +561,32 @@ impl<'t> Act<'t> {
     /// the desk canvas with standard margins, animated through the single canonical morph.
     pub fn open_canvas_overlay(&mut self, size: (f32, f32)) {
         self.ops.push(Op::OpenCanvasOverlay { size });
+    }
+
+    /// Opens (or reopens from its live pose) an inner popup (`key`) from `origin` into
+    /// `target`, in this widget's own drawing coordinates. The shell steps the canonical
+    /// `surface::Morph` clip/opacity, wakes frames and drops the popup when its close ends;
+    /// the widget reads its pose with `View::morph(key)` and clips the content itself.
+    /// Repeating the call with a new `target` retargets without a jump.
+    pub fn open_popup(&mut self, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32) {
+        self.ops.push(Op::OpenLocalMorph {
+            key: key.to_string(), target, origin, origin_radius, target_radius, view: false,
+        });
+    }
+
+    /// Opens an inner view transition (`key`) from `origin` into `target`: the same clip
+    /// morph without the popup fade, for switching panes inside a widget (Telegram chats,
+    /// topics, settings, auth, back).
+    pub fn open_transition(&mut self, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32) {
+        self.ops.push(Op::OpenLocalMorph {
+            key: key.to_string(), target, origin, origin_radius, target_radius, view: true,
+        });
+    }
+
+    /// Starts folding inner morph `key` back into its origin. The morph stays alive until the
+    /// close finishes (its pose keeps drawing the clipped surface inert).
+    pub fn close_popup(&mut self, key: &str) {
+        self.ops.push(Op::CloseLocalMorph { key: key.to_string() });
     }
 
     /// Retargets this widget's open overlay to `size`, centered on the unchanged tile.

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use rune::el::El;
 use rune::{Key, KeyEvent, PointerEvent, TextEdit};
 use serde_json::{json, Value};
-use unidtk_shell::widget::{Act, Init, LocalTime, View, Widget, WidgetType};
+use unidtk_shell::widget::{Act, Init, LocalTime, Placement, View, Widget, WidgetType};
 
 use model::{
     join_child, next_free_name, normalize_input_path, parent_path, sort_items, tab_title,
@@ -67,6 +67,8 @@ pub struct Explorer {
     pub(crate) sidebar_offset: Rc<Cell<(f32, f32)>>,
     pub(crate) preview_offset: Rc<Cell<(f32, f32)>>,
     pub(crate) last_viewport: Cell<(f32, f32)>,
+    pub(crate) last_canvas: Cell<(f32, f32)>,
+    pub(crate) last_radius: Cell<f32>,
     is_open: bool,
     bootstrapped: bool,
     search_due: Option<Instant>,
@@ -84,6 +86,8 @@ impl Default for Explorer {
             sidebar_offset: Rc::new(Cell::new((0.0, 0.0))),
             preview_offset: Rc::new(Cell::new((0.0, 0.0))),
             last_viewport: Cell::new((720.0, 520.0)),
+            last_canvas: Cell::new((1280.0, 720.0)),
+            last_radius: Cell::new(14.0),
             is_open: false,
             bootstrapped: false,
             search_due: None,
@@ -124,6 +128,7 @@ impl Explorer {
 
     fn clear_transient(&mut self) {
         let mut m = self.model.borrow_mut();
+        m.context_menu_closing = None;
         m.context_menu = None;
         m.renaming_path = None;
         m.editing_address = false;
@@ -260,7 +265,7 @@ impl Explorer {
             m.selected.clear();
             m.focus_path = None;
             m.anchor_path = None;
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.renaming_path = None;
             m.editing_address = false;
             m.bump();
@@ -284,7 +289,7 @@ impl Explorer {
             m.selected.clear();
             m.focus_path = None;
             m.anchor_path = None;
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.renaming_path = None;
             m.editing_address = false;
             m.search_active = false;
@@ -318,7 +323,7 @@ impl Explorer {
             }
             m.selected.clear();
             m.focus_path = None;
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.renaming_path = None;
             m.bump();
         }
@@ -345,7 +350,7 @@ impl Explorer {
             m.selected.clear();
             m.focus_path = None;
             m.anchor_path = None;
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.renaming_path = None;
             m.editing_address = false;
             m.search_active = false;
@@ -372,7 +377,7 @@ impl Explorer {
                 tab.error = None;
                 m.selected.clear();
                 m.focus_path = None;
-                m.context_menu = None;
+                if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
                 m.bump();
                 true
             } else {
@@ -399,7 +404,7 @@ impl Explorer {
                 tab.error = None;
                 m.selected.clear();
                 m.focus_path = None;
-                m.context_menu = None;
+                if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
                 m.bump();
                 true
             } else {
@@ -722,7 +727,7 @@ impl Explorer {
 
         let single_selected = {
             let mut m = self.model.borrow_mut();
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.last_click = Some((path.to_string(), now));
             if shift {
                 let items: Vec<String> = m.tab().items.iter().map(|i| i.path.clone()).collect();
@@ -788,7 +793,7 @@ impl Explorer {
         let cur = {
             let mut m = self.model.borrow_mut();
             m.editing_address = true;
-            m.context_menu = None;
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             let p = m.tab().path.clone();
             m.bump();
             if p == MY_PC { String::new() } else { p }
@@ -929,28 +934,51 @@ impl Explorer {
     }
 
     pub(crate) fn open_context_menu(&mut self, target: Option<String>, pt: PointerEvent, act: &mut Act<'_>) {
-        let mut m = self.model.borrow_mut();
-        if let Some(ref p) = target {
-            if !m.selected.contains(p) {
-                m.selected.clear();
-                m.selected.insert(p.clone());
-                m.focus_path = Some(p.clone());
-                m.anchor_path = Some(p.clone());
+        let menu_w = 232.0_f32;
+        let (count, x, y) = {
+            let mut m = self.model.borrow_mut();
+            if let Some(ref p) = target {
+                if !m.selected.contains(p) {
+                    m.selected.clear();
+                    m.selected.insert(p.clone());
+                    m.focus_path = Some(p.clone());
+                    m.anchor_path = Some(p.clone());
+                }
             }
-        }
-        m.context_menu = Some(ContextMenu {
-            x: pt.window_x,
-            y: pt.window_y,
-            target_path: target,
-        });
-        m.bump();
+            let in_folder = m.tab().path != MY_PC;
+            let count = if target.is_some() {
+                8
+            } else if in_folder {
+                5
+            } else {
+                2
+            };
+            let menu_h = 10.0 + count as f32 * 32.0;
+            let (cw, ch) = self.last_canvas.get();
+            let x = pt.window_x.clamp(8.0, (cw - menu_w - 8.0).max(8.0));
+            let y = pt.window_y.clamp(8.0, (ch - menu_h - 8.0).max(8.0));
+            m.context_menu_closing = None;
+            m.context_menu = Some(ContextMenu { x, y, target_path: target });
+            m.bump();
+            (count, x, y)
+        };
+        let menu_h = 10.0 + count as f32 * 32.0;
+        let target_frame = Placement { x, y, w: menu_w, h: menu_h };
+        let origin = Placement { x: pt.window_x - 10.0, y: pt.window_y - 10.0, w: 20.0, h: 20.0 };
+        let origin = unidtk_shell::surface::project_origin(origin, target_frame);
+        act.open_popup("explorer-context-menu", target_frame, origin, 10.0, self.last_radius.get());
         act.redraw();
     }
 
     pub(crate) fn run_context_action(&mut self, action: CtxAction, act: &mut Act<'_>) {
         let target = {
             let mut m = self.model.borrow_mut();
-            let t = m.context_menu.take().and_then(|c| c.target_path);
+            let menu = m.context_menu.take();
+            let t = menu.as_ref().and_then(|c| c.target_path.clone());
+            if let Some(menu) = menu {
+                m.context_menu_closing = Some(menu);
+                act.close_popup("explorer-context-menu");
+            }
             m.bump();
             t
         };
@@ -1383,9 +1411,12 @@ impl Widget for Explorer {
     }
 
     fn outside(&mut self, act: &mut Act<'_>) -> bool {
-        let mut m = self.model.borrow_mut();
-        if m.context_menu.take().is_some() {
+        if self.model.borrow().context_menu.is_some() {
+            let mut m = self.model.borrow_mut();
+            if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); }
             m.bump();
+            drop(m);
+            act.close_popup("explorer-context-menu");
             act.redraw();
             return true;
         }
@@ -1395,8 +1426,11 @@ impl Widget for Explorer {
     fn escape(&mut self, act: &mut Act<'_>) -> bool {
         {
             let mut m = self.model.borrow_mut();
-            if m.context_menu.take().is_some() {
+            if m.context_menu.is_some() {
+                if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); }
                 m.bump();
+                drop(m);
+                act.close_popup("explorer-context-menu");
                 act.redraw();
                 return true;
             }

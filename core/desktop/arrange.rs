@@ -42,6 +42,8 @@ pub struct Arrange {
     pub folder_name: rune::TextEdit,
     pub folder_icon: &'static str,
     pub add_popover: bool,
+    /// The "+ Виджет" popover's canonical morph, drawn while open or folding.
+    pub popover_morph: Option<crate::surface::Morph>,
     /// A card is being dragged: the island steps aside.
     pub dragging: bool,
     /// The card being dragged (`.widget-card.dragging`).
@@ -62,6 +64,7 @@ impl Arrange {
             folder_name: rune::TextEdit::new("").max_chars(40),
             folder_icon: "folder",
             add_popover: false,
+            popover_morph: None,
             dragging: false,
             dragged: None,
             grab: None,
@@ -241,11 +244,12 @@ pub fn grid(look: &crate::controls::Look, area: Placement) -> El {
 
 /// `.arrange-bar`: 188 px wide, 12 px from the right (or left) edge, its bottom 133 px below
 /// the middle so the folder form grows upward; it slides 24 px in on `expoOut`.
-pub fn bar_frame(look: &crate::controls::Look, theme: &crate::theme::Theme, canvas: (f32, f32), side_right: bool, dragging: bool, children: Vec<El>) -> El {
+pub fn bar_frame(look: &crate::controls::Look, theme: &crate::theme::Theme, canvas: (f32, f32), side_right: bool, dragging: bool, children: Vec<El>, rect: &rune::Live<[f32; 4]>) -> El {
     let motion = theme.motion();
     let bar = col().key("hit:arrange-bar").label("Расстановка виджетов").on_press(|_: &mut crate::Host| {})
         .w(188.0).padding(14.0).gap(8.0).radius(16.0)
-        .fill(look.surface.alpha(0.96)).border(1.0, look.elev.alpha(0.14)).border_layout();
+        .fill(look.surface.alpha(0.96)).border(1.0, look.elev.alpha(0.14)).border_layout()
+        .drawn_rect_into(rect);
     // `box-shadow: var(--theme-surface-shadow)`, as the menu panel wears it.
     let mut bar = crate::menu::surface_shadow(bar, theme, look)
         .opacity(if dragging { 0.3 } else { 1.0 })

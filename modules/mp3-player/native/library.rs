@@ -8,7 +8,8 @@ use rune::{BlurCause, Color, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle};
 use serde_json::{json, Value};
 use unidtk_shell::controls::{glyph, readable_on, text_field};
 use unidtk_shell::motion::{Token, STANDARD};
-use unidtk_shell::widget::{Act, Theme, View};
+use unidtk_shell::surface::{Clip, Pose as MorphPose};
+use unidtk_shell::widget::{Act, Placement, Theme, View};
 
 use crate::logic::playlist_name;
 use crate::sync_queue::{self, EmptyPlaylist, Queue};
@@ -55,6 +56,8 @@ pub struct LibraryState {
     queue_needs_library_refresh: bool,
     pub(crate) play_generation: u64,
     pub context_menu: Option<ContextMenu>,
+    /// Snapshot drawn while the context menu folds back into its tile/point.
+    pub context_menu_closing: Option<ContextMenu>,
     pub rename: Option<InlineRename>,
     pub rename_edit: TextEdit,
 }
@@ -74,6 +77,7 @@ impl Default for LibraryState {
             queue_needs_library_refresh: false,
             play_generation: 0,
             context_menu: None,
+            context_menu_closing: None,
             rename: None,
             rename_edit: TextEdit::new(""),
         }
@@ -81,9 +85,21 @@ impl Default for LibraryState {
 }
 
 impl LibraryState {
+    /// Starts folding the playlist context menu into its origin while keeping its snapshot
+    /// until the morph finishes.
+    pub fn dismiss_context_menu(&mut self, act: &mut Act<'_>) {
+        if let Some(menu) = self.context_menu.take() {
+            self.context_menu_closing = Some(menu);
+            act.close_popup("mp3-context-menu");
+        } else {
+            self.context_menu_closing = None;
+        }
+    }
+
     pub fn open(&mut self, act: &mut Act<'_>) {
         self.add_view = false;
         self.context_menu = None;
+        self.context_menu_closing = None;
         self.rename = None;
         self.loading_playlist_id = None;
         self.scroll_y = 0.0;
@@ -128,6 +144,7 @@ impl LibraryState {
     pub fn reset_on_closed(&mut self, act: &mut Act<'_>) {
         self.generation = self.generation.wrapping_add(1);
         self.context_menu = None;
+        self.context_menu_closing = None;
         self.rename = None;
         self.add_view = false;
         self.loading_playlist_id = None;
@@ -142,7 +159,8 @@ impl LibraryState {
     }
 
     pub fn open_add_view(&mut self, widget_id: &str, act: &mut Act<'_>) {
-        self.context_menu = None;
+        self.dismiss_context_menu(act);
+        self.context_menu_closing = None;
         self.rename = None;
         self.add_view = true;
         self.loading_playlist_id = None;
@@ -257,7 +275,7 @@ impl LibraryState {
     }
 
     pub fn start_rename(&mut self, widget_id: &str, playlist_id: String, display_name: String, act: &mut Act<'_>) {
-        self.context_menu = None;
+        self.dismiss_context_menu(act);
         let len = display_name.len();
         let mut edit = TextEdit::new(display_name.clone());
         edit.set_selection(0, len);
@@ -294,6 +312,8 @@ impl LibraryState {
         let Some(menu) = self.context_menu.take() else {
             return;
         };
+        self.context_menu_closing = Some(menu.clone());
+        act.close_popup("mp3-context-menu");
         let display = menu.display_name.clone();
         act.call("delete_playlist", json!({ "playlistId": menu.playlist_id }), move |player: &mut Player, result, act| {
             match result {
@@ -465,7 +485,8 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
 
     // Clicking empty space inside the popup dismisses the playlist context menu if open.
     shell = shell.on_press_tx(v.on::<Player>(|p, act| {
-        if p.library.context_menu.take().is_some() {
+        if p.library.context_menu.is_some() {
+            p.library.dismiss_context_menu(act);
             act.redraw();
         }
     }));
@@ -491,6 +512,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
 
 fn grid_view(player: &Player, v: &View<'_>) -> El {
     let theme = v.theme;
+    let canvas = v.canvas;
     let jelly = theme.is_light_surface();
     let body_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
 
@@ -670,6 +692,14 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
                 }))
                 .on_secondary_press_local(v.on_secondary::<Player>(move |p, pt, act| {
                     p.library.finish_rename(false, act);
+                    let menu_w = 220.0_f32;
+                    let menu_h = 128.0_f32;
+                    let x = pt.window_x.clamp(6.0, (canvas.0 - menu_w - 6.0).max(6.0));
+                    let y = pt.window_y.clamp(6.0, (canvas.1 - menu_h - 6.0).max(6.0));
+                    let target = Placement { x, y, w: menu_w, h: menu_h };
+                    let origin = Placement { x: pt.window_x - 10.0, y: pt.window_y - 10.0, w: 20.0, h: 20.0 };
+                    let origin = unidtk_shell::surface::project_origin(origin, target);
+                    p.library.context_menu_closing = None;
                     p.library.context_menu = Some(ContextMenu {
                         playlist_id: ctx_pid.clone(),
                         display_name: ctx_name.clone(),
@@ -677,6 +707,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
                         at: (pt.window_x, pt.window_y),
                         confirm_delete: false,
                     });
+                    act.open_popup("mp3-context-menu", target, origin, 10.0, 14.0);
                     act.redraw();
                 }));
         }
@@ -802,13 +833,32 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
 /// Unclipped floating playlist right-click context menu (`Widget::overlay_popup`) drawn in
 /// canvas coordinates above the active overlay. Carries a `hit:` key for `SetWindowRgn`.
 pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
-    let menu = player.library.context_menu.as_ref()?;
+    if player.library.context_menu.is_none() && !v.morph_alive("mp3-context-menu") {
+        return None;
+    }
+    let menu = player
+        .library
+        .context_menu
+        .as_ref()
+        .or(player.library.context_menu_closing.as_ref())?;
     let theme = v.theme;
     let jelly = theme.is_light_surface();
     let menu_w = 220.0_f32;
     let menu_h = 128.0_f32;
     let x = menu.at.0.clamp(6.0, (v.canvas.0 - menu_w - 6.0).max(6.0));
     let y = menu.at.1.clamp(6.0, (v.canvas.1 - menu_h - 6.0).max(6.0));
+    let target = Placement { x, y, w: menu_w, h: menu_h };
+    let (frame, pose) = v.morph("mp3-context-menu").unwrap_or((
+        target,
+        MorphPose {
+            clip: Clip { insets: [0.0; 4], radius: 14.0 },
+            progress: 1.0,
+            opacity: 1.0,
+            wash: 0.0,
+            done: true,
+            open: true,
+        },
+    ));
 
     let label_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
     let dim_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
@@ -820,14 +870,13 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
     let border = if jelly { Color::WHITE.alpha(0.85) } else { theme.bg_elevated.alpha(0.14) };
 
     let mut box_el = col()
-        .key(format!("hit:mp3-ctx-menu:{}", v.id))
-        .absolute(x, y)
-        .w(menu_w)
+        .key(format!("mp3-ctx-menu-content:{}", v.id))
+        .w(frame.w)
+        .h(frame.h)
         .padding(6.0)
         .radius(14.0)
         .fill(bg)
         .border(1.0, border)
-        .shadow(16.0, 40.0, Color::BLACK.alpha(0.6))
         .on_press(|_: &mut unidtk_shell::Host| {});
 
     if menu.confirm_delete {
@@ -873,7 +922,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
                     .hover_motion(hover_anim, hover_anim)
                     .child(text("Отмена").font(label_font).color(v.ink.alpha(0.85)).single_line())
                     .on_press_tx(v.on::<Player>(|p, act| {
-                        p.library.context_menu = None;
+                        p.library.dismiss_context_menu(act);
                         act.redraw();
                     })),
             );
@@ -922,7 +971,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
             );
     }
 
-    Some(box_el)
+    Some(unidtk_shell::surface::clip_el(format!("hit:mp3-ctx-menu:{}", v.id), frame, pose, box_el))
 }
 
 #[cfg(test)]

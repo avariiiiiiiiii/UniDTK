@@ -98,6 +98,9 @@ pub struct Host {
     pub(crate) open: Option<String>,
     /// The surfaces open or folding, the last drawn on top.
     pub(crate) morphs: Vec<Morph>,
+    /// Widget-owned inner popups and view transitions (menus, dialogs, pane switches),
+    /// stepped by the same poll loop as the card surfaces.
+    pub(crate) local_morphs: Vec<crate::surface::LocalMorph>,
     /// A morph ran on the last poll: the next one draws its end.
     morphing: bool,
     pub(crate) motion: crate::motion::Motion,
@@ -128,6 +131,13 @@ pub struct Host {
     pub(crate) nest_mark: Option<(String, bool)>,
     /// What a text field of a dismissed widget or settings pane edits.
     pub(crate) scratch: TextEdit,
+    /// Drawn rectangles of the arrange island and its "+ Виджет" button, for popup origins.
+    pub(crate) arrange_bar_rect: rune::Live<[f32; 4]>,
+    pub(crate) arrange_add_rect: rune::Live<[f32; 4]>,
+    /// The clicked shortcut's rectangle and radius for the next Explorer open (Win+E has none).
+    pub(crate) pending_explorer_origin: Option<(Placement, f32)>,
+    /// Synthetic widget fixture: no live poll loop runs, so local morphs settle at once.
+    pub(crate) fixture_mode: bool,
     /// The blurred wallpaper a flat card wears under its glass (`wallpaper.rs`), what it was
     /// made from, and whether a worker is making it.
     pub(crate) backdrop: Pixels,
@@ -182,6 +192,7 @@ impl Host {
             synced: None,
             open: None,
             morphs: Vec::new(),
+            local_morphs: Vec::new(),
             morphing: false,
             motion,
             menu: Menu::default(),
@@ -201,6 +212,10 @@ impl Host {
             shortcut_drag: None,
             nest_mark: None,
             scratch: TextEdit::new(""),
+            arrange_bar_rect: rune::Live::new([0.0; 4]),
+            arrange_add_rect: rune::Live::new([0.0; 4]),
+            pending_explorer_origin: None,
+            fixture_mode: false,
             backdrop: Pixels::new(),
             backdrop_for: None,
             backdrop_making: false,
@@ -383,6 +398,7 @@ impl Host {
             desk.card(&m.id).is_some()
                 || widgets.get(&m.id).is_some_and(|slot| slot.ty.overlay_only)
         });
+        self.local_morphs.retain(|m| widgets.contains_key(&m.owner));
         if let Some(session) = self.arrange.as_mut() {
             session.drafts.retain(|id, _| desk.card(id).is_some());
         }
@@ -486,6 +502,89 @@ impl Host {
         let frame_box = Placement { x: 0.0, y: 0.0, w: frame.w, h: frame.h };
         let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
         Some(self.view_of(id, theme, tint, ink, frame_box, tile_in_box, None, &[]))
+    }
+
+    /// A widget's local morph (`Act::open_popup` / `Act::open_transition`), while it exists.
+    pub(crate) fn local_morph(&self, owner: &str, key: &str) -> Option<&crate::surface::LocalMorph> {
+        self.local_morphs.iter().find(|m| m.owner == owner && m.key == key)
+    }
+
+    /// Drops every inner popup/transition of `owner` at once (its surface is closing or gone).
+    pub(crate) fn clear_local_morphs(&mut self, owner: &str) {
+        self.local_morphs.retain(|m| m.owner != owner);
+    }
+
+    /// Opens, reopens or retargets a widget-owned local morph.
+    fn open_local_morph(&mut self, owner: &str, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, view: bool, tx: &mut Tx) {
+        let finite = [target.x, target.y, target.w, target.h, origin.x, origin.y, origin.w, origin.h, origin_radius, target_radius]
+            .into_iter().all(f32::is_finite);
+        if !finite || target.w <= 0.0 || target.h <= 0.0 || origin.w <= 0.0 || origin.h <= 0.0 || !self.widgets.contains_key(owner) {
+            return;
+        }
+        let now = Instant::now();
+        let motion = if self.fixture_mode {
+            crate::motion::Motion { scale: 0.0, ..self.motion }
+        } else {
+            self.motion
+        };
+        let target_radius = target_radius.max(0.0);
+        let origin_radius = origin_radius.max(0.0);
+        if let Some(existing) = self.local_morphs.iter_mut().find(|m| m.owner == owner && m.key == key) {
+            let same_kind = existing.morph.fades() == !view;
+            if same_kind {
+                let same_geom = existing.morph.frame == target && existing.morph.tile == origin
+                    && (existing.morph.origin_radius - origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0)).abs() < 0.01
+                    && (existing.morph.target_radius - target_radius.min(target.w.min(target.h) / 2.0).max(0.0)).abs() < 0.01;
+                if same_geom {
+                    if !existing.morph.is_open() {
+                        existing.morph.reopen(now);
+                        tx.instant();
+                        crate::surface::keep_frames(tx);
+                    }
+                    return;
+                }
+                // A finished view transition starts over from the newly clicked origin;
+                // one still running turns from its live clip (reversal). A popup whose
+                // content grew after async data retargets from its current visible box.
+                let pose = existing.morph.pose(now);
+                if view && pose.open && pose.done {
+                    existing.morph = Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now);
+                } else {
+                    existing.morph.retarget(&motion, target, origin, origin_radius, target_radius, now);
+                    if !existing.morph.is_open() {
+                        existing.morph.reopen(now);
+                    }
+                }
+                tx.instant();
+                crate::surface::keep_frames(tx);
+                return;
+            }
+            // A popup replaced by a transition (or the reverse) starts fresh from the origin.
+            existing.morph = if view {
+                Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now)
+            } else {
+                Morph::open_popup(key, &motion, target, origin, origin_radius, target_radius, now)
+            };
+            tx.instant();
+            crate::surface::keep_frames(tx);
+            return;
+        }
+        let morph = if view {
+            Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now)
+        } else {
+            Morph::open_popup(key, &motion, target, origin, origin_radius, target_radius, now)
+        };
+        self.local_morphs.push(crate::surface::LocalMorph { owner: owner.to_string(), key: key.to_string(), morph });
+        tx.instant();
+        crate::surface::keep_frames(tx);
+    }
+
+    fn close_local_morph(&mut self, owner: &str, key: &str, tx: &mut Tx) {
+        let Some(local) = self.local_morphs.iter_mut().find(|m| m.owner == owner && m.key == key) else { return; };
+        if !local.morph.is_open() { return; }
+        local.morph.close(Instant::now());
+        tx.instant();
+        crate::surface::keep_frames(tx);
     }
 
     /// Read-only access to a mounted widget by `id`, for `virtual_rows` closures that need
@@ -689,24 +788,30 @@ impl Host {
             return;
         }
         let frame = Self::canvas_overlay_frame(size, self.canvas);
-        // Subtle center origin so the canonical clip-morph expands cleanly from center.
-        let origin = Placement {
-            x: frame.x + frame.w * 0.2,
-            y: frame.y + frame.h * 0.2,
-            w: (frame.w * 0.6).max(64.0),
-            h: (frame.h * 0.6).max(64.0),
+        // The clicked shortcut's rectangle when launched from the desk; otherwise a centered
+        // origin so the canonical clip-morph expands cleanly from the middle.
+        let (origin, radius) = if let Some((origin, radius)) = if id == "explorer" { self.pending_explorer_origin.take() } else { None } {
+            (origin, radius)
+        } else {
+            let origin = Placement {
+                x: frame.x + frame.w * 0.2,
+                y: frame.y + frame.h * 0.2,
+                w: (frame.w * 0.6).max(64.0),
+                h: (frame.h * 0.6).max(64.0),
+            };
+            (origin, self.theme().radius_card)
         };
-        let radius = self.theme().radius_card;
         self.open_overlay_with_frame(id, frame, origin, radius, tx);
     }
 
     fn open_overlay_with_frame(&mut self, id: &str, frame: Placement, origin: Placement, radius: f32, tx: &mut Tx) {
-        self.folder_menu = None;
+        desk_cards::close_folder_menu(self, tx);
         desk_cards::finish_rename(self, true);
         let now = Instant::now();
         if let Some(other) = self.open.take() {
             if other != id {
                 if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
+                self.clear_local_morphs(&other);
             }
         }
         let theme = self.theme();
@@ -753,13 +858,14 @@ impl Host {
     /// tile (`r[motion.widget-integrity]`, `r[motion.clip-morph]`).
     pub(crate) fn open_card(&mut self, id: &str, tx: &mut Tx) {
         let Some((tile, frame)) = self.tile_and_frame(id) else { return };
-        self.folder_menu = None;
+        desk_cards::close_folder_menu(self, tx);
         desk_cards::finish_rename(self, true);
         let now = Instant::now();
         if let Some(other) = self.open.take() {
             if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) {
                 morph.close(now);
             }
+            self.clear_local_morphs(&other);
         }
         let theme = self.theme();
         let strip = self.desk().and_then(|d| d.card(id).map(|c| c.strip)).unwrap_or(false);
@@ -788,11 +894,12 @@ impl Host {
     pub(crate) fn close_card(&mut self, tx: &mut Tx) {
         let Some(id) = self.open.take() else { return };
         self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
-        self.folder_menu = None;
+        desk_cards::close_folder_menu(self, tx);
         desk_cards::finish_rename(self, true);
         if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == id) {
             morph.close(Instant::now());
         }
+        self.clear_local_morphs(&id);
         tx.instant();
         crate::surface::keep_frames(tx);
         self.update_visibility(tx);
@@ -868,8 +975,14 @@ impl Host {
             crate::menu_look::finish_rename(self, true, tx);
             return;
         }
+        if self.arrange.as_ref().is_some_and(|a| a.add_popover) {
+            close_add_popover(self);
+            tx.instant();
+            crate::surface::keep_frames(tx);
+            return;
+        }
         if self.folder_menu.is_some() {
-            self.folder_menu = None;
+            desk_cards::close_folder_menu(self, tx);
             return;
         }
         if self.rename.is_some() {
@@ -1156,6 +1269,10 @@ impl Host {
                 }
                 Op::OpenOverlay { origin, radius, size } => self.open_overlay(id, origin, radius, size, tx),
                 Op::OpenCanvasOverlay { size } => self.open_canvas_overlay(id, size, tx),
+                Op::OpenLocalMorph { key, target, origin, origin_radius, target_radius, view } => {
+                    self.open_local_morph(id, &key, target, origin, origin_radius, target_radius, view, tx);
+                }
+                Op::CloseLocalMorph { key } => self.close_local_morph(id, &key, tx),
                 Op::ResizeOverlay { size } => self.resize_overlay(id, size, tx),
                 Op::Close => {
                     if self.open.as_deref() == Some(id) {
@@ -1169,6 +1286,9 @@ impl Host {
                 }
                 Op::Redraw => {}
             }
+        }
+        if id == "explorer" {
+            self.pending_explorer_origin = None;
         }
     }
 
@@ -1914,6 +2034,9 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
         root = root.child(bar);
     }
     let canvas = state.canvas;
+    if let Some(popover) = arrange_add_popover(state, &theme) {
+        root = root.child(popover);
+    }
     if let Some(panel) = menu::panel(state, &theme, canvas) {
         root = root.child(panel);
     }
@@ -1986,25 +2109,85 @@ fn arrange_bar(state: &Host, theme: &Theme) -> Option<El> {
             a.folder_form = !a.folder_form;
         }
     }));
-    let mut add = col().child(controls::button(&look, "hit:arrange-add".into(), "+ Виджет", ButtonKind::Normal, |state: &mut Host, _tx: &mut Tx| {
-        if let Some(a) = state.arrange.as_mut() {
-            a.add_popover = !a.add_popover;
-        }
-    }));
-    if session.add_popover {
-        add = add.child(add_popover(state, &look, session.side_right));
-    }
-    children.push(add);
+    let add_button = controls::button(&look, "hit:arrange-add".into(), "+ Виджет", ButtonKind::Normal, |state: &mut Host, tx: &mut Tx| {
+        toggle_add_popover(state, tx);
+    }).drawn_rect_into(&state.arrange_add_rect);
+    children.push(col().child(add_button));
     children.push(controls::button(&look, "hit:arrange-cancel".into(), "Отменить", ButtonKind::Normal, |state: &mut Host, tx: &mut Tx| state.finish_arrange(false, tx)));
     children.push(controls::button(&look, "hit:arrange-done".into(), "Готово", ButtonKind::Primary, |state: &mut Host, tx: &mut Tx| state.finish_arrange(true, tx)));
-    Some(arrange::bar_frame(&look, theme, state.canvas, session.side_right, session.dragging, children))
+    Some(arrange::bar_frame(&look, theme, state.canvas, session.side_right, session.dragging, children, &state.arrange_bar_rect))
 }
 
-/// `.widget-add-popover`: beside the island, on the side facing the desk, 250 px wide,
-/// centred on the island (`top: 50%` of the bar, `translate(.., -50%)`) and 11 px off its
-/// border (`calc(100% + 12px)` from the padding box); it fades in and out 8 px on the hover
-/// token, at most 420 px tall and 144 px short of the window.
-fn add_popover(state: &Host, look: &Look, side_right: bool) -> El {
+/// Where the "+ Виджет" popover lands: beside the island, on the side facing the desk,
+/// 250 px wide, centred on the island and 11 px off its border, at most 420 px tall and
+/// 144 px short of the window (`.widget-add-popover`).
+fn add_popover_frame(canvas: (f32, f32), bar: [f32; 4], side_right: bool) -> Placement {
+    let count = crate::catalog::desk_modules().count() as f32;
+    let natural_h = 16.0 + count * 48.0 + (count - 1.0).max(0.0) * 4.0;
+    let max_h = 420.0f32.min(canvas.1 - 144.0).max(120.0);
+    let h = natural_h.min(max_h);
+    let w = 250.0;
+    let bar = if bar[2] > 1.0 && bar[3] > 1.0 {
+        bar
+    } else {
+        let x = if side_right { canvas.0 - 12.0 - 188.0 } else { 12.0 };
+        [x, canvas.1 / 2.0 - 133.0, 188.0, 240.0]
+    };
+    let x = if side_right { bar[0] - 11.0 - w } else { bar[0] + bar[2] + 11.0 };
+    let x = x.clamp(12.0, (canvas.0 - w - 12.0).max(12.0));
+    let y = (bar[1] + (bar[3] - h) / 2.0).clamp(12.0, (canvas.1 - h - 12.0).max(12.0));
+    Placement { x, y, w, h }
+}
+
+fn toggle_add_popover(state: &mut Host, tx: &mut Tx) {
+    let now = Instant::now();
+    let origin = {
+        let r = state.arrange_add_rect.get();
+        if r[2] > 1.0 && r[3] > 1.0 {
+            Placement { x: r[0], y: r[1], w: r[2], h: r[3] }
+        } else {
+            Placement { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+        }
+    };
+    let canvas = state.canvas;
+    let motion = state.motion;
+    let bar = state.arrange_bar_rect.get();
+    let Some(session) = state.arrange.as_mut() else { return; };
+    let was_open = session.add_popover;
+    if was_open {
+        session.add_popover = false;
+        if let Some(morph) = session.popover_morph.as_mut() {
+            morph.close(now);
+        } else {
+            session.popover_morph = None;
+        }
+    } else {
+        let frame = add_popover_frame(canvas, bar, session.side_right);
+        let origin = crate::surface::project_origin(origin, frame);
+        let morph = match session.popover_morph.take() {
+            Some(mut morph) => {
+                // Same popover folding back turns round from where it is.
+                morph.retarget(&motion, frame, origin, 9.0, 12.0, now);
+                if !morph.is_open() { morph.reopen(now); }
+                morph
+            }
+            None => Morph::open_popup("arrange-add-popover", &motion, frame, origin, 9.0, 12.0, now),
+        };
+        session.add_popover = true;
+        session.popover_morph = Some(morph);
+    }
+    tx.instant();
+    crate::surface::keep_frames(tx);
+}
+
+/// The "+ Виджет" popover drawn through its canonical morph, or while it folds back.
+fn arrange_add_popover(state: &Host, theme: &Theme) -> Option<El> {
+    let session = state.arrange.as_ref()?;
+    let morph = session.popover_morph.as_ref()?;
+    if !session.add_popover && morph.pose(Instant::now()).done { return None; }
+    let look = Look::panel(theme);
+    let frame = morph.frame;
+    let pose = morph.pose(Instant::now());
     let layout = state.layout.as_ref();
     let mut list = col().gap(4.0);
     for module in crate::catalog::desk_modules() {
@@ -2023,27 +2206,26 @@ fn add_popover(state: &Host, look: &Look, side_right: bool) -> El {
             );
         if !disabled {
             option = option.on_press_tx(move |state: &mut Host, tx: &mut Tx| {
-                if let Some(a) = state.arrange.as_mut() {
-                    a.add_popover = false;
-                }
+                close_add_popover(state);
+                crate::surface::keep_frames(tx);
                 state.add_widget(&id, tx);
             });
         }
         list = list.child(option);
     }
-    use crate::motion::{Token, STANDARD};
-    let side = if side_right { rune::Side::Left } else { rune::Side::Right };
-    col().key("hit:add-popover").on_press(|_: &mut Host| {}).anchored("hit:arrange-bar", side, rune::Align::Center, 11.0)
-        .w(250.0).max_h(420.0f32.min(state.canvas.1 - 144.0)).padding(8.0).radius(12.0)
-        .fill(look.surface.alpha(0.94)).border(1.0, look.elev.alpha(0.12)).border_layout().shadow(18.0, 60.0, Color::BLACK.alpha(0.45))
-        .transition(state.motion.presence(
-            rune::Transition::offset(if side_right { 8.0 } else { -8.0 }, 0.0).combined(rune::Transition::opacity()),
-            Token::Hover,
-            STANDARD,
-            Some(STANDARD),
-        ))
+    let content = col().w(frame.w).h(frame.h).padding(8.0).radius(12.0)
+        .fill(look.surface.alpha(0.94)).border(1.0, look.elev.alpha(0.12)).border_layout()
         .scroll(rune::ScrollSpec { stick_bottom: false })
-        .child(list)
+        .child(list);
+    Some(crate::surface::clip_el("hit:add-popover", frame, pose, content).on_press(|_: &mut Host| {}))
+}
+
+fn close_add_popover(state: &mut Host) {
+    let now = Instant::now();
+    if let Some(session) = state.arrange.as_mut() {
+        session.add_popover = false;
+        if let Some(morph) = session.popover_morph.as_mut() { morph.close(now); }
+    }
 }
 
 fn row_el(key: String) -> El {
@@ -2095,7 +2277,8 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
         }
         return false;
     }
-    if state.folder_menu.take().is_some() {
+    if state.folder_menu.is_some() {
+        desk_cards::close_folder_menu(state, tx);
         return true;
     }
     if state.rename.is_some() {
@@ -2113,6 +2296,12 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
         }
     }
     if menu::escape(state, tx) {
+        return true;
+    }
+    if state.arrange.as_ref().is_some_and(|a| a.add_popover || a.popover_morph.as_ref().is_some_and(|m| !m.pose(Instant::now()).done)) {
+        close_add_popover(state);
+        tx.instant();
+        crate::surface::keep_frames(tx);
         return true;
     }
     if state.arrange.is_some() {
@@ -2253,20 +2442,49 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     // The morphs: one frame after another while any runs, the closed ones dropped at their end.
     // The menu panel, its sheet, and its floating dropdowns/context menus all share this loop.
     let (menu_running, menu_dropped) = menu::frame_due(state, instant);
-    let running = menu_running || state.morphs.iter().any(|m| !m.pose(instant).done);
+    let mut arrange_running = false;
+    let mut arrange_dropped = false;
+    if let Some(session) = state.arrange.as_mut() {
+        if let Some(morph) = session.popover_morph.as_ref() {
+            let pose = morph.pose(instant);
+            if pose.done && !morph.is_open() && !session.add_popover {
+                session.popover_morph = None;
+                arrange_dropped = true;
+            } else if !pose.done {
+                arrange_running = true;
+            }
+        }
+    }
+    let mut folder_running = false;
+    let mut folder_dropped = false;
+    if let Some(menu) = state.folder_menu.as_ref() {
+        let pose = menu.morph.pose(instant);
+        if pose.done && !menu.morph.is_open() {
+            state.folder_menu = None;
+            folder_dropped = true;
+        } else if !pose.done {
+            folder_running = true;
+        }
+    }
+    let local_running = state.local_morphs.iter().any(|m| !m.morph.pose(instant).done);
+    let local_before = state.local_morphs.len();
+    state.local_morphs.retain(|m| m.morph.is_open() || !m.morph.pose(instant).done);
+    let local_dropped = state.local_morphs.len() != local_before;
+    let running = menu_running || arrange_running || folder_running || local_running || state.morphs.iter().any(|m| !m.pose(instant).done);
     let finished_overlays: Vec<String> = state.morphs.iter()
         .filter(|m| m.is_overlay() && !m.is_open() && m.pose(instant).done)
         .map(|m| m.id.clone()).collect();
     let before = state.morphs.len();
     state.morphs.retain(|m| m.is_open() || !m.pose(instant).done);
     for id in finished_overlays {
+        state.clear_local_morphs(&id);
         changed |= state.with_dyn(&id, tx, |widget, act| widget.overlay_closed(act));
     }
     if running {
         tx.instant();
         next = tx.clock();
         changed = true;
-    } else if state.morphing || menu_dropped || state.morphs.len() != before {
+    } else if state.morphing || menu_dropped || arrange_dropped || folder_dropped || local_dropped || state.morphs.len() != before {
         // The last frame: a closed surface leaves the tree or settles back on its tile.
         tx.instant();
         changed = true;
@@ -2404,6 +2622,34 @@ mod redraw_tests {
         assert!(!host.deliver_event("nobody-listens", &serde_json::json!({}), false, &mut tx));
         host.widgets.insert("drawn".into(), Slot { gen: 2, ty: &PROBE, widget: Box::new(Probe { redraws: true }), visible: true, due: None });
         assert!(host.deliver_event("probe-event", &serde_json::json!({}), false, &mut tx));
+    }
+
+    #[test]
+    fn widget_local_morphs_open_close_and_reverse_through_the_host() {
+        let mut host = Host::new(crate::inspector::Inspector::new().unwrap(), Some(crate::desk::Layout::empty()), (800.0, 600.0), 1.0, Default::default(), TYPES);
+        host.widgets.insert("probe".into(), Slot { gen: 1, ty: &PROBE, widget: Box::new(Probe { redraws: false }), visible: false, due: None });
+        let mut tx = Tx::default();
+        let target = Placement { x: 100.0, y: 40.0, w: 232.0, h: 120.0 };
+        let origin = Placement { x: 300.0, y: 120.0, w: 20.0, h: 20.0 };
+        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, false, &mut tx);
+        let local = host.local_morph("probe", "popup").expect("popup morph exists");
+        assert!(local.morph.is_open() && local.morph.fades() && local.morph.frame == target);
+        host.close_local_morph("probe", "popup", &mut tx);
+        assert!(!host.local_morph("probe", "popup").unwrap().morph.is_open());
+        // A second open while the close runs turns round from the live pose.
+        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, false, &mut tx);
+        assert!(host.local_morph("probe", "popup").unwrap().morph.is_open());
+        // A view transition with a new origin starts fresh after it settled.
+        let main = Placement { x: 257.0, y: 0.0, w: 523.0, h: 620.0 };
+        let first = Placement { x: 257.0, y: 140.0, w: 200.0, h: 58.0 };
+        let second = Placement { x: 257.0, y: 300.0, w: 200.0, h: 58.0 };
+        host.open_local_morph("probe", "pane", main, first, 9.0, 0.0, true, &mut tx);
+        assert!(!host.local_morph("probe", "pane").unwrap().morph.fades());
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        host.open_local_morph("probe", "pane", main, second, 9.0, 0.0, true, &mut tx);
+        let pane = host.local_morph("probe", "pane").unwrap();
+        assert_eq!(pane.morph.tile, second, "a settled transition restarts from the newly clicked origin");
+        assert!(pane.morph.pose(Instant::now()).progress < 1.0);
     }
 
     #[test]

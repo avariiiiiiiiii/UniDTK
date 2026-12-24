@@ -10,6 +10,10 @@ pub(crate) struct MenuState {
     /// after ancestor scale and animation; no Win32 DPI conversion is needed.
     pub(crate) drawn: Live<[f32; 4]>,
     point: Option<(f32, f32)>,
+    /// Last secondary-press point in panel-local points (for popup origins).
+    local_point: Option<(f32, f32)>,
+    /// Window rectangles of clickable elements that open popups or pane transitions.
+    rects: std::collections::HashMap<String, [f32; 4]>,
     fragment: Option<Fragment>,
 }
 
@@ -24,6 +28,8 @@ impl Default for MenuState {
         Self {
             drawn: Live::new([0.0; 4]),
             point: None,
+            local_point: None,
+            rects: std::collections::HashMap::new(),
             fragment: None,
         }
     }
@@ -31,6 +37,12 @@ impl Default for MenuState {
 
 impl MenuState {
     pub(crate) fn capture(&mut self, pt: PointerEvent, tx: &mut Tx, message_id: Option<&str>) {
+        let [dx, dy, dw, dh] = self.drawn.get();
+        self.local_point = if [dx, dy, dw, dh, pt.window_x, pt.window_y].into_iter().all(f32::is_finite) && dw >= 1.0 && dh >= 1.0 {
+            Some(((pt.window_x - dx).clamp(0.0, dw), (pt.window_y - dy).clamp(0.0, dh)))
+        } else {
+            None
+        };
         self.point = relative_point(self.drawn.get(), (pt.window_x, pt.window_y));
         self.fragment = message_id.and_then(|id| {
             let key = format!("telegram-text:{id}");
@@ -75,12 +87,47 @@ impl MenuState {
     }
 
     /// Call when opening a non-pointer menu or switching conversation.
-    /// Keep the live panel rect: wiping it would invalidate the next click
-    /// if the panel hasn't moved in between.
+    /// Keep the live panel rect and tracked element rects: wiping them would invalidate
+    /// the next click if the panel hasn't moved in between.
     pub(crate) fn clear(&mut self) {
         self.point = None;
+        self.local_point = None;
         self.fragment = None;
     }
+
+    /// Remembers where an element was drawn in window points; local coordinates are
+    /// derived against the panel's live drawn rect when a popup opens.
+    pub(crate) fn track(&mut self, key: &str, rect: [f32; 4]) {
+        if rect.into_iter().all(f32::is_finite) && rect[2] > 0.0 && rect[3] > 0.0 {
+            self.rects.insert(key.to_string(), rect);
+        }
+    }
+
+    /// Forgets one tracked element rectangle (its view is not the current trigger).
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.rects.remove(key);
+    }
+
+    /// Local panel coordinates of a tracked element.
+    pub(crate) fn local_rect(&self, key: &str) -> Option<unidtk_shell::widget::Placement> {
+        let r = self.rects.get(key)?;
+        let [dx, dy, dw, dh] = self.drawn.get();
+        if !dw.is_finite() || !dh.is_finite() || dw < 1.0 || dh < 1.0 { return None; }
+        Some(unidtk_shell::widget::Placement { x: r[0] - dx, y: r[1] - dy, w: r[2], h: r[3] })
+    }
+
+    pub(crate) fn local_rect_or(&self, key: &str, fallback: unidtk_shell::widget::Placement) -> unidtk_shell::widget::Placement {
+        self.local_rect(key).unwrap_or(fallback)
+    }
+
+    /// A small rectangle around the last secondary-press point, in panel-local points.
+    pub(crate) fn point_origin(&self, size: f32) -> unidtk_shell::widget::Placement {
+        let (x, y) = self.local_point
+            .or_else(|| self.point.map(|(fx, fy)| (fx * crate::PANEL_W, fy * crate::PANEL_H)))
+            .unwrap_or((crate::PANEL_W - 40.0, 48.0));
+        unidtk_shell::widget::Placement { x: x - size * 0.5, y: y - size * 0.5, w: size, h: size }
+    }
+
 }
 
 impl Fragment {

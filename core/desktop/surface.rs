@@ -19,6 +19,7 @@
 
 use std::time::Instant;
 
+use rune::el::{el, El};
 use rune::Tx;
 
 use crate::desk::Placement;
@@ -31,6 +32,52 @@ use crate::motion::{Motion, Token, EXPO_OUT, STANDARD, SURFACE_EXIT};
 /// in one frame, which is a freeze on the click.
 pub fn keep_frames(tx: &mut Tx) {
     tx.wake_after(std::time::Duration::ZERO);
+}
+
+/// Projects an origin rectangle into a target frame: the origin keeps its size (clamped to
+/// the frame) and is moved to the frame edge nearest to where it really is. Pane transitions
+/// from a sidebar row into the main pane or from a tab into the chat list start as a
+/// full-size patch at that edge instead of collapsing to a zero-width/zero-height sliver.
+pub fn project_origin(origin: Placement, target: Placement) -> Placement {
+    let w = origin.w.clamp(1.0, target.w.max(1.0));
+    let h = origin.h.clamp(1.0, target.h.max(1.0));
+    let x = if origin.x + origin.w <= target.x {
+        target.x
+    } else if origin.x >= target.x + target.w {
+        target.x + target.w - w
+    } else {
+        origin.x.clamp(target.x, (target.x + target.w - w).max(target.x))
+    };
+    let y = if origin.y + origin.h <= target.y {
+        target.y
+    } else if origin.y >= target.y + target.h {
+        target.y + target.h - h
+    } else {
+        origin.y.clamp(target.y, (target.y + target.h - h).max(target.y))
+    };
+    Placement { x, y, w, h }
+}
+
+/// Clips `content` (laid out at `frame`'s full size) into a morph's visible window.
+/// `frame` is in the parent's coordinates; the wrapper sits at the window and translates
+/// the content so its layout does not move or scale while the clip opens or folds. A
+/// closing surface is inert so clicks pass through or stop before its controls.
+pub fn clip_el(key: impl Into<String>, frame: Placement, pose: Pose, content: El) -> El {
+    let window = pose.clip.window(frame);
+    // Morph windows are driven frame by frame by `Morph::pose`; their size must jump with
+    // the pose, never run Rune's layout spring (which would lag or cut the clipped content).
+    let mut out = el()
+        .key(key)
+        .instant_changes()
+        .absolute(frame.x + window.x, frame.y + window.y)
+        .size(window.w, window.h)
+        .clip_rounded(pose.clip.radius)
+        .opacity(pose.opacity.clamp(0.0, 1.0))
+        .child(el().instant_changes().absolute(-window.x, -window.y).size(frame.w, frame.h).child(content));
+    if !pose.open {
+        out = out.inert();
+    }
+    out
 }
 
 /// The clip in the box's coordinates: insets top, right, bottom, left, and the corner radius.
@@ -145,6 +192,17 @@ pub struct Morph {
     overlay: Option<Overlay>,
 }
 
+/// A morph owned by one widget: an inner popup, menu, lightbox or view transition
+/// (`owner`, `key`) laid out in the widget's own drawing coordinates. The shell steps it,
+/// wakes frames and drops it when its close finishes; the widget draws its content clipped
+/// by the pose returned from `View::morph`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalMorph {
+    pub owner: String,
+    pub key: String,
+    pub morph: Morph,
+}
+
 /// Where a morph is at one instant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -220,6 +278,57 @@ impl Morph {
         morph.leg.from = morph.closed();
         morph.reopen(now);
         morph
+    }
+
+    /// Starts opening a non-fading view morph (content panes, feeds, settings) from its
+    /// trigger `origin` into `frame` (`r[motion.clip-morph]`). The content is laid out at the
+    /// target box from the first frame and stays opaque; only the clip and radius move.
+    pub fn open_view(id: &str, motion: &Motion, frame: Placement, origin: Placement, origin_radius: f32, target_radius: f32, now: Instant) -> Morph {
+        let mut morph = Self::open_popup(id, motion, frame, origin, origin_radius, target_radius, now);
+        morph.fade = false;
+        morph.leg.opacity_from = 1.0;
+        morph.leg.wash_from = 0.0;
+        morph.leg.wash_delay = 0.0;
+        morph.leg.wash_duration = 0.0;
+        morph
+    }
+
+    /// Whether this morph fades its surface (popup) instead of keeping it opaque (view).
+    pub fn fades(&self) -> bool { self.fade }
+
+    /// Retargets an open morph to a new box and origin without a jump: the visible window
+    /// becomes the start clip of a fresh leg to the new full box. Used when popup content
+    /// grows after async data arrives (for example, message actions in Telegram).
+    pub fn retarget(&mut self, motion: &Motion, frame: Placement, origin: Placement, origin_radius: f32, target_radius: f32, now: Instant) {
+        if self.overlay.is_some() {
+            self.reopen_overlay(frame, origin, origin_radius, motion, now);
+            return;
+        }
+        let was_open = self.leg.open;
+        let pose = self.pose(now);
+        let old_frame = self.frame;
+        let window = pose.clip.window(old_frame);
+        let visible = Placement { x: old_frame.x + window.x, y: old_frame.y + window.y, w: window.w, h: window.h };
+        let origin_radius = origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0);
+        let target_radius = target_radius.min(frame.w.min(frame.h) / 2.0).max(0.0);
+        self.frame = frame;
+        self.tile = origin;
+        self.origin_radius = origin_radius;
+        self.target_radius = target_radius;
+        self.full = motion.surface_duration((frame.w, frame.h), (origin.w, origin.h));
+        if was_open {
+            let from = overlay_clip(frame, visible, pose.clip.radius);
+            self.leg = Leg {
+                open: true,
+                start: now,
+                duration: self.full,
+                from,
+                opacity_from: if self.fade { pose.opacity } else { 1.0 },
+                wash_from: if self.fade { 0.0 } else { pose.wash },
+                wash_delay: 0.0,
+                wash_duration: if self.fade { 0.0 } else { 0.3 * self.full },
+            };
+        }
     }
 
     /// Keeps a popup morph's target and origin aligned if the canvas or trigger moved.
@@ -626,5 +735,39 @@ mod tests {
         // Any positive elapsed time immediately reveals positive height — no 4 px dead zone.
         let early = morph.pose(now + std::time::Duration::from_millis(5));
         assert!(early.clip.window(dropdown).h > 0.0, "dropdown grows immediately from top edge");
+    }
+
+    #[test]
+    fn a_view_morph_stays_opaque_and_retargets_from_its_visible_box() {
+        let now = Instant::now();
+        let target = place(257.0, 0.0, 523.0, 620.0);
+        let origin = place(257.0, 120.0, 200.0, 58.0);
+        let mut morph = Morph::open_view("main", &motion(), target, origin, 9.0, 0.0, now);
+        assert!(!morph.fades());
+        let start = morph.pose(now);
+        assert_eq!(start.opacity, 1.0);
+        // Clip windows are in the target frame's local coordinates.
+        assert_eq!(start.clip.window(target), place(0.0, 120.0, 200.0, 58.0));
+        let mid = now + std::time::Duration::from_millis(40);
+        let before = morph.pose(mid).clip.window(target);
+        // Retargeting the same pane while it runs reverses from the live clip, not the start.
+        let other = place(257.0, 300.0, 200.0, 58.0);
+        morph.retarget(&motion(), target, other, 9.0, 0.0, mid);
+        let after = morph.pose(mid).clip.window(target);
+        assert!((before.w - after.w).abs() < 0.5 && (before.h - after.h).abs() < 0.5, "{before:?} vs {after:?}");
+        let end = morph.pose(morph.ends());
+        assert!(end.done && end.clip.insets == [0.0; 4]);
+    }
+
+    #[test]
+    fn project_origin_starts_transitions_from_a_patch_at_the_nearest_edge() {
+        let target = place(257.0, 0.0, 523.0, 620.0);
+        let sidebar_row = place(5.0, 142.0, 246.0, 58.0);
+        let projected = project_origin(sidebar_row, target);
+        assert_eq!(projected, place(257.0, 142.0, 246.0, 58.0));
+        let tab = place(12.0, 96.0, 70.0, 26.0);
+        let list = place(0.0, 150.0, 256.0, 470.0);
+        let projected = project_origin(tab, list);
+        assert_eq!(projected, place(12.0, 150.0, 70.0, 26.0));
     }
 }

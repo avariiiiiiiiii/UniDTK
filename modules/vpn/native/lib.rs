@@ -6,6 +6,7 @@
 //! `vpn_status`, polled every 3 s while the panel is on screen. Writes (`vpn_connect`,
 //! `vpn_disconnect`, the `auto_connect` setting) go through the interface door.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,11 @@ struct Vpn {
     pings: Option<HashMap<String, Ping>>,
     /// The server list is open.
     menu: bool,
+    /// Drawn picker button rectangle (window/canvas points), for the popup's origin.
+    picker_rect: Cell<[f32; 4]>,
+    /// The server popup's target frame and corner radius, measured in the last panel draw.
+    menu_geom: Cell<[f32; 4]>,
+    menu_radius: Cell<f32>,
     visible: bool,
     polled: Option<Instant>,
     /// "ОБНОВИТЬ" runs: the subscription is fetched again.
@@ -267,6 +273,9 @@ impl Vpn {
             if vpn.receive_status(result) {
                 vpn.load_servers(act);
             }
+            if !vpn.menu {
+                act.close_popup("vpn-menu");
+            }
         });
     }
 
@@ -326,6 +335,10 @@ impl Vpn {
     /// `runVpnToggle`.
     fn toggle(&mut self, next: bool, act: &mut Act<'_>) {
         // The press came from the switch, so the picker it sits over is folded away.
+        if self.menu {
+            self.menu = false;
+            act.close_popup("vpn-menu");
+        }
         self.menu = false;
         if self.busy {
             self.refresh(act);
@@ -510,8 +523,40 @@ impl Vpn {
         height
     }
 
+    /// The height of the scrollable server list, matching `server_menu_parts`.
+    fn server_menu_list_height(&self, v: &View<'_>, width: f32) -> f32 {
+        let theme = v.theme;
+        let note_style = body(theme, 10.4);
+        let note_width = (width - 12.0 - 18.0).max(1.0);
+        let headers = self.groups.len() > 1;
+        let mut list_h: f32 = -2.0;
+        for group in &self.groups {
+            if headers {
+                list_h += 24.0 + 2.0;
+            }
+            for (note, _) in group.notes() {
+                let note = display_text(note);
+                let (_, measured) = rune::text::measure(&note, &[], note_style, Some(note_width));
+                list_h += measured.min(4.0 * 12.6) + 8.0 + 2.0;
+            }
+            for _ in self.ordered(&group.keys) {
+                list_h += 30.0 + 2.0;
+            }
+        }
+        list_h.clamp(0.0, 200.0)
+    }
+
     /// The panel and its height, `width` wide; `nested` is the compact form inside a host.
     fn panel(&self, v: &View<'_>, width: f32, nested: bool) -> (El, f32) {
+        if !nested {
+            let menu_w = (v.frame.w - 32.0).clamp(240.0, 360.0);
+            let list_h = self.server_menu_list_height(v, menu_w);
+            let menu_h = 6.0 + 32.5 + list_h + 6.0 + 2.0;
+            let x = (v.frame.x + (v.frame.w - menu_w) / 2.0).clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
+            let y = (v.frame.y + v.frame.h - menu_h - 46.0).clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
+            self.menu_geom.set([x, y, menu_w, menu_h]);
+            self.menu_radius.set(v.theme.radius_card.min(20.0));
+        }
         let height = self.panel_height(v.theme, width, nested);
         let key = format!("{}:{}", if nested { "nested" } else { "card" }, v.id);
         let on = self.pending.unwrap_or_else(|| self.connected());
@@ -567,6 +612,10 @@ impl Vpn {
                 .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.82)).single_line());
             let revision = self.subscription_revision;
             if picker_enabled {
+                button = button.on_drawn_layout_tx(v.on_drawn_layout::<Vpn>(|vpn, rect, act| {
+                    vpn.picker_rect.set(rect);
+                    act.tx.live_only();
+                }));
                 button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
                     if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
                         return;
@@ -582,7 +631,24 @@ impl Vpn {
                         }
                         return;
                     }
-                    vpn.menu = !vpn.menu;
+                    if vpn.menu {
+                        vpn.menu = false;
+                        act.close_popup("vpn-menu");
+                    } else {
+                        let g = vpn.menu_geom.get();
+                        if g[2] > 1.0 && g[3] > 1.0 {
+                            let target = unidtk_shell::widget::Placement { x: g[0], y: g[1], w: g[2], h: g[3] };
+                            let r = vpn.picker_rect.get();
+                            let origin = if r[2] > 1.0 && r[3] > 1.0 {
+                                unidtk_shell::widget::Placement { x: r[0], y: r[1], w: r[2], h: r[3] }
+                            } else {
+                                unidtk_shell::widget::Placement { x: target.x + target.w * 0.5, y: target.y + target.h, w: 1.0, h: 1.0 }
+                            };
+                            let origin = unidtk_shell::surface::project_origin(origin, target);
+                            vpn.menu = true;
+                            act.open_popup("vpn-menu", target, origin, 9.0, vpn.menu_radius.get());
+                        }
+                    }
                     act.redraw();
                 }));
             }
@@ -706,6 +772,7 @@ impl Vpn {
                         .on_press_tx(v.on(move |vpn: &mut Vpn, act| {
                             if vpn.menu_is_current(revision) {
                                 vpn.menu = false;
+                                act.close_popup("vpn-menu");
                                 vpn.connect_to(choose.clone(), revision, act);
                             }
                         })),
@@ -718,23 +785,20 @@ impl Vpn {
         (head, list, list_h)
     }
 
-    /// `.vpn-server-menu`, drawn as an unclipped floating popup above the open host/card.
-    /// Anchored in canvas coordinates above the picker button so neither the card body's
-    /// scroll viewport nor a nesting host clips it, and opening it leaves the card open.
-    fn server_menu(&self, v: &View<'_>, revision: u64) -> El {
+    /// `.vpn-server-menu`, drawn as an unclipped floating popup above the open host/card
+    /// through the canonical popup morph (origin is the drawn picker button).
+    fn server_menu(&self, v: &View<'_>, revision: u64, frame: unidtk_shell::widget::Placement, pose: unidtk_shell::widget::MorphPose) -> El {
         let theme = v.theme;
-        let menu_w = (v.frame.w - 32.0).clamp(240.0, 360.0);
-        let (head, list, list_h) = self.server_menu_parts(v, menu_w, revision);
-        let menu_h = 6.0 + 32.5 + list_h + 6.0 + 2.0;
-        let x = (v.frame.x + (v.frame.w - menu_w) / 2.0).clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
-        let y = (v.frame.y + v.frame.h - menu_h - 46.0).clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
-        let radius = theme.radius_card.min(20.0);
-        v.swallow(
-            col().key("hit:vpn-menu").absolute(x, y).size(menu_w, menu_h).padding(6.0).radius(radius)
-                .fill(theme.panel_surface_color().alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.1)).border_layout().shadow(20.0, 48.0, theme.scrim.alpha(0.5))
+        let (head, list, _) = self.server_menu_parts(v, frame.w, revision);
+        let list_h = (frame.h - (6.0 + 32.5 + 6.0 + 2.0)).max(0.0);
+        let radius = self.menu_radius.get().min(20.0);
+        let content = v.swallow(
+            col().key("vpn-menu-content").w(frame.w).h(frame.h).padding(6.0).radius(radius)
+                .fill(theme.panel_surface_color().alpha(0.96)).border(1.0, theme.bg_elevated.alpha(0.1)).border_layout()
                 .child(head)
                 .child(col().key("vpn-menu-scroll").w_full().h(list_h).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list)),
-        )
+        );
+        unidtk_shell::surface::clip_el("hit:vpn-menu", frame, pose, content)
     }
 }
 
@@ -780,11 +844,13 @@ impl Widget for Vpn {
         Some(self.panel(v, v.frame.w, true))
     }
 
-    /// The open server picker, drawn by the shell as an unclipped floating popup above the open
-    /// card or nesting host (`r[shell.widget-contract]`).
+    /// The open (or folding) server picker, drawn by the shell as an unclipped floating popup
+    /// above the open card or nesting host (`r[shell.widget-contract]`).
     fn overlay_popup(&self, v: &View<'_>) -> Option<El> {
         let revision = self.subscription_revision?;
-        self.menu.then(|| self.server_menu(v, revision))
+        let (frame, pose) = v.morph("vpn-menu")?;
+        if !self.menu && !v.morph_alive("vpn-menu") { return None; }
+        Some(self.server_menu(v, revision, frame, pose))
     }
 
     fn wake(&self, _now: &LocalTime) -> Option<f64> {
@@ -811,16 +877,31 @@ impl Widget for Vpn {
             }
             self.refresh(act);
         } else {
-            self.menu = false;
+            if self.menu {
+                self.menu = false;
+                act.close_popup("vpn-menu");
+            }
         }
     }
 
-    fn escape(&mut self, _act: &mut Act<'_>) -> bool {
-        std::mem::take(&mut self.menu)
+    fn escape(&mut self, act: &mut Act<'_>) -> bool {
+        if self.menu {
+            self.menu = false;
+            act.close_popup("vpn-menu");
+            act.redraw();
+            return true;
+        }
+        false
     }
 
-    fn outside(&mut self, _act: &mut Act<'_>) -> bool {
-        std::mem::take(&mut self.menu)
+    fn outside(&mut self, act: &mut Act<'_>) -> bool {
+        if self.menu {
+            self.menu = false;
+            act.close_popup("vpn-menu");
+            act.redraw();
+            return true;
+        }
+        false
     }
 }
 

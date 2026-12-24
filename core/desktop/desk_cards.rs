@@ -287,15 +287,17 @@ pub fn folder_height(theme: &Theme, items: &[Value]) -> f32 {
 /// What a press on a shortcut does (`openShortcut`): folders and "Explorer" open inside the
 /// native Explorer overlay when the `explorer` module is enabled; everything else launches
 /// through the Windows shell.
-fn launch(state: &mut Host, item: &Value) {
+fn launch(state: &mut Host, item: &Value, origin: Option<(Placement, f32)>) {
     let name = item["name"].as_str().unwrap_or_default();
     let kind = item["kind"].as_str().unwrap_or_default();
     let is_explorer = name.trim().eq_ignore_ascii_case("explorer");
     let explorer_enabled = !state.menu.disabled_modules.shown().is_some_and(|d| d.contains("explorer"));
     if explorer_enabled && (is_explorer || kind.eq_ignore_ascii_case("folder")) {
         let path = if is_explorer { "" } else { item["target"].as_str().unwrap_or_default() };
+        state.pending_explorer_origin = origin;
         state.call("open_explorer", json!({ "path": path }), Box::new(|state: &mut Host, result, _tx: &mut Tx| {
             if let Err(error) = result {
+                state.pending_explorer_origin = None;
                 menu::error_toast(state, &format!("Не открылось: {error}"));
             }
         }));
@@ -336,12 +338,53 @@ impl FolderAction {
     }
 }
 
-/// `.folder-menu` open at a point.
+/// `.folder-menu` open at a point, drawn through the canonical popup morph.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FolderMenu {
     pub at: (f32, f32),
+    /// The clicked tile (or point) the menu grows out of and folds back into.
+    pub origin: Placement,
+    pub origin_radius: f32,
     pub folder: String,
     pub actions: Vec<FolderAction>,
+    pub morph: crate::surface::Morph,
+}
+
+fn folder_menu_frame(at: (f32, f32), count: usize, canvas: (f32, f32)) -> Placement {
+    let width = 180.0;
+    let height = 8.0 + count as f32 * 32.0 + 2.0;
+    let x = at.0.min(canvas.0 - width - 4.0).max(4.0);
+    let y = at.1.min(canvas.1 - height - 4.0).max(4.0);
+    Placement { x, y, w: width, h: height }
+}
+
+/// Opens (or retargets) the folder context menu with a bounded popup morph from `origin`.
+fn open_folder_menu(state: &mut Host, at: (f32, f32), origin: Placement, origin_radius: f32, folder: String, actions: Vec<FolderAction>) {
+    let now = std::time::Instant::now();
+    let canvas = state.canvas;
+    let theme = state.theme();
+    let motion = theme.motion();
+    let frame = folder_menu_frame(at, actions.len(), canvas);
+    let origin = crate::surface::project_origin(origin, frame);
+    let target_radius = theme.radius_card.min(16.0);
+    let morph = match state.folder_menu.take() {
+        Some(mut old) => {
+            old.morph.retarget(&motion, frame, origin, origin_radius, target_radius, now);
+            if !old.morph.is_open() { old.morph.reopen(now); }
+            old.morph
+        }
+        None => crate::surface::Morph::open_popup("folder-menu", &motion, frame, origin, origin_radius, target_radius, now),
+    };
+    state.folder_menu = Some(FolderMenu { at, origin, origin_radius, folder, actions, morph });
+}
+
+/// Starts folding the folder menu back into its tile/point.
+pub fn close_folder_menu(state: &mut Host, tx: &mut Tx) {
+    let Some(menu) = state.folder_menu.as_mut() else { return; };
+    if !menu.morph.is_open() { return; }
+    menu.morph.close(std::time::Instant::now());
+    tx.instant();
+    crate::surface::keep_frames(tx);
 }
 
 /// A shortcut being renamed in place.
@@ -366,7 +409,7 @@ fn item_of(state: &Host, folder: &str, item: &str) -> Option<Value> {
 
 /// Runs a `.folder-menu` action on the folder's record.
 pub fn run(state: &mut Host, folder: String, action: FolderAction, tx: &mut Tx) {
-    state.folder_menu = None;
+    close_folder_menu(state, tx);
     match action {
         FolderAction::AddFile | FolderAction::AddFolder => {
             let pick_folder = action == FolderAction::AddFolder;
@@ -481,13 +524,14 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
         }
         let (press_folder, press_item, menu_folder, menu_item) = (folder_id.clone(), item.clone(), folder_id.clone(), item_id.clone());
         let anchor = (cells[index].1[0], cells[index].1[1] + cells[index].1[3] + 4.0);
+        let tile_origin = Placement { x: cells[index].1[0], y: cells[index].1[1], w: cells[index].1[2], h: cells[index].1[3] };
         let drop_cells = cells.clone();
         tile = tile
             .on_drag(move |state: &mut Host, drag: &mut rune::el::Drag, tx: &mut Tx| {
                 match drag.phase {
                     rune::el::Phase::Down => {
                         finish_rename(state, true);
-                        state.folder_menu = None;
+                        close_folder_menu(state, tx);
                         state.shortcut_drag = Some(ShortcutDrag { index, dx: 0.0, dy: 0.0, moved: false });
                     }
                     rune::el::Phase::Move => {
@@ -516,29 +560,37 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
                         let id = press_item["id"].as_str().unwrap_or_default().to_string();
                         let gone = state.menu.missing.contains(press_item["target"].as_str().unwrap_or_default());
                         if gone {
-                            state.folder_menu = Some(FolderMenu { at: anchor, folder: press_folder.clone(), actions: vec![FolderAction::Relink(id.clone()), FolderAction::Remove(id)] });
+                            open_folder_menu(state, anchor, tile_origin, 13.0, press_folder.clone(), vec![FolderAction::Relink(id.clone()), FolderAction::Remove(id)]);
                         } else {
-                            launch(state, &press_item);
+                            launch(state, &press_item, Some((tile_origin, 13.0)));
                         }
                         let _ = tx;
                     }
                 }
             })
-            .on_secondary_press(move |state: &mut Host, at: rune::el::PointerPress, _tx: &mut Tx| {
+            .on_secondary_press(move |state: &mut Host, at: rune::el::PointerPress, tx: &mut Tx| {
                 finish_rename(state, true);
                 let gone = state.menu.missing.contains(&target);
                 let mut actions = vec![FolderAction::Rename(menu_item.clone()), FolderAction::Remove(menu_item.clone())];
                 if gone {
                     actions.insert(0, FolderAction::Relink(menu_item.clone()));
                 }
-                state.folder_menu = Some(FolderMenu { at: (at.x, at.y), folder: menu_folder.clone(), actions });
+                let origin = Placement { x: at.x - 10.0, y: at.y - 10.0, w: 20.0, h: 20.0 };
+                open_folder_menu(state, (at.x, at.y), origin, 10.0, menu_folder.clone(), actions);
+                tx.instant();
+                crate::surface::keep_frames(tx);
             });
         tiles.push(tile);
     }
     // The "+" tile, its icon box dashed.
     let plus = [([12.0, 5.0], [12.0, 19.0]), ([5.0, 12.0], [19.0, 12.0])];
     let add_index = card.items.len();
-    let add_anchor = (origin.0 + (add_index % 4) as f32 * (cw + 3.0), origin.1 + row_top(add_index / 4) + rows[add_index / 4] + 4.0);
+    let add_row = add_index / 4;
+    let add_h = rows.get(add_row).copied().unwrap_or(100.0);
+    let add_x = origin.0 + (add_index % 4) as f32 * (cw + 3.0);
+    let add_y = origin.1 + row_top(add_row);
+    let add_anchor = (add_x, add_y + add_h + 4.0);
+    let add_origin = Placement { x: add_x, y: add_y, w: cw, h: add_h };
     let add_folder = folder_id.clone();
     tiles.push(
         col().key(format!("hit:shortcut-add:{}", card.id)).label("Добавить ярлык").w(cw).pt(10.0).pb(8.0).px(4.0).gap(6.0).radius(13.0).border(1.0, Color::TRANSPARENT).border_layout().items_center()
@@ -551,13 +603,18 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
                     .child(el().size(20.0, 20.0).shape(crate::controls::glyph(&plus, ink.alpha(0.6), 2.0))),
             )
             .child(el().w(68.0).child(text(if card.items.is_empty() { "Добавить ярлык" } else { "Добавить" }).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2).color(ink.alpha(if light_open { 0.85 } else { 0.45 }))))
-            .on_press_tx(move |state: &mut Host, _tx: &mut Tx| {
+            .on_press_tx(move |state: &mut Host, tx: &mut Tx| {
                 finish_rename(state, true);
-                state.folder_menu = Some(FolderMenu {
-                    at: add_anchor,
-                    folder: add_folder.clone(),
-                    actions: vec![FolderAction::AddFile, FolderAction::AddFolder, FolderAction::Paste, FolderAction::FromStart],
-                });
+                open_folder_menu(
+                    state,
+                    add_anchor,
+                    add_origin,
+                    13.0,
+                    add_folder.clone(),
+                    vec![FolderAction::AddFile, FolderAction::AddFolder, FolderAction::Paste, FolderAction::FromStart],
+                );
+                tx.instant();
+                crate::surface::keep_frames(tx);
             }),
     );
     let mut tiles = tiles.into_iter();
@@ -577,15 +634,17 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
 }
 
 /// `.folder-menu`: at the pointer, kept inside the window, 180 px at least.
-pub fn folder_menu(state: &Host, theme: &Theme, canvas: (f32, f32)) -> Option<El> {
+pub fn folder_menu(state: &Host, theme: &Theme, _canvas: (f32, f32)) -> Option<El> {
     let open = state.folder_menu.as_ref()?;
     let look = crate::controls::Look::panel(theme);
-    let width = 180.0;
-    let height = 8.0 + open.actions.len() as f32 * 32.0 + 2.0;
-    let x = open.at.0.min(canvas.0 - width - 4.0).max(4.0);
-    let y = open.at.1.min(canvas.1 - height - 4.0).max(4.0);
-    let mut list = col().key("hit:folder-menu").label("Меню ярлыка").on_press(|_: &mut Host| {}).absolute(x, y).w(width).padding(4.0).radius(theme.radius_card)
-        .fill(theme.panel_surface_color().alpha(0.98)).border(1.0, theme.bg_elevated.alpha(0.14)).border_layout().shadow(12.0, 36.0, theme.scrim.alpha(0.35));
+    let frame = open.morph.frame;
+    let pose = open.morph.pose(std::time::Instant::now());
+    if !open.morph.is_open() && pose.done {
+        return None;
+    }
+    let mut list = col().key("folder-menu-surface").w(frame.w).h(frame.h).padding(4.0).radius(theme.radius_card.min(16.0))
+        .fill(theme.panel_surface_color().alpha(0.98)).border(1.0, theme.bg_elevated.alpha(0.14)).border_layout()
+        .on_press(|_: &mut Host| {});
     for (index, action) in open.actions.iter().enumerate() {
         let danger = matches!(action, FolderAction::Remove(_));
         let (folder, action_run) = (open.folder.clone(), action.clone());
@@ -596,7 +655,7 @@ pub fn folder_menu(state: &Host, theme: &Theme, canvas: (f32, f32)) -> Option<El
                 .on_press_tx(move |state: &mut Host, tx: &mut Tx| run(state, folder.clone(), action_run.clone(), tx)),
         );
     }
-    Some(list)
+    Some(crate::surface::clip_el("hit:folder-menu", frame, pose, list).label("Меню ярлыка"))
 }
 
 /// `mountNested`: the widgets inside a host, each with its name and "Вынуть на стол", drawn in

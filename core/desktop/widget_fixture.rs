@@ -46,6 +46,7 @@ impl Host {
             return Err("widget fixture cannot resolve the card and surface".into());
         }
         host.open = Some(ty.id.into());
+        host.fixture_mode = true;
         Ok(host)
     }
 

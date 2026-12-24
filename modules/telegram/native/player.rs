@@ -22,7 +22,7 @@ const OPEN_LIMIT: Duration = Duration::from_secs(15);
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Audio,
     Video,
     Still,
@@ -315,6 +315,10 @@ impl Playback {
         Ok(self.original_path.clone())
     }
 
+    pub(super) fn pause_for_close(&mut self) {
+        self.clip.pause();
+    }
+
     fn seek_by(&self, seconds: f64) {
         if let Some(duration) = self.clip.duration().filter(|d| d.is_finite() && *d > 0.0) {
             self.clip
@@ -380,11 +384,29 @@ fn caption(body: Family, ink: Color, label: impl Into<String>) -> El {
 /// A stable-size player above the timeline: position ticks or a new poster do
 /// not change a virtual row's height. All playback state is local to the view.
 pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
-    let Some(player) = widget.player.as_ref() else {
+    let Some(player) = widget.player.as_ref().or_else(|| widget.player_closing.as_ref().map(|(p, _)| p)) else {
         return el();
     };
-    let w = (v.frame.w - 24.0).clamp(1.0, 540.0);
-    let h = (v.frame.h - 167.0).clamp(1.0, 320.0);
+    let w = (v.frame.w - 24.0).clamp(1.0, crate::PLAYER_W);
+    let card_h = if player.kind == Kind::Video { 436.0 } else { 124.0 };
+    let target = unidtk_shell::widget::Placement {
+        x: (crate::PANEL_W - crate::PLAYER_W) * 0.5,
+        y: ((crate::PANEL_H - card_h) * 0.5).max(0.0),
+        w: crate::PLAYER_W,
+        h: card_h,
+    };
+    let (frame, pose) = v.morph("tg-player").unwrap_or((
+        target,
+        unidtk_shell::surface::Pose {
+            clip: unidtk_shell::surface::Clip { insets: [0.0; 4], radius: 14.0 },
+            progress: 1.0,
+            opacity: 1.0,
+            wash: 0.0,
+            done: true,
+            open: true,
+        },
+    ));
+    let h = (frame.h - 116.0).clamp(1.0, 320.0);
     let ink = v.ink;
     let body = Theme::family(v.theme.font_body);
     let state = player.clip.state();
@@ -396,15 +418,15 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
     };
     let mut card = col()
         .key("telegram-player")
-        .w(w)
-        .max_h(v.frame.h)
+        .instant_changes()
+        .w(frame.w)
+        .h(frame.h)
         .padding(12.0)
         .gap(10.0)
         .radius(14.0)
         .fill(v.theme.surface)
         .border(1.0, ink.alpha(0.14))
         .border_layout()
-        .shadow(18.0, 48.0, Color::BLACK.alpha(0.40))
         .child(
             row()
                 .w_full()
@@ -421,10 +443,7 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
                     ink,
                     "telegram-player-close",
                     "Закрыть",
-                    |t, act| {
-                        t.player = None;
-                        act.redraw();
-                    },
+                    |t, act| t.dismiss_player(act),
                 )),
         );
 
@@ -439,7 +458,7 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
                 |t, act| {
                     let path = t.player.as_ref().and_then(|p| p.fallback_path().ok());
                     if let Some(path) = path {
-                        t.player = None;
+                        t.dismiss_player(act);
                         t.open_local_file(path, act);
                         act.redraw();
                     } else {
@@ -541,11 +560,14 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
     v.swallow(
         el().key("telegram-player-overlay")
             .absolute(0.0, 0.0)
-            .size(v.frame.w, v.frame.h)
-            .fill(Color::BLACK.alpha(0.54))
-            .items_center()
-            .justify_center()
-            .child(card),
+            .size(crate::PANEL_W, crate::PANEL_H)
+            .fill(Color::BLACK.alpha(0.54 * pose.opacity.clamp(0.0, 1.0)))
+            .child(unidtk_shell::surface::clip_el(
+                "telegram-player-clip",
+                frame,
+                pose,
+                v.swallow(card),
+            )),
     )
 }
 

@@ -36,7 +36,7 @@ mod settings_pane;
 mod shell;
 mod shortcut_glyphs;
 mod supervisor;
-mod surface;
+pub mod surface;
 pub mod theme;
 mod theme_record;
 mod toast;

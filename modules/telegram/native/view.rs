@@ -6,14 +6,61 @@ use std::time::Instant;
 
 use rune::el::{col, el, row, spacer, text, El};
 use rune::{Color, Family, Key, TextEdit, TextStyle, Tx};
+use unidtk_shell::surface::{Clip, Pose as MorphPose};
 use unidtk_shell::theme::Theme;
-use unidtk_shell::widget::View;
+use unidtk_shell::widget::{Placement, View};
 
 use crate::model::{
-    self, Chat, ChatListTab, ConfirmAction, ForumTopic, InlineButton, Lightbox, Message, Model,
-    ProxyKind, Reaction, ThreadItem,
+    self, Chat, ChatListTab, ConfirmAction, ForumTopic, InlineButton, Lightbox, Member, Message,
+    Model, ProxyKind, Reaction, ThreadItem,
 };
-use crate::{rich, Telegram, MAX_CHATS, QUICK_REACTIONS, SIDEBAR_W};
+use crate::{rich, Telegram, CONFIRM_RECT, FORWARD_RECT, MAIN_RECT, PANEL_H, PANEL_W, QUICK_REACTIONS, SIDEBAR_W, MAX_CHATS};
+
+fn full_pose(radius: f32) -> MorphPose {
+    MorphPose {
+        clip: Clip { insets: [0.0; 4], radius },
+        progress: 1.0,
+        opacity: 1.0,
+        wash: 0.0,
+        done: true,
+        open: true,
+    }
+}
+
+/// Local morph frame/pose, or a settled full-open pose before the first transition.
+/// A settled popup whose content geometry changed since it opened (async rights, changed
+/// account/mention count) is drawn at its current target; a running or closing morph keeps
+/// its sampled frame so the clip is continuous.
+fn pose_for(v: &View<'_>, key: &str, target: Placement, radius: f32) -> (Placement, MorphPose) {
+    match v.morph(key) {
+        Some((_, pose)) if pose.done && pose.open => (target, full_pose(radius)),
+        Some((frame, pose)) => (frame, pose),
+        None => (target, full_pose(radius)),
+    }
+}
+
+fn track_key(v: &View<'_>, key: &str) -> impl Fn(&mut unidtk_shell::Host, [f32; 4], &mut Tx) + 'static {
+    let key = key.to_string();
+    v.on_drawn_layout::<Telegram>(move |t, rect, act| {
+        t.menu_anchor.track(&key, rect);
+        act.tx.live_only();
+    })
+}
+
+fn track_layout(v: &View<'_>, key: String) -> impl Fn(&mut unidtk_shell::Host, [f32; 4], &mut Tx) + 'static {
+    v.on_drawn_layout::<Telegram>(move |t, rect, act| {
+        t.menu_anchor.track(&key, rect);
+        act.tx.live_only();
+    })
+}
+
+fn mention_rect(count: usize) -> Placement {
+    let n = count.clamp(0, 5) as f32;
+    let h = if n <= 0.0 { 0.0 } else { 8.0 + n * 28.0 + (n - 1.0).max(0.0) * 2.0 };
+    Placement { x: crate::MAIN_X + 8.0, y: (PANEL_H - 64.0 - h).max(0.0), w: crate::MAIN_W - 16.0, h }
+}
+
+
 
 fn family(theme: &Theme) -> Family {
     Theme::family(theme.font_body)
@@ -67,13 +114,16 @@ fn strip_avatar(v: &View<'_>, model: &Model, chat: &Chat, side: f32) -> El {
     let id = chat.id.clone();
     let title = model.display_chat_title(chat).to_string();
     let saved = model.is_saved_chat(&chat.id);
+    let strip_key = format!("telegram-strip:{}", chat.id);
     let mut holder = el()
-        .key(format!("telegram-strip:{}", chat.id))
+        .key(strip_key.clone())
         .size(side, side)
         .radius(side / 2.0)
         .hover_fill(v.ink.alpha(0.10))
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .on_drawn_layout_tx(track_layout(v, strip_key))
         .on_press_tx(v.on::<Telegram>(move |t, act| {
+            t.menu_anchor.forget(&format!("telegram-chat:{id}"));
             t.open_chat(id.clone(), title.clone(), act);
             act.open();
         }));
@@ -170,17 +220,19 @@ pub(crate) fn panel(v: &View<'_>, widget: &Telegram) -> El {
         .absolute(0.0, 0.0)
         .size(v.frame.w, v.frame.h)
         .on_press_tx(v.on::<Telegram>(|t, act| {
-            let mut m = t.model.borrow_mut();
-            if m.show_accounts || m.chat_menu_for.is_some() || m.menu_for.is_some() {
-                m.show_accounts = false;
-                m.chat_menu_for = None;
-                m.menu_for = None;
-                act.redraw();
+            if t.model.borrow().show_accounts {
+                t.dismiss_accounts(act);
+            } else if t.model.borrow().chat_menu_for.is_some() {
+                t.dismiss_chat_menu(act);
+            } else if t.model.borrow().menu_for.is_some() {
+                t.dismiss_message_menu(act);
             }
         }));
 
     if model.needs_auth() && !model.show_settings {
-        root = root.child(auth_screen(v, widget, &model, body, ink));
+        let auth = auth_screen(v, widget, &model, body, ink);
+        let (frame, pose) = pose_for(v, "tg-auth", Placement { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }, 0.0);
+        root = root.child(unidtk_shell::surface::clip_el("telegram-auth-clip", frame, pose, auth));
         return root;
     }
 
@@ -189,29 +241,70 @@ pub(crate) fn panel(v: &View<'_>, widget: &Telegram) -> El {
         .h_full()
         .child(sidebar(v, widget, &model, body, ink))
         .child(rule_v(ink))
-        .child(main_pane(v, widget, &model, body, ink));
+        .child(el().grow(1.0).min_w(0.0).h_full());
     root = root.child(split);
 
-    if model.show_accounts {
-        root = root.child(account_popover(v, &model, body, ink));
+    let (main_frame, main_pose) = pose_for(v, "tg-main", MAIN_RECT, 0.0);
+    let main = main_pane(v, widget, &model, body, ink);
+    root = root.child(unidtk_shell::surface::clip_el("telegram-main-clip", main_frame, main_pose, main));
+
+    if model.show_accounts || v.morph_alive("tg-accounts") {
+        let target = widget.account_popover_rect();
+        let (frame, pose) = pose_for(v, "tg-accounts", target, 11.0);
+        root = root.child(account_popover(v, &model, frame, pose, body, ink));
     }
-    if let Some(chat_id) = &model.chat_menu_for {
-        root = root.child(chat_context_menu(v, widget, chat_id, &model, body, ink));
+    if model.chat_menu_for.is_some() || v.morph_alive("tg-chat-menu") {
+        let chat_id = model.chat_menu_for.clone().or_else(|| widget.last_chat_menu.clone());
+        if let Some(chat_id) = chat_id {
+            let target = widget.chat_menu_rect();
+            let (frame, pose) = pose_for(v, "tg-chat-menu", target, 11.0);
+            root = root.child(chat_context_menu(v, widget, &chat_id, &model, frame, pose, body, ink));
+        }
     }
-    if let Some(id) = &model.forward_for {
-        root = root.child(forward_picker(v, widget, id, &model, body, ink));
-    } else if let Some(id) = &model.menu_for {
-        root = root.child(message_menu(v, widget, id, &model, body, ink));
+    if model.menu_for.is_some() || v.morph_alive("tg-message-menu") {
+        let id = model.menu_for.clone().or_else(|| widget.last_menu_id.clone());
+        if let Some(id) = id {
+            let target = widget.message_menu_rect();
+            let (frame, pose) = pose_for(v, "tg-message-menu", target, 12.0);
+            root = root.child(message_menu(v, widget, &id, &model, frame, pose, body, ink));
+        }
     }
-    if let Some(confirm) = &model.confirm {
-        root = root.child(confirm_dialog(v, confirm, body, ink));
+    if model.forward_for.is_some() || v.morph_alive("tg-forward") {
+        let id = model.forward_for.clone().or_else(|| widget.last_forward.clone());
+        if let Some(id) = id {
+            let (frame, pose) = pose_for(v, "tg-forward", FORWARD_RECT, 12.0);
+            root = root.child(forward_picker(v, widget, &id, &model, frame, pose, body, ink));
+        }
     }
-    if let Some(lb) = &model.lightbox {
-        let export = model.message(&lb.message_id).is_some_and(|msg| msg.can_save)
-            && model.open_chat.as_deref().and_then(|id| model.find_chat(id)).is_some_and(|chat| !chat.protected);
-        root = root.child(lightbox_overlay(v, lb, export, body, ink));
+    let confirm = if model.confirm.is_some() {
+        model.confirm.as_ref()
+    } else if v.morph_alive("tg-confirm") {
+        widget.last_confirm.as_ref()
+    } else {
+        None
+    };
+    if let Some(confirm) = confirm {
+        let (frame, pose) = pose_for(v, "tg-confirm", CONFIRM_RECT, 12.0);
+        root = root.child(confirm_dialog(v, confirm, frame, pose, body, ink));
     }
-    if widget.player.is_some() {
+    if model.lightbox.is_some() || v.morph_alive("tg-lightbox") {
+        let lb = model.lightbox.clone().or_else(|| widget.last_lightbox.clone());
+        if let Some(lb) = lb {
+            let export = model.message(&lb.message_id).is_some_and(|msg| msg.can_save)
+                && model.open_chat.as_deref().and_then(|id| model.find_chat(id)).is_some_and(|chat| !chat.protected);
+            let (frame, pose) = pose_for(v, "tg-lightbox", Placement { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }, 0.0);
+            root = root.child(lightbox_overlay(v, &lb, export, frame, pose, body, ink));
+        }
+    }
+    if model.mention_query.is_some() || v.morph_alive("tg-mention") {
+        let members = if model.members.is_empty() { widget.last_mentions.clone() } else { model.members.clone() };
+        if !members.is_empty() {
+            let target = mention_rect(members.len());
+            let (frame, pose) = pose_for(v, "tg-mention", target, 9.0);
+            root = root.child(mention_popup(v, &members, frame, pose, body, ink));
+        }
+    }
+    if widget.player.is_some() || v.morph_alive("tg-player") {
         root = root.child(crate::player::overlay(v, widget));
     }
     root
@@ -238,10 +331,24 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                 .single_line()
                 .truncate(),
         )
+        .on_drawn_layout_tx(track_key(v, "telegram-account-btn"))
         .on_press_tx(v.on::<Telegram>(|t, act| {
-            let mut m = t.model.borrow_mut();
-            m.show_accounts = !m.show_accounts;
-            m.chat_menu_for = None;
+            if t.model.borrow().show_accounts {
+                t.dismiss_accounts(act);
+                return;
+            }
+            let target = t.account_popover_rect();
+            let origin = t.menu_anchor.local_rect_or("telegram-account-btn", Placement { x: 8.0, y: 8.0, w: 200.0, h: 32.0 });
+            let origin = unidtk_shell::surface::project_origin(origin, target);
+            t.dismiss_chat_menu(act);
+            t.dismiss_message_menu(act);
+            {
+                let mut m = t.model.borrow_mut();
+                m.show_accounts = true;
+                m.chat_menu_for = None;
+                m.menu_for = None;
+            }
+            act.open_popup("tg-accounts", target, origin, 9.0, 11.0);
             act.redraw();
         }));
 
@@ -251,7 +358,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         "Избранное",
         !model.show_settings && model.open_chat.as_deref().is_some_and(|id| model.is_saved_chat(id)),
         v.on::<Telegram>(|t, act| t.open_saved_messages(act)),
-    );
+    ).on_drawn_layout_tx(track_key(v, "telegram-saved-btn"));
     let settings_btn = icon_btn(
         v,
         "⚙",
@@ -259,13 +366,12 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         model.show_settings,
         v.on::<Telegram>(|t, act| {
             if t.model.borrow().show_settings {
-                t.model.borrow_mut().show_settings = false;
-                act.redraw();
+                t.close_settings(act);
             } else {
                 t.open_settings(act);
             }
         }),
-    );
+    ).on_drawn_layout_tx(track_key(v, "telegram-settings-btn"));
 
     let top = row()
         .w_full()
@@ -338,7 +444,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
             title
         };
         tabs = tabs.child(
-            el().key(tab_key)
+            el().key(tab_key.clone())
                 .px(7.0)
                 .py(3.0)
                 .radius(7.0)
@@ -346,6 +452,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                 .fill(if active { v.theme.accent.alpha(0.22) } else { ink.alpha(0.05) })
                 .hover_fill(if active { v.theme.accent.alpha(0.28) } else { ink.alpha(0.10) })
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .on_drawn_layout_tx(track_layout(v, tab_key.clone()))
                 .child(
                     text(label)
                         .font(TextStyle::new(10.5, if active { 600.0 } else { 500.0 }).family(body))
@@ -357,15 +464,29 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         );
     }
 
-    col()
+    let chat = chat_list(model, &widget.chat_offset, &widget.search, body, ink)
+        .on_drawn_layout_tx(track_key(v, "telegram-chat-scroll"));
+    let mut bar = col()
         .key("telegram-sidebar")
         .w(SIDEBAR_W)
         .h_full()
         .child(top)
         .child(el().w_full().px(8.0).child(search_box))
         .child(tabs)
-        .child(rule_h(ink))
-        .child(chat_list(model, &widget.chat_offset, &widget.search, body, ink))
+        .child(rule_h(ink));
+    if let Some((frame, pose)) = v.morph("tg-chat-list") {
+        bar = bar
+            .child(el().w_full().grow(1.0).min_h(0.0))
+            .child(unidtk_shell::surface::clip_el(
+                "telegram-chat-list-clip",
+                frame,
+                pose,
+                col().instant_changes().w_full().h_full().child(chat),
+            ));
+    } else {
+        bar = bar.child(chat);
+    }
+    bar
 }
 
 fn chat_list(
@@ -465,6 +586,7 @@ fn chat_list(
 fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family, ink: Color) -> El {
     let id = chat.id.clone();
     let id_ctx = chat.id.clone();
+    let row_key = format!("telegram-chat:{}", chat.id);
     let title = if saved { "Избранное".to_string() } else { chat.title.clone() };
     let open_title = title.clone();
     let time_str = model::format_timestamp(&chat.time, v.now);
@@ -558,23 +680,33 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
             .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
             .child(av)
             .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom))
+            .on_drawn_layout_tx(track_layout(v, row_key.clone()))
             .on_press_tx(v.on::<Telegram>(move |t, act| {
                 t.open_chat(id.clone(), open_title.clone(), act);
             }))
             .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, pt, act| {
                 t.menu_anchor.capture(pt, act.tx, None);
-                let mut m = t.model.borrow_mut();
-                m.show_accounts = false;
-                m.menu_for = None;
-                m.forward_for = None;
-                m.chat_menu_for = Some(id_ctx.clone());
+                t.dismiss_accounts(act);
+                t.dismiss_message_menu(act);
+                t.dismiss_forward(act);
+                {
+                    let mut m = t.model.borrow_mut();
+                    m.show_accounts = false;
+                    m.menu_for = None;
+                    m.forward_for = None;
+                    m.chat_menu_for = Some(id_ctx.clone());
+                }
+                t.last_chat_menu = Some(id_ctx.clone());
+                let target = t.chat_menu_rect();
+                let origin = unidtk_shell::surface::project_origin(t.menu_anchor.point_origin(20.0), target);
+                act.open_popup("tg-chat-menu", target, origin, 10.0, 11.0);
                 act.redraw();
             })),
     )
 }
 
 fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
-    let mut pane = col().key("telegram-main-pane").grow(1.0).min_w(0.0).h_full();
+    let mut pane = col().key("telegram-main-pane").w_full().h_full();
     pane = pane.child(main_header(v, model, body, ink));
     pane = pane.child(rule_h(ink).key("telegram-rule-top"));
 
@@ -646,9 +778,6 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
         );
     }
     pane = pane.child(thread_wrap);
-    if model.mention_query.is_some() && !model.members.is_empty() {
-        pane = pane.child(mention_popup(v, model, body, ink).key("telegram-mention-popup"));
-    }
     pane = pane.child(rule_h(ink).key("telegram-rule-bottom"));
     if model.composer_read_only() {
         return pane.child(row().key("telegram-read-only-composer").w_full().h(50.0).px(14.0).items_center()
@@ -674,11 +803,8 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
                 "×",
                 "Закрыть настройки",
                 false,
-                v.on::<Telegram>(|t, act| {
-                    t.model.borrow_mut().show_settings = false;
-                    act.redraw();
-                }),
-            ));
+                v.on::<Telegram>(|t, act| t.close_settings(act)),
+            ).key("telegram-settings-back").on_drawn_layout_tx(track_key(v, "telegram-settings-back")));
     } else if let Some(cid) = model.open_chat.as_deref() {
         if model.can_return_to_topics() {
             bar = bar.child(icon_btn(
@@ -687,7 +813,7 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
                 if model.open_thread_title.is_some() { "К темам" } else { "К связанным чатам" },
                 false,
                 v.on::<Telegram>(|t, act| t.back_to_topics(act)),
-            ));
+            ).key("telegram-back-btn").on_drawn_layout_tx(track_key(v, "telegram-back-btn")));
         }
         let saved = model.is_saved_chat(cid);
         if let Some(chat) = model.find_chat(cid) {
@@ -743,16 +869,19 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
             bar = bar.child(icon_btn(v, "↻", "Обновить список", false,
                 v.on::<Telegram>(|t, act| t.load_topics(false, false, act))).key("telegram-refresh-topics"));
             bar = bar.child(icon_btn(v, "☰", "Все сообщения", false,
-                v.on::<Telegram>(|t, act| t.open_all_messages(act))).key("telegram-all-messages"));
+                v.on::<Telegram>(|t, act| t.open_all_messages(act))).key("telegram-all-messages")
+                .on_drawn_layout_tx(track_key(v, "telegram-all-messages")));
         } else if peer.is_some_and(|chat| chat.is_forum) && !model.can_return_to_topics() {
             bar = bar.child(icon_btn(v, "#", "Темы форума", false,
-                v.on::<Telegram>(|t, act| t.show_topic_list(false, act))).key("telegram-open-topics"));
+                v.on::<Telegram>(|t, act| t.show_topic_list(false, act))).key("telegram-open-topics")
+                .on_drawn_layout_tx(track_key(v, "telegram-open-topics")));
         }
         if !(model.show_topics && model.linked_only) && peer.is_some_and(|c|
             c.has_subchats || matches!(c.kind.as_str(), "channel" | "supergroup"))
         {
             bar = bar.child(icon_btn(v, "⇄", "Связанные чаты и обсуждение", false,
-                v.on::<Telegram>(|t, act| t.show_topic_list(true, act))).key("telegram-linked-chats"));
+                v.on::<Telegram>(|t, act| t.show_topic_list(true, act))).key("telegram-linked-chats")
+                .on_drawn_layout_tx(track_key(v, "telegram-linked-chats")));
         }
         if !model.show_topics {
             bar = bar.child(icon_btn(
@@ -770,17 +899,27 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
             "Действия с чатом",
             model.chat_menu_for.as_deref() == Some(cid),
             v.on::<Telegram>(move |t, act| {
+                if t.model.borrow().chat_menu_for.as_deref() == Some(cid_menu.as_str()) {
+                    t.dismiss_chat_menu(act);
+                    return;
+                }
                 t.menu_anchor.clear();
-                let mut m = t.model.borrow_mut();
-                m.menu_for = None;
-                m.chat_menu_for = if m.chat_menu_for.as_deref() == Some(cid_menu.as_str()) {
-                    None
-                } else {
-                    Some(cid_menu.clone())
-                };
+                t.dismiss_accounts(act);
+                t.dismiss_message_menu(act);
+                t.dismiss_forward(act);
+                {
+                    let mut m = t.model.borrow_mut();
+                    m.menu_for = None;
+                    m.chat_menu_for = Some(cid_menu.clone());
+                }
+                t.last_chat_menu = Some(cid_menu.clone());
+                let target = t.chat_menu_rect();
+                let origin = t.menu_anchor.local_rect_or("telegram-chat-menu-btn", Placement { x: PANEL_W - 60.0, y: 10.0, w: 28.0, h: 28.0 });
+                let origin = unidtk_shell::surface::project_origin(origin, target);
+                act.open_popup("tg-chat-menu", target, origin, 9.0, 11.0);
                 act.redraw();
             }),
-        ));
+        ).key("telegram-chat-menu-btn").on_drawn_layout_tx(track_key(v, "telegram-chat-menu-btn")));
     } else {
         bar = bar.child(
             text("Telegram")
@@ -907,8 +1046,10 @@ fn topic_row(v: &View<'_>, topic: &ForumTopic, body: Family, ink: Color) -> El {
             if topic.is_forum { "Форум сообщества" } else { "Связанный чат" })
     } else { (format!("telegram-topic:{}", topic.thread_id), "#", "Тема") };
     let preview = if topic.preview.trim().is_empty() { hint.to_string() } else { topic.preview.clone() };
+    let track = key.clone();
     let mut r = row()
         .key(key)
+        .on_drawn_layout_tx(track_layout(v, track))
         .w_full()
         .px(10.0)
         .py(8.0)
@@ -1227,7 +1368,9 @@ fn media_tile(v: &View<'_>, msg: &Message, side: f32, body: Family, ink: Color) 
     } else {
         media_placeholder(msg, side, body, ink)
     };
-    cell.on_press_tx(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)))
+    let media_track = format!("telegram-media:{}", msg.id);
+    cell.on_drawn_layout_tx(track_layout(v, media_track))
+        .on_press_tx(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)))
         .on_secondary_press_local(v.on_secondary::<Telegram>(
             move |t, pt, act| t.open_message_menu(&menu_id, pt, act)))
 }
@@ -1348,8 +1491,10 @@ fn message_row(
     bubble = bubble.child(message_footer(v, message, is_read, body, ink));
 
     let msg_id = message.id.clone();
+    let row_track = format!("telegram-message:{}", message.id);
     let bubble = bubble
         .key(format!("telegram-message:{}", message.id))
+        .on_drawn_layout_tx(track_layout(v, row_track))
         .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, pt, act| {
             t.open_message_menu(&msg_id, pt, act);
         }));
@@ -1628,26 +1773,32 @@ fn inline_keyboard(v: &View<'_>, message_id: &str, rows: &[Vec<InlineButton>], b
     box_el
 }
 
-fn mention_popup(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
+fn mention_popup(v: &View<'_>, members: &[Member], frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let mut list = col()
-        .w_full()
+        .key("telegram-mention-popup")
+        .instant_changes()
+        .w(frame.w)
+        .h(frame.h)
         .px(10.0)
         .py(4.0)
         .gap(2.0)
-        .fill(v.theme.surface.alpha(0.96))
-        .border_sides([1.0, 0.0, 0.0, 0.0], ink.alpha(0.10));
-    for member in model.members.iter().take(5) {
+        .radius(9.0)
+        .fill(v.theme.surface.alpha(0.97))
+        .border(1.0, ink.alpha(0.12))
+        .border_layout()
+        .on_press(|_: &mut unidtk_shell::Host| {});
+    for member in members.iter().take(5) {
         let pick = member.clone();
         let sub = if member.username.is_empty() { String::new() } else { format!("@{}", member.username) };
         list = list.child(
-            row().w_full().px(8.0).py(5.0).gap(8.0).radius(7.0).items_center()
+            row().w_full().h(28.0).px(8.0).gap(8.0).radius(7.0).items_center()
                 .hover_fill(ink.alpha(0.09)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text(member.name.clone()).font(TextStyle::new(12.0, 500.0).family(body)).color(ink).single_line().truncate())
                 .child(text(sub).font(TextStyle::new(11.0, 400.0).family(body)).color(ink.alpha(0.5)).single_line().truncate())
                 .on_press_tx(v.on::<Telegram>(move |t, act| t.insert_mention(pick.clone(), act))),
         );
     }
-    list
+    unidtk_shell::surface::clip_el("telegram-mention-clip", frame, pose, list)
 }
 
 fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body: Family, ink: Color) -> El {
@@ -1657,7 +1808,8 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
         .w_full()
         .gap(5.0)
         .px(10.0)
-        .py(8.0);
+        .py(8.0)
+        .on_drawn_layout_tx(track_key(v, "telegram-composer-wrap"));
     if let Some(editing) = &model.editing {
         let val = model.message(editing).map(|m| m.text.clone()).unwrap_or_default();
         wrap = wrap.child(
@@ -1785,24 +1937,24 @@ fn composer_chip(
         .on_press_tx(on_clear)
 }
 
-fn account_popover(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
+fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let mut box_el = col()
         .key("telegram-accounts-popover")
-        .absolute(8.0, 48.0)
-        .w(240.0)
+        .instant_changes()
+        .w(frame.w)
+        .h(frame.h)
         .padding(6.0)
         .gap(2.0)
         .radius(11.0)
         .fill(v.theme.surface.alpha(0.98))
         .border(1.0, ink.alpha(0.15))
-        .border_layout()
-        .shadow(16.0, 42.0, Color::BLACK.alpha(0.45));
+        .border_layout();
     for acc in &model.accounts {
         let id = acc.id.clone();
         let active = acc.is_active;
         let sub = acc.username.as_deref().map(|u| format!("@{u}")).or_else(|| acc.phone.clone()).unwrap_or_default();
         box_el = box_el.child(
-            row().w_full().px(8.0).py(6.0).gap(8.0).radius(8.0).items_center()
+            row().w_full().h(40.0).px(8.0).gap(8.0).radius(8.0).items_center()
                 .fill(if active { v.theme.accent.alpha(0.14) } else { Color::TRANSPARENT })
                 .hover_fill(ink.alpha(0.09))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
@@ -1816,23 +1968,24 @@ fn account_popover(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El 
                     if !active {
                         t.switch_account(id.clone(), act);
                     } else {
-                        t.model.borrow_mut().show_accounts = false;
-                        act.redraw();
+                        t.dismiss_accounts(act);
                     }
                 })),
         );
     }
-    box_el = box_el.child(rule_h(ink)).child(menu_item(
+    let mut add = menu_item(
         v,
         "+ Добавить аккаунт",
         v.theme.accent,
         ink,
         v.on::<Telegram>(|t, act| t.add_account(act)),
-    ));
-    v.swallow(box_el)
+    );
+    add = add.h(32.0);
+    box_el = box_el.child(rule_h(ink)).child(add);
+    unidtk_shell::surface::clip_el("telegram-accounts-clip", frame, pose, v.swallow(box_el))
 }
 
-fn chat_context_menu(v: &View<'_>, widget: &Telegram, chat_id: &str, model: &Model, _body: Family, ink: Color) -> El {
+fn chat_context_menu(v: &View<'_>, _widget: &Telegram, chat_id: &str, model: &Model, frame: Placement, pose: MorphPose, _body: Family, ink: Color) -> El {
     let Some(chat) = model.find_chat(chat_id) else { return el() };
     let pinned = chat.favorite;
     let muted = chat.muted;
@@ -1840,21 +1993,20 @@ fn chat_context_menu(v: &View<'_>, widget: &Telegram, chat_id: &str, model: &Mod
     let unread = chat.unread > 0 || chat.is_marked_unread;
     let title = model.display_chat_title(chat).to_string();
     let cid = chat_id.to_string();
+    let menu_frame = frame;
 
-    let (x, y) = widget.menu_anchor.position(v.frame.w, v.frame.h, 214.0, 171.0, (v.frame.w - 226.0, 46.0));
     let menu = col()
         .key("telegram-chat-menu")
         .instant_changes()
         .keeps_text_selection()
-        .absolute(x, y)
-        .w(214.0)
+        .w(frame.w)
+        .h(frame.h)
         .padding(6.0)
         .gap(2.0)
         .radius(11.0)
         .fill(v.theme.surface.alpha(0.98))
         .border(1.0, ink.alpha(0.15))
         .border_layout()
-        .shadow(16.0, 42.0, Color::BLACK.alpha(0.45))
         .child(menu_item(v, if pinned { "Открепить чат" } else { "Закрепить чат" }, ink, ink, {
             let cid = cid.clone();
             v.on::<Telegram>(move |t, act| t.toggle_chat_pin(cid.clone(), !pinned, act))
@@ -1874,16 +2026,23 @@ fn chat_context_menu(v: &View<'_>, widget: &Telegram, chat_id: &str, model: &Mod
         .child(rule_h(ink))
         .child(menu_item(v, "Очистить историю", v.theme.status_error, ink, {
             v.on::<Telegram>(move |t, act| {
-                let mut m = t.model.borrow_mut();
-                m.chat_menu_for = None;
-                m.confirm = Some(ConfirmAction::ClearHistory { chat_id: cid.clone(), title: title.clone() });
+                let confirm = ConfirmAction::ClearHistory { chat_id: cid.clone(), title: title.clone() };
+                t.dismiss_chat_menu(act);
+                {
+                    let mut m = t.model.borrow_mut();
+                    m.confirm = Some(confirm.clone());
+                }
+                t.last_confirm = Some(confirm);
+                let target = CONFIRM_RECT;
+                let origin = unidtk_shell::surface::project_origin(menu_frame, target);
+                act.open_popup("tg-confirm", target, origin, 9.0, 12.0);
                 act.redraw();
             })
         }));
-    v.swallow(menu)
+    unidtk_shell::surface::clip_el("telegram-chat-menu-clip", frame, pose, v.swallow(menu))
 }
 
-fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, body: Family, ink: Color) -> El {
+fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let Some(message) = model.message(id) else { return el() };
     let rights = &widget.interaction;
     let copy = widget.can_copy_message(model, message);
@@ -1898,10 +2057,7 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, body: 
     let all_delete = rights.may(id, "can_be_deleted_for_all_users");
     let retry = message.outgoing && message.can_retry && message.sending_state.as_deref() == Some("failed");
     let checking = rights.checking;
-    let actions = [copy, reply, forward, edit, pin, self_delete, all_delete, retry, checking]
-        .into_iter().filter(|enabled| *enabled).count();
-    let height = 60.0 + 30.0 * actions as f32 + if self_delete || all_delete { 3.0 } else { 0.0 };
-    let (x, y) = widget.menu_anchor.position(v.frame.w, v.frame.h, 232.0, height, (v.frame.w - 246.0, 62.0));
+    let menu_frame = frame;
     let mut reactions = row().gap(4.0).px(4.0).py(4.0);
     for emoji in QUICK_REACTIONS {
         let chosen = message.reactions.iter().any(|r| r.emoji.as_deref() == Some(emoji) && r.chosen);
@@ -1920,15 +2076,14 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, body: 
         .key("telegram-message-menu")
         .instant_changes()
         .keeps_text_selection()
-        .absolute(x, y)
-        .w(232.0)
+        .w(frame.w)
+        .h(frame.h)
         .padding(6.0)
         .gap(2.0)
         .radius(12.0)
         .fill(v.theme.surface.alpha(0.98))
         .border(1.0, ink.alpha(0.15))
         .border_layout()
-        .shadow(18.0, 48.0, Color::BLACK.alpha(0.46))
         .child(reactions)
         .child(rule_h(ink));
     if retry {
@@ -1954,11 +2109,16 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, body: 
         let id = id.to_string();
         menu = menu.child(menu_item(v, "Переслать", ink, ink,
             v.on::<Telegram>(move |t, act| {
-                let mut m = t.model.borrow_mut();
-                m.menu_for = None;
-                m.forward_for = Some(id.clone());
-                drop(m);
+                t.dismiss_message_menu(act);
+                {
+                    let mut m = t.model.borrow_mut();
+                    m.forward_for = Some(id.clone());
+                }
+                t.last_forward = Some(id.clone());
                 t.forward_search.replace_text("");
+                let target = FORWARD_RECT;
+                let origin = unidtk_shell::surface::project_origin(menu_frame, target);
+                act.open_popup("tg-forward", target, origin, 9.0, 12.0);
                 act.tx.focus("telegram-forward-search", false);
                 act.redraw();
             })).key("telegram-message-forward"));
@@ -1987,10 +2147,10 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, body: 
         menu = menu.child(menu_item(v, label, v.theme.status_error, ink,
             v.on::<Telegram>(move |t, act| t.confirm_delete(id.clone(), true, act))).key("telegram-delete-everyone"));
     }
-    v.swallow(menu)
+    unidtk_shell::surface::clip_el("telegram-message-menu-clip", frame, pose, v.swallow(menu))
 }
 
-fn forward_picker(v: &View<'_>, widget: &Telegram, message_id: &str, model: &Model, body: Family, ink: Color) -> El {
+fn forward_picker(v: &View<'_>, widget: &Telegram, message_id: &str, model: &Model, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let q = widget.forward_search.text.trim().to_lowercase();
     let search = rune::text_input(&widget.forward_search, TextStyle::new(12.0, 400.0).family(body))
         .key("telegram-forward-search")
@@ -2002,7 +2162,8 @@ fn forward_picker(v: &View<'_>, widget: &Telegram, message_id: &str, model: &Mod
         .w_full()
         .min_w(0.0);
 
-    let mut list = col().w_full().gap(2.0).max_h(260.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    let list_h = (frame.h - 20.0 - 28.0 - 29.0 - 14.0).max(80.0);
+    let mut list = col().w_full().gap(2.0).h(list_h).scroll(rune::ScrollSpec { stick_bottom: false });
     let mut count = 0;
     let mut recipients = std::collections::HashSet::new();
     for chat in model.chats.iter().chain(model.archived_chats.iter()).chain(model.server_chats.iter())
@@ -2030,31 +2191,29 @@ fn forward_picker(v: &View<'_>, widget: &Telegram, message_id: &str, model: &Mod
                 .child(text("Чаты не найдены").font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.55))),
         );
     }
-    v.swallow(
+    let content = v.swallow(
         col().key("telegram-forward-picker")
-            .absolute((v.frame.w - 300.0) * 0.5, 90.0)
-            .w(300.0)
+            .instant_changes()
+            .w(frame.w)
+            .h(frame.h)
             .padding(10.0)
             .gap(7.0)
             .radius(12.0)
             .fill(v.theme.surface.alpha(0.98))
             .border(1.0, ink.alpha(0.15))
             .border_layout()
-            .shadow(18.0, 50.0, Color::BLACK.alpha(0.5))
             .child(
                 row().w_full().items_center().justify_between()
                     .child(text("Переслать в чат").font(TextStyle::new(13.0, 600.0).family(body)).color(ink))
-                    .child(icon_btn(v, "×", "Отмена", false, v.on::<Telegram>(|t, act| {
-                        t.model.borrow_mut().forward_for = None;
-                        act.redraw();
-                    }))),
+                    .child(icon_btn(v, "×", "Отмена", false, v.on::<Telegram>(|t, act| t.dismiss_forward(act)))),
             )
             .child(el().w_full().h(29.0).px(8.0).radius(8.0).border(1.0, ink.alpha(0.14)).border_layout().items_center().child(search))
             .child(list),
-    )
+    );
+    unidtk_shell::surface::clip_el("telegram-forward-clip", frame, pose, content)
 }
 
-fn confirm_dialog(v: &View<'_>, confirm: &ConfirmAction, body: Family, ink: Color) -> El {
+fn confirm_dialog(v: &View<'_>, confirm: &ConfirmAction, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let (heading, detail, ok_label) = match confirm {
         ConfirmAction::Delete { revoke, .. } => (
             if *revoke { "Удалить для всех?" } else { "Удалить для себя?" },
@@ -2079,31 +2238,27 @@ fn confirm_dialog(v: &View<'_>, confirm: &ConfirmAction, body: Family, ink: Colo
         ),
     };
     let action_color = if matches!(confirm, ConfirmAction::Forward { .. }) { v.theme.accent } else { v.theme.status_error };
-    el().key("telegram-confirm").absolute(0.0, 0.0)
-        .size(v.frame.w, v.frame.h)
-        .items_center()
-        .justify_center()
-        .fill(Color::BLACK.alpha(0.45))
-        .child(v.swallow(
-            col().w(300.0).padding(14.0).gap(10.0).radius(12.0)
-                .fill(v.theme.surface.alpha(0.99))
-                .border(1.0, ink.alpha(0.16)).border_layout()
-                .child(text(heading).font(TextStyle::new(14.0, 600.0).family(body)).color(ink))
-                .child(text(detail).font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.72)).wrap())
-                .child(
-                    row().w_full().gap(8.0).justify_end()
-                        .child(action_pill("Отмена", ink.alpha(0.09), ink, body, v.on::<Telegram>(|t, act| {
-                            t.model.borrow_mut().confirm = None;
-                            act.redraw();
-                        })))
-                        .child(action_pill(ok_label, action_color, v.theme.on_accent, body, v.on::<Telegram>(|t, act| {
-                            t.execute_confirm(act);
-                        }))),
-                ),
-        ))
+    let card = col().instant_changes().w(frame.w).h(frame.h).padding(14.0).gap(10.0).radius(12.0)
+        .fill(v.theme.surface.alpha(0.99))
+        .border(1.0, ink.alpha(0.16)).border_layout()
+        .child(text(heading).font(TextStyle::new(14.0, 600.0).family(body)).color(ink))
+        .child(text(detail).font(TextStyle::new(12.0, 400.0).family(body)).color(ink.alpha(0.72)).wrap())
+        .child(
+            row().w_full().gap(8.0).justify_end()
+                .child(action_pill("Отмена", ink.alpha(0.09), ink, body, v.on::<Telegram>(|t, act| t.dismiss_confirm(act))))
+                .child(action_pill(ok_label, action_color, v.theme.on_accent, body, v.on::<Telegram>(|t, act| {
+                    t.execute_confirm(act);
+                }))),
+        );
+    v.swallow(
+        el().key("telegram-confirm").absolute(0.0, 0.0)
+            .size(v.frame.w, v.frame.h)
+            .fill(Color::BLACK.alpha(0.45 * pose.opacity.clamp(0.0, 1.0)))
+            .child(unidtk_shell::surface::clip_el("telegram-confirm-clip", frame, pose, v.swallow(card))),
+    )
 }
 
-fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, body: Family, ink: Color) -> El {
+fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
     let open_p = lb.path.clone();
     let reveal_p = lb.path.clone();
     let media = if let Some(img) = v.image_file(&lb.path, 560.0) {
@@ -2119,8 +2274,8 @@ fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, body: Family, ink
         text("Загрузка…").font(TextStyle::new(13.0, 400.0).family(body)).color(ink)
     };
     let mut inner = col()
-        .w_full()
-        .h_full()
+        .w(frame.w)
+        .h(frame.h)
         .padding(16.0)
         .gap(10.0)
         .items_center()
@@ -2134,10 +2289,7 @@ fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, body: Family, ink
                         .child(action_pill("В проводнике", Color::WHITE.alpha(0.14), Color::WHITE, body, v.on::<Telegram>(move |t, act| t.reveal_local_file(reveal_p.clone(), act))));
                 }
                 controls
-            }.child(action_pill("Закрыть", Color::WHITE.alpha(0.18), Color::WHITE, body, v.on::<Telegram>(|t, act| {
-                    t.model.borrow_mut().lightbox = None;
-                    act.redraw();
-                }))),
+            }.child(action_pill("Закрыть", Color::WHITE.alpha(0.18), Color::WHITE, body, v.on::<Telegram>(|t, act| t.dismiss_lightbox(act)))),
         )
         .child(media);
     if !lb.caption.is_empty() {
@@ -2149,15 +2301,13 @@ fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, body: Family, ink
                 .truncate(),
         );
     }
-    el().key("telegram-lightbox")
-        .absolute(0.0, 0.0)
-        .size(v.frame.w, v.frame.h)
+    let surface = el().key("telegram-lightbox")
+        .w(frame.w)
+        .h(frame.h)
         .fill(Color::BLACK.alpha(0.84))
         .child(inner)
-        .on_press_tx(v.on::<Telegram>(|t, act| {
-            t.model.borrow_mut().lightbox = None;
-            act.redraw();
-        }))
+        .on_press_tx(v.on::<Telegram>(|t, act| t.dismiss_lightbox(act)));
+    unidtk_shell::surface::clip_el("telegram-lightbox-clip", frame, pose, surface)
 }
 
 fn auth_screen(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
@@ -2219,13 +2369,14 @@ fn auth_screen(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink
             v.on::<Telegram>(|t, act| t.submit_auth(act)),
         ));
     }
-    card = card.child(action_pill(
-        "Открыть настройки API / прокси",
-        ink.alpha(0.08),
-        ink,
-        body,
-        v.on::<Telegram>(|t, act| t.open_settings(act)),
-    ));
+    card = card
+        .child(action_pill(
+            "Открыть настройки API / прокси",
+            ink.alpha(0.08),
+            ink,
+            body,
+            v.on::<Telegram>(|t, act| t.open_settings(act)),
+        ).key("telegram-auth-settings-btn").on_drawn_layout_tx(track_key(v, "telegram-auth-settings-btn")));
 
     col().w_full().h_full()
         .child(row().w_full().h(44.0).px(12.0).items_center().justify_end().child(
@@ -2300,9 +2451,15 @@ fn settings_view(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, i
             .child(action_pill("Сохранить", v.theme.accent, v.theme.on_accent, body, v.on::<Telegram>(|t, act| t.save_settings(act))))
             .child(action_pill("Перезапустить клиент", ink.alpha(0.09), ink, body, v.on::<Telegram>(|t, act| t.restart_client(act))))
             .child(action_pill("Выйти из аккаунта", v.theme.status_error.alpha(0.16), v.theme.status_error, body, v.on::<Telegram>(|t, act| {
-                t.model.borrow_mut().confirm = Some(ConfirmAction::Logout);
+                let confirm = ConfirmAction::Logout;
+                t.model.borrow_mut().confirm = Some(confirm.clone());
+                t.last_confirm = Some(confirm);
+                let target = CONFIRM_RECT;
+                let origin = t.menu_anchor.local_rect_or("telegram-logout-btn", Placement { x: MAIN_RECT.x + 40.0, y: 240.0, w: 150.0, h: 32.0 });
+                let origin = unidtk_shell::surface::project_origin(origin, target);
+                act.open_popup("tg-confirm", target, origin, 9.0, 12.0);
                 act.redraw();
-            }))),
+            })).key("telegram-logout-btn").on_drawn_layout_tx(track_key(v, "telegram-logout-btn"))),
     );
 
     pane = pane.child(rule_h(ink));

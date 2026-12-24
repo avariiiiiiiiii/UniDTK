@@ -364,7 +364,8 @@ impl Player {
             self.close_overlay(act);
             return;
         }
-        self.library.context_menu = None;
+        self.library.dismiss_context_menu(act);
+        self.library.context_menu_closing = None;
         self.library.rename = None;
         self.graph.close_view();
         self.popup = Some(ActivePopup::Settings);
@@ -373,7 +374,8 @@ impl Player {
     }
 
     pub fn close_overlay(&mut self, act: &mut Act<'_>) {
-        self.library.context_menu = None;
+        self.library.dismiss_context_menu(act);
+        self.library.context_menu_closing = None;
         self.library.finish_rename(false, act);
         self.graph.close_view();
         act.close();
@@ -663,7 +665,8 @@ impl Widget for Player {
     }
 
     fn escape(&mut self, act: &mut Act<'_>) -> bool {
-        if self.library.context_menu.take().is_some() {
+        if self.library.context_menu.is_some() {
+            self.library.dismiss_context_menu(act);
             act.redraw();
             return true;
         }
@@ -686,7 +689,8 @@ impl Widget for Player {
     }
 
     fn outside(&mut self, act: &mut Act<'_>) -> bool {
-        if self.library.context_menu.take().is_some() {
+        if self.library.context_menu.is_some() {
+            self.library.dismiss_context_menu(act);
             act.redraw();
             return true;
         }

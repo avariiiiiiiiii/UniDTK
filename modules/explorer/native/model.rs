@@ -303,6 +303,8 @@ pub struct Model {
     pub thumbs_in_flight: usize,
     pub preview: Option<PreviewData>,
     pub context_menu: Option<ContextMenu>,
+    /// Snapshot drawn while the context menu folds back into its point/row.
+    pub context_menu_closing: Option<ContextMenu>,
     pub renaming_path: Option<String>,
     pub editing_address: bool,
     pub search_query: String,
@@ -338,6 +340,7 @@ impl Default for Model {
             thumbs_in_flight: 0,
             preview: None,
             context_menu: None,
+            context_menu_closing: None,
             renaming_path: None,
             editing_address: false,
             search_query: String::new(),
