@@ -328,7 +328,7 @@ impl Default for Model {
             drives_loaded: false,
             sort_col: SortColumn::Name,
             sort_asc: true,
-            view_mode: ViewMode::List,
+            view_mode: ViewMode::Grid,
             show_preview: false,
             selected: HashSet::new(),
             focus_path: None,

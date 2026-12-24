@@ -11,7 +11,7 @@ The module follows the vertical-slice layout. The Rust half in `modules/explorer
 | [lib.rs](../../modules/explorer/native/lib.rs) | `unidtk-native-explorer`: the `Explorer` widget, its events, keyboard shortcuts, tabs, search, preview, clipboard, and file operations. |
 | [model.rs](../../modules/explorer/native/model.rs) | Pure state (`Tab`, `Model`), natural sorting, path math, names, and byte formatting. |
 | [view.rs](../../modules/explorer/native/view.rs) | Rune rendering: tab bar, toolbar, sidebar, `virtual_rows` list/grid/search, preview pane, status bar, and context menu. |
-| [icons.rs](../../modules/explorer/native/icons.rs) | Inline stroke SVG paths tinted with the theme's ink tokens. |
+| [icons.rs](../../modules/explorer/native/icons.rs) | Inline stroke SVGs for the UI chrome plus the old WebView file/folder icon mapping (`icons/file-types/`, `icons/folders/`), tinted with theme ink tokens. |
 | [commands.rs](../../modules/explorer/rust/commands.rs) | The module, its 49-command table, and the functions behind it: listing, drives, places, clipboard, operations, search, thumbnails. |
 | [fs.rs](../../modules/explorer/rust/fs.rs), [files.rs](../../modules/explorer/rust/files.rs) | Directory listing; file info, shell open, create, rename, copy, delete. |
 | [preview.rs](../../modules/explorer/rust/preview.rs) | Preview metadata and the cached `get_image_thumbnail` decoder. |
@@ -42,7 +42,7 @@ Four entry points converge on the same `explorer-open` event:
 
 When the event arrives and is not a reconnect snapshot, `Explorer::open_for_path` normalises the path, calls `act.open_canvas_overlay((1120.0, 680.0))` on first open, then restores the saved sort and tabs. On subsequent opens it switches to a matching tab or opens the requested folder.
 
-The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas_overlay_frame`) and opens it through the same single `surface::Morph` clip morph as every other surface (r[shell.one-morph](../reference/shell.md#r-shell.one-morph)). `Widget::content` returns `None`; the overlay is drawn by `Widget::overlay`, and its context menu by `Widget::overlay_popup`.
+The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas_overlay_frame`) and opens it through the same single `surface::Morph` clip morph as every other surface (r[shell.one-morph](../reference/shell.md#r-shell.one-morph)). `Widget::content` returns `None`; the overlay is drawn by `Widget::overlay`, and its context menu by `Widget::overlay_popup`. The tab bar has no title label: it starts directly with the tabs.
 
 ---
 
@@ -78,13 +78,14 @@ The pair is saved through `explorer_sort_set` and restored at startup with `expl
 
 [view.rs](../../modules/explorer/native/view.rs) draws the whole overlay with schema-v5 theme tokens (r[theme.tokens-only](../reference/desk.md#r-theme.tokens-only)): a tab bar, toolbar, sidebar, center pane, optional preview pane, and a status bar with item counts and selected bytes.
 
-The layout switches between list and grid:
+The overlay opens in Grid view like the old WebView default; the toolbar switches between list and grid:
 
 - both modes use Rune's `virtual_rows`, so a folder with 10,000+ entries only builds the visible rows (#136);
-- grid rows are virtualized by row, with the column count derived from the center pane width;
+- grid columns start at the old 104 pt minimum and stretch (`grid_cell_width`) to fill the whole center area, so no empty column is left on the right; grid rows are virtualized by row;
+- list columns match the old WebView order and widths — Name (flexible), Size (96 pt, right aligned), Type (110 pt), Modified (148 pt) — aligned one-to-one with the sortable header;
 - the selected row and hover use `bg_elevated.alpha(...)`, which is visible on Sea Glass since session 175 (#481).
 
-Image files do not decode full-size images in the UI. The Explorer sets a debounced `thumb_due` (35 ms) after scrolling or selecting, and `pump_visible_thumbs` requests `get_image_thumbnail { path, maxPx }` for visible items only, at most four in flight. Ready thumbnails are cached on disk and loaded through `View::image_file`.
+File and folder icons follow the old `file-icons.js` tables: `file_icon_for` handles dotfiles, special names and extensions, and `folder_icon_for` recognises plain places, developer folders (`src`, `node_modules`, `.git`, `.cargo`, `.vscode`, build/assets) and named folders by name or path. Image files still do not decode full-size images in the UI. The Explorer sets a debounced `thumb_due` (35 ms) after scrolling or selecting, and `pump_visible_thumbs` requests `get_image_thumbnail { path, maxPx }` for visible items only, at most four in flight. Ready thumbnails are cached on disk and loaded through `View::image_file`; before a thumbnail is ready the item shows its file-type icon.
 
 ---
 
@@ -155,7 +156,7 @@ The overlay keeps its own clipboard (`paths`, `cut`) and also publishes paths to
 
 ## Step 10: Context menu and keyboard
 
-`overlay_popup` draws the context menu at the pointer's window coordinates (`PointerEvent::window_x/window_y`), clamped by the shell's `overlay_popup` layer. A right click on an item selects it and targets it; a right click on empty space targets the current folder.
+`overlay_popup` draws the context menu at the pointer's window coordinates (`PointerEvent::window_x/window_y`), clamped by the shell's `overlay_popup` layer, with the old `cm-*` action icons. A right click on an item selects it and targets it; a right click on empty space targets the current folder.
 
 - Item menu: Open, Open terminal, Rename, Copy, Cut, Copy path, Compress to ZIP / Extract here, Delete to Recycle Bin.
 - Empty-space menu: New folder, New file, Paste, Open terminal here, Refresh.

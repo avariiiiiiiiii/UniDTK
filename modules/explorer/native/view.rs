@@ -21,7 +21,7 @@ pub const SIDEBAR_W: f32 = 204.0;
 pub const PREVIEW_W: f32 = 252.0;
 pub const LIST_ROW_H: f32 = 34.0;
 pub const GRID_ROW_H: f32 = 118.0;
-pub const GRID_CELL_W: f32 = 112.0;
+pub const GRID_CELL_W: f32 = 104.0;
 pub const GRID_GAP: f32 = 6.0;
 pub const SEARCH_ROW_H: f32 = 46.0;
 pub const TAB_BAR_H: f32 = 38.0;
@@ -55,6 +55,14 @@ fn mono_style(theme: &Theme, size: f32) -> TextStyle {
 pub fn grid_columns(viewport_w: f32) -> usize {
     let usable = (viewport_w - 20.0).max(GRID_CELL_W);
     ((usable + GRID_GAP) / (GRID_CELL_W + GRID_GAP)).floor().max(2.0) as usize
+}
+
+/// Cell width that fills the whole content area (the old WebView grid used
+/// `repeat(auto-fill, minmax(104px, 1fr))`): no empty column is left on the right.
+pub fn grid_cell_width(viewport_w: f32, cols: usize) -> f32 {
+    let cols = cols.max(1) as f32;
+    let usable = (viewport_w - 20.0).max(GRID_CELL_W * cols + GRID_GAP * (cols - 1.0));
+    ((usable - GRID_GAP * (cols - 1.0)) / cols).max(80.0)
 }
 
 pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
@@ -138,7 +146,11 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
             .hover(theme.bg_elevated.alpha(if active { 0.14 } else { 0.07 }))
             .on_press_tx(v.on::<Explorer>(move |e, act| e.switch_tab(idx, act)))
             .child(v.svg(
-                if tab.path == MY_PC { icons::PC } else { icons::FOLDER },
+                if tab.path == MY_PC {
+                    icons::PC
+                } else {
+                    icons::folder_icon_for(&tab.title, &tab.path)
+                },
                 14.0,
                 if active { theme.accent } else { ink.alpha(0.65) },
             ))
@@ -199,13 +211,6 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
         .gap(6.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], sep)
-        .child(
-            text("ПРОВОДНИК")
-                .font(display_style(theme, 12.0, 600.0).tracking(0.8))
-                .color(ink.alpha(0.88))
-                .single_line()
-                .mr(6.0),
-        )
         .child(tabs_row)
         .child(add_tab)
         .child(close_overlay)
@@ -443,7 +448,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
         );
         for (i, place) in m.places.iter().enumerate() {
             let active = active_path.eq_ignore_ascii_case(&place.path);
-            let icon = if place.kind == "recycle" { icons::TRASH } else { icons::FOLDER };
+            let icon = icons::folder_icon_for(&place.name, &place.path);
             content = content.child(sidebar_row(
                 v,
                 format!("hit:exp-place:{i}"),
@@ -652,6 +657,7 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
     let count = tab.items.len();
     let mode = m.view_mode;
     let cols = grid_columns(main_w);
+    let cell_w = grid_cell_width(main_w, cols);
     let row_count = match mode {
         ViewMode::List => count,
         ViewMode::Grid => count.div_ceil(cols),
@@ -665,6 +671,7 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
         v.theme_rev,
         mode,
         cols,
+        cell_w.to_bits(),
         m.active_tab,
         m.renaming_path.clone(),
     );
@@ -694,7 +701,7 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
                         let Some(item) = tab.items.get(i) else { return el() };
                         render_list_row(&view, &m, item, i, main_w, rename_edit)
                     }
-                    ViewMode::Grid => render_grid_row(&view, &m, i, cols, main_w),
+                    ViewMode::Grid => render_grid_row(&view, &m, i, cols, main_w, cell_w),
                 }
             },
         )
@@ -723,11 +730,14 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
             ""
         }
     };
-    let col_btn = |key: &'static str, label: String, col_id: SortColumn, width: Option<f32>| {
+    let col_btn = |key: &'static str,
+                   label: String,
+                   col_id: SortColumn,
+                   width: Option<f32>,
+                   align_end: bool| {
         let mut cell = row()
             .key(key)
             .h(30.0)
-            .px(8.0)
             .items_center()
             .hover(theme.bg_elevated.alpha(0.08))
             .on_press_tx(v.on::<Explorer>(move |e, act| e.toggle_sort(col_id, act)))
@@ -739,6 +749,9 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
             );
         if let Some(w) = width {
             cell = cell.w(w);
+            if align_end {
+                cell = cell.justify_end();
+            }
         } else {
             cell = cell.grow(1.0).min_w(120.0);
         }
@@ -748,13 +761,15 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
     row()
         .w(main_w)
         .h(30.0)
-        .px(6.0)
+        .px(18.0)
+        .gap(12.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], sep)
-        .child(col_btn("hit:exp-sort-name", format!("Имя{}", arrow(SortColumn::Name)), SortColumn::Name, None))
-        .child(col_btn("hit:exp-sort-mod", format!("Изменён{}", arrow(SortColumn::Modified)), SortColumn::Modified, Some(138.0)))
-        .child(col_btn("hit:exp-sort-type", format!("Тип{}", arrow(SortColumn::Type)), SortColumn::Type, Some(72.0)))
-        .child(col_btn("hit:exp-sort-size", format!("Размер{}", arrow(SortColumn::Size)), SortColumn::Size, Some(88.0)))
+        .child(el().size(22.0, 22.0))
+        .child(col_btn("hit:exp-sort-name", format!("Имя{}", arrow(SortColumn::Name)), SortColumn::Name, None, false))
+        .child(col_btn("hit:exp-sort-size", format!("Размер{}", arrow(SortColumn::Size)), SortColumn::Size, Some(96.0), true))
+        .child(col_btn("hit:exp-sort-type", format!("Тип{}", arrow(SortColumn::Type)), SortColumn::Type, Some(110.0), false))
+        .child(col_btn("hit:exp-sort-mod", format!("Изменён{}", arrow(SortColumn::Modified)), SortColumn::Modified, Some(148.0), false))
 }
 
 fn render_list_row(
@@ -805,21 +820,29 @@ fn render_list_row(
             .min_w(0.0)
     };
 
-    let size_str = item.file_size.map(format_bytes).unwrap_or_default();
-    let type_str = if item.is_dir { "Папка".to_string() } else { item.ext.to_uppercase() };
-    let mod_str = item.modified_time.clone().unwrap_or_default();
+    let size_str = item
+        .file_size
+        .map(format_bytes)
+        .unwrap_or_else(|| if item.is_dir { "—".to_string() } else { String::new() });
+    let type_str = if item.is_dir {
+        "Папка".to_string()
+    } else if item.ext.is_empty() {
+        "Файл".to_string()
+    } else {
+        item.ext.to_uppercase()
+    };
+    let mod_str = item.modified_time.clone().unwrap_or_else(|| "—".to_string());
 
     let path_press = item.path.clone();
     let path_ctx = item.path.clone();
 
     let mut r = row()
         .key(format!("hit:exp-row:{index}"))
-        .w(main_w - 12.0)
+        .w(main_w)
         .h(LIST_ROW_H - 2.0)
-        .mx(6.0)
         .my(1.0)
-        .px(8.0)
-        .gap(8.0)
+        .px(18.0)
+        .gap(12.0)
         .radius(8.0)
         .items_center()
         .fill(if selected { theme.accent.alpha(0.18) } else { Color::TRANSPARENT })
@@ -839,28 +862,28 @@ fn render_list_row(
         .child(icon_el)
         .child(name_el)
         .child(
-            text(mod_str)
+            text(size_str)
                 .font(body_style(theme, 11.2, 400.0))
-                .color(ink.alpha(0.66))
-                .w(130.0)
-                .single_line()
-                .truncate(),
+                .color(ink.alpha(0.72))
+                .w(96.0)
+                .align(Align::End)
+                .single_line(),
         )
         .child(
             text(type_str)
                 .font(body_style(theme, 11.0, 400.0))
                 .color(ink.alpha(0.62))
-                .w(64.0)
+                .w(110.0)
                 .single_line()
                 .truncate(),
         )
         .child(
-            text(size_str)
+            text(mod_str)
                 .font(body_style(theme, 11.2, 400.0))
-                .color(ink.alpha(0.72))
-                .w(80.0)
-                .align(Align::End)
-                .single_line(),
+                .color(ink.alpha(0.66))
+                .w(148.0)
+                .single_line()
+                .truncate(),
         );
 
     if !is_renaming {
@@ -873,7 +896,7 @@ fn render_list_row(
     r
 }
 
-fn render_grid_row(v: &View<'_>, m: &Model, row_idx: usize, cols: usize, main_w: f32) -> El {
+fn render_grid_row(v: &View<'_>, m: &Model, row_idx: usize, cols: usize, main_w: f32, cell_w: f32) -> El {
     let tab = m.tab();
     let start = row_idx * cols;
     let end = (start + cols).min(tab.items.len());
@@ -887,12 +910,12 @@ fn render_grid_row(v: &View<'_>, m: &Model, row_idx: usize, cols: usize, main_w:
 
     for idx in start..end {
         let item = &tab.items[idx];
-        line = line.child(render_grid_tile(v, m, item, idx));
+        line = line.child(render_grid_tile(v, m, item, idx, cell_w));
     }
     line
 }
 
-fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize) -> El {
+fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell_w: f32) -> El {
     let theme = v.theme;
     let ink = v.ink;
     let selected = m.selected.contains(&item.path);
@@ -905,7 +928,7 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize) -> E
 
     col()
         .key(format!("hit:exp-tile:{index}"))
-        .size(GRID_CELL_W, GRID_ROW_H - 6.0)
+        .size(cell_w, GRID_ROW_H - 6.0)
         .padding(8.0)
         .gap(6.0)
         .radius(11.0)
@@ -934,10 +957,9 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize) -> E
             text(item.name.clone())
                 .font(body_style(theme, 11.2, if selected { 600.0 } else { 400.0 }).lh(11.2 * 1.25))
                 .color(if item.is_hidden { ink.alpha(0.62) } else { ink })
-                .w(GRID_CELL_W - 14.0)
+                .w((cell_w - 18.0).max(48.0))
                 .align(Align::Center)
-                .max_lines(2)
-                .truncate(),
+                .max_lines(2),
         )
 }
 
@@ -958,7 +980,7 @@ fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32
             }
         }
     }
-    let icon_svg = icons::icon_for_item(item.is_dir, &item.ext);
+    let icon_svg = icons::icon_for_item(item.is_dir, &item.name, &item.path);
     let icon_col = if item.is_dir {
         theme.accent
     } else if item.is_image() {
@@ -968,7 +990,7 @@ fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32
     } else {
         ink.alpha(0.75)
     };
-    let icon_sz = (side * 0.72).clamp(16.0, 34.0);
+    let icon_sz = (side * 0.72).clamp(16.0, 42.0);
     col()
         .size(side, side)
         .radius(radius)
@@ -997,7 +1019,7 @@ fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_
             let mut line = row().w_full().gap(8.0);
             for place in chunk {
                 let target = place.path.clone();
-                let icon = if place.kind == "recycle" { icons::TRASH } else { icons::FOLDER };
+                let icon = icons::folder_icon_for(&place.name, &place.path);
                 line = line.child(
                     row()
                         .key(format!("hit:exp-pc-place:{}", place.path))
@@ -1222,7 +1244,7 @@ fn render_search_row(v: &View<'_>, hit: &SearchHit, index: usize, main_w: f32) -
         .items_center()
         .hover(theme.bg_elevated.alpha(0.09))
         .on_press_tx(v.on::<Explorer>(move |e, act| e.open_search_hit(&open_path, is_dir, act)))
-        .child(v.svg(icons::icon_for_item(hit.is_dir, &hit.ext), 18.0, if hit.is_dir { theme.accent } else { ink.alpha(0.76) }))
+        .child(v.svg(icons::icon_for_item(hit.is_dir, &hit.name, &hit.path), 18.0, if hit.is_dir { theme.accent } else { ink.alpha(0.76) }))
         .child(
             col()
                 .grow(1.0)
@@ -1368,7 +1390,7 @@ fn preview_icon_box(v: &View<'_>, item: &FileItem) -> El {
         .items_center()
         .justify_center()
         .fill(v.theme.bg_elevated.alpha(0.05))
-        .child(v.svg(icons::icon_for_item(item.is_dir, &item.ext), 42.0, if item.is_dir { v.theme.accent } else { v.ink.alpha(0.75) }))
+        .child(v.svg(icons::icon_for_item(item.is_dir, &item.name, &item.path), 42.0, if item.is_dir { v.theme.accent } else { v.ink.alpha(0.75) }))
 }
 
 fn hash_box(
@@ -1468,6 +1490,23 @@ fn pill_btn(
 }
 
 pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
+    fn ctx_icon(action: &CtxAction) -> &'static str {
+        match action {
+            CtxAction::Open => include_str!("icons/menu/cm-open.svg"),
+            CtxAction::OpenTerminal => include_str!("icons/menu/cm-terminal.svg"),
+            CtxAction::NewFolder => include_str!("icons/menu/cm-new-folder.svg"),
+            CtxAction::NewFile => include_str!("icons/menu/cm-new-file.svg"),
+            CtxAction::Rename => include_str!("icons/menu/cm-rename.svg"),
+            CtxAction::Copy => include_str!("icons/menu/cm-copy.svg"),
+            CtxAction::Cut => include_str!("icons/menu/cm-cut.svg"),
+            CtxAction::Paste => include_str!("icons/menu/cm-paste.svg"),
+            CtxAction::CopyPath => include_str!("icons/menu/cm-copy-path.svg"),
+            CtxAction::CompressZip => include_str!("icons/menu/cm-compress.svg"),
+            CtxAction::ExtractZip => include_str!("icons/menu/cm-compress.zip.svg"),
+            CtxAction::Delete => include_str!("icons/menu/cm-delete.svg"),
+            CtxAction::Refresh => include_str!("icons/menu/cm-refresh.svg"),
+        }
+    }
     let m = widget.model.borrow();
     let menu = m.context_menu.as_ref()?;
     let theme = v.theme;
@@ -1504,7 +1543,7 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
         actions.push((CtxAction::Refresh, "Обновить (F5)", false));
     }
 
-    let menu_w = 216.0;
+    let menu_w = 232.0;
     let menu_h = 10.0 + actions.len() as f32 * 32.0;
     let x = menu.x.clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
     let y = menu.y.clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
@@ -1523,6 +1562,7 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
         .on_press(|_: &mut unidtk_shell::Host| {});
 
     for (idx, (act_kind, label, danger)) in actions.into_iter().enumerate() {
+        let icon = ctx_icon(&act_kind);
         list = list.child(
             row()
                 .key(format!("hit:exp-ctx-item:{idx}"))
@@ -1530,10 +1570,12 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
                 .min_h(32.0)
                 .px(10.0)
                 .py(5.0)
+                .gap(8.0)
                 .radius(8.0)
                 .items_center()
                 .hover(theme.bg_elevated.alpha(0.11))
                 .on_press_tx(v.on::<Explorer>(move |e, act| e.run_context_action(act_kind.clone(), act)))
+                .child(v.svg(icon, 15.0, if danger { theme.status_error } else { ink.alpha(0.8) }))
                 .child(
                     text(label.to_string())
                         .font(body_style(theme, 12.0, 400.0))
@@ -1543,4 +1585,19 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
         );
     }
     Some(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_cells_fill_the_whole_row() {
+        for width in [240.0f32, 420.0, 664.0, 916.0, 1100.0] {
+            let cols = grid_columns(width);
+            let cell = grid_cell_width(width, cols);
+            let used = 20.0 + cols as f32 * cell + (cols as f32 - 1.0) * GRID_GAP;
+            assert!((used - width).abs() < 0.01, "width {width}: cols={cols} cell={cell} used={used}");
+        }
+    }
 }
