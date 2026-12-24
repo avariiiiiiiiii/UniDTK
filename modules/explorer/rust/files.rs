@@ -227,6 +227,13 @@ fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 /// replaced; `MOVEFILE_COPY_ALLOWED` lets a file move to another drive.
 pub fn rename_path(from: &str, to: &str) -> Result<(), String> {
     let (from, to) = (Path::new(from), Path::new(to));
+    if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("destination path must not contain '..'".to_string());
+    }
+    let Some(name) = to.file_name().and_then(|n| n.to_str()) else {
+        return Err("destination must have a valid filename".to_string());
+    };
+    is_valid_filename(name)?;
     if destination_exists(to) {
         if is_case_only_rename(from, to) {
             return std::fs::rename(from, to).map_err(|e| format!("rename: {e}"));
@@ -643,5 +650,22 @@ mod tests {
         assert!(dest.join("real.txt").exists());
         assert!(!dest.join("link").exists(), "junction must not be copied");
         std::fs::remove_dir(&junction).unwrap();
+    }
+
+    #[test]
+    fn rename_rejects_parent_traversal_and_invalid_names() {
+        let root = Scratch::new("rename-guard");
+        let from = root.0.join("ok.txt");
+        std::fs::write(&from, "x").unwrap();
+
+        let traversal = root.0.join("..").join("escape.txt");
+        assert!(rename_path(path_str(&from), path_str(&traversal)).is_err());
+
+        let reserved = root.0.join("CON");
+        assert!(rename_path(path_str(&from), path_str(&reserved)).is_err());
+
+        let bad_char = format!("{}\\bad*name.txt", root.0.display());
+        assert!(rename_path(path_str(&from), &bad_char).is_err());
+        assert!(from.exists(), "source must remain untouched after rejected renames");
     }
 }

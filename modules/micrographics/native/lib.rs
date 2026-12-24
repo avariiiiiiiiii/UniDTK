@@ -25,6 +25,7 @@ pub static WIDGET: WidgetType = WidgetType {
     events: &["weather-update", "system-volume", "network-changed"],
     make,
     settings: Some(settings::make),
+    overlay_only: false,
 };
 
 const RETRY_DELAYS_SECS: [f64; 3] = [0.25, 1.0, 3.0];

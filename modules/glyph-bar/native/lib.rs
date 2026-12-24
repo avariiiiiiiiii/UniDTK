@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use unidtk_shell::theme::{derived, oklch_in_gamut, oklch_of};
 use unidtk_shell::widget::{Act, Edge, Init, Placement, Theme, View, Widget, WidgetType};
 
-pub static WIDGET: WidgetType = WidgetType { id: "glyph-bar", events: &["system-volume"], make, settings: None };
+pub static WIDGET: WidgetType = WidgetType { id: "glyph-bar", events: &["system-volume"], make, settings: None, overlay_only: false };
 
 fn make(init: &Init<'_>) -> Box<dyn Widget> {
     // Before the first read the page shows `{ level: 0, muted: false }`: an empty bar.
@@ -194,7 +194,11 @@ impl Widget for GlyphBar {
         let muted = self.volume.muted;
         // `justify-content: center` on a `column-reverse`: the stack's bottom edge.
         let bottom_gap = ((h - (side * SEGMENTS as f32 + GAP * (SEGMENTS as f32 - 1.0))) / 2.0).max(0.0);
-        let mut strip = el().key(format!("hit:glyph-bar:{}", v.id)).absolute(v.tile.x, v.tile.y).size(w, h);
+        // Keep a comfortable >= 28 pt horizontal pointer target even when the visual flat strip
+        // is narrow (14 pt) so LEDs are never 6-10 px click targets (#497).
+        let hit_w = w.max(28.0);
+        let pad_x = (hit_w - w) / 2.0;
+        let mut strip = el().key(format!("hit:glyph-bar:{}", v.id)).absolute(v.tile.x - pad_x, v.tile.y).size(hit_w, h);
         if !v.arranging {
             strip = strip.on_drag(v.on_drag::<GlyphBar>(|bar, drag, act| bar.gesture(drag, act)));
         }
@@ -205,7 +209,7 @@ impl Widget for GlyphBar {
         if slider {
             // The groove (`.gb-container::before`) and the level fill (`::after`):
             // darker tint on light pastel cards, luminous/accent fill on dark cards.
-            let (left, width) = (w * 0.22, w * 0.56);
+            let (left, width) = (pad_x + w * 0.22, w * 0.56);
             let groove = if light_card {
                 derived(surface, -0.08, 1.0, 0.0, 0.45)
             } else {
@@ -230,7 +234,7 @@ impl Widget for GlyphBar {
         for index in 0..SEGMENTS {
             let y = h - bottom_gap - (index as f32 + 1.0) * side - index as f32 * GAP;
             let led = if slider { jelly_bead(theme, index, lit, muted, side) } else { flat_led(theme, v.ink, index, lit, muted, side) };
-            strip = strip.child(led.absolute((w - side) / 2.0, y));
+            strip = strip.child(led.absolute((hit_w - side) / 2.0, y));
         }
         if slider {
             // `.gb-knob`: one light bead on the top lit LED; hidden (small and clear) at no level.
@@ -239,7 +243,7 @@ impl Widget for GlyphBar {
             let (_, c, hue) = oklch_of(surface);
             let rim = oklch_in_gamut(0.92, c * 0.5, hue, 1.0);
             let bottom = lit as f32 * (side + GAP) - GAP - side * 0.86;
-            let mut knob = el().absolute((w - size) / 2.0, h - bottom - size).size(size, size).radius(size / 2.0)
+            let mut knob = el().absolute((hit_w - size) / 2.0, h - bottom - size).size(size, size).radius(size / 2.0)
                 .radial_gradient([0.35, 0.25], [0.8 * size, 0.7 * size], [(0.0, Color::WHITE), (0.6, Color::WHITE.alpha(0.86)), (1.0, rim)])
                 .box_shadow(shadow(0.0, 1.0, 3.0, 0.0, derived(surface, -0.4, 1.0, 0.0, 0.45), false))
                 .opacity(if has_level { 1.0 } else { 0.0 })

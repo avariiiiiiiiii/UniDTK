@@ -1,53 +1,43 @@
-# Chapter 5. Controlling the WebView over CDP
+# Chapter 5. Controlling the native desktop host
 
-`udtk gui`, `udtk shot`, `udtk cdp-list`, and `udtk stop` talk to the WebView2 engine through the Chrome DevTools Protocol (CDP). CDP is a JSON protocol over WebSocket that the browser engine exposes on a local port. This chapter explains how the CLI finds the right window and drives it safely.
+`udtk gui`, `udtk shot`, `udtk host`, and `udtk stop` talk to the native Rune desktop host (`unidtk-desktop.exe`) through its inspector listener. The legacy WebView2 engine and its Chrome DevTools Protocol (CDP) endpoint were retired in session 162; the last CDP code in [opt/cli/main.rs](../../opt/cli/main.rs) was removed in session 175.
 
-## 5.1 Always on, and the port is discovered
+The inspector contract itself — listener shape, worker slots, metadata files, token-protected writes, and GPU PNG readback — is stated once in the IPC reference ([ipc.host-inspector](../reference/ipc.md#r-ipc.host-inspector)). This chapter covers how the CLI reaches it.
 
-WebView2 is started with a remote-debugging port. [core/kernel/main.rs](../../core/kernel/main.rs) decides the port in `pick_cdp_port()`:
+## 5.1 Finding the host
 
-1. Try `127.0.0.1:9222`. If it can be bound, use it.
-2. Otherwise bind port 0 and let the operating system choose a free port.
+The CLI asks the kernel's `ping` over the socket door for its host status (`host.mode`, `pid`, `inspectorPort`, `attached`, `ready`).
 
-The port is stored once (`CDP_PORT`) and published over the socket as `cdpPort` in the `ping` reply. The CLI never guesses. A stale or foreign process may hold 9222, and a blind guess would drive the wrong window. In one recorded probe, 9222 was held by a foreign listener and the app took port 54060, and the old `eval` command worked through it (see [H3](../history/rfcs/udtk-migration.md#h3-slices-s0-to-s5-former-109-to-1022)).
+- **Supervised mode (`host.mode == "native"`).** The host runs as a child of the kernel. The CLI reads the per-PID file `%LOCALAPPDATA%\UniDTK\host-inspector.<pid>.json` and checks that its `pid`, `port`, and `supervised` flag match the `ping` reply. A mismatch or a missing port fails the command; it never falls back to a stale file.
+- **Standalone mode (no kernel or `host.mode == "web"`).** `udtk host run` launches `unidtk-desktop.exe` directly and it writes `host-standalone.json` in the same data directory. The CLI verifies that the PID is alive and still `unidtk-desktop.exe` before connecting.
+- **Web mode without a standalone host.** The error names the mode and points to `udtk host run`. A failed native request never falls through to another transport.
 
-The browser arguments are assembled by `merge_browser_args()`. It keeps whatever `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` already holds, **except** an inherited `--remote-debugging-port=` or `--remote-allow-origins=`, and then appends the kernel's own arguments and `--remote-debugging-port=<port>`. The kernel no longer overwrites what the caller set. `--remote-allow-origins` is not set anywhere in the code: the old wildcard was removed (session records in [H3](../history/rfcs/udtk-migration.md#h3-slices-s0-to-s5-former-109-to-1022)).
+The token that authorizes input (`click`, `drag`, `quit`, `desk`, `bench`) is read from the same metadata file and added to the request body by the CLI. Open reads (`ping`, `tree`, `frames`, `hit`, `png`) carry no token; unauthenticated writes are refused by the host. The inspector is bound to loopback only.
 
-## 5.2 Finding the page, and refusing foreign windows
+## 5.2 What the CLI commands map to
 
-The CLI asks `cdpPort` of the app, through `ping`, and caches the answer for the process (`cdp_port()`). If the app does not publish a port (a build that is too old), the command fails with that reason; the port is never guessed. If the app does not answer at all, the error is `cannot determine the CDP port: app is not answering on 127.0.0.1:26540`.
+| CLI command | Inspector request | Token |
+| :--- | :--- | :---: |
+| `udtk host ping` | `ping` | no |
+| `udtk host tree` | `tree` | no |
+| `udtk host frames` | `frames` | no |
+| `udtk host hit <x> <y>` | `hit` | no |
+| `udtk host shot [path]` / `udtk shot [path]` | `png` | no |
+| `udtk host click <x> <y>` / `udtk gui click:<key-or-path>` | `click` | yes |
+| `udtk gui drag:<key-or-path>:<dx>:<dy>` | `drag` | yes |
+| `udtk host desk <id> <field>=<value>...` | `desk` | yes |
+| `udtk host bench [seconds]` | `bench` | yes |
+| `udtk host quit` | `quit` | yes |
 
-Then `cdp_ws_url()` in [opt/cli/main.rs](../../opt/cli/main.rs):
+`udtk shot` writes the PNG bytes locally; the host never writes an arbitrary path on its side. `udtk host run` is the only command that starts a standalone host, and it refuses when one already answers.
 
-1. Reads the target list over plain HTTP (`GET /json`, with `Host: 127.0.0.1`).
-2. Chooses the page whose URL is `http://tauri.localhost/` (the wallpaper document). A transient window, such as the location-permission host, is also a page, and must never be chosen by list order.
-3. **Refuses** any target whose URL does not start with `http://tauri.localhost`, with `CDP target is not the UniDTK page (url: ...); refusing to drive a foreign window`.
-4. Rewrites a `ws://localhost/...` address to `ws://127.0.0.1:<port>/...`, which WebView2 sometimes reports without a port.
+## 5.3 Safety boundaries
 
-## 5.3 One session per batch
+- A key or path in `gui` is resolved by the host from its committed Rune element tree. A click on a covered or outside-region target is refused unless `--force` is passed, and the receipt records that force was used.
+- The unauthenticated kernel proxies (`host_ping`, `host_tree`, `host_frames`, `host_hit`) stay on the socket door ([ipc.socket-read-only](../reference/ipc.md#r-ipc.socket-read-only)).
+- Long commands go off the UI door's main path as declared by the command table ([ipc.long-commands-off-thread](../reference/ipc.md#r-ipc.long-commands-off-thread)); `udtk gui` makes at most 50 sequential inspector requests per call.
+- `udtk cdp-list` is kept only as an explicit refusal pointing to `udtk host`; there is no CDP client left in the CLI.
 
-The `Cdp` structure in [opt/cli/main.rs](../../opt/cli/main.rs) holds **one** WebSocket and a counter of request ids. `udtk gui` opens it once and runs all its steps over that connection. Before this design, every call opened a new WebSocket, so one click cost five handshakes.
+## 5.4 History
 
-`Cdp::call` sends `{"id", "method", "params"}` and reads frames until it finds the reply with the same id. Frames without a matching id are progress events, and they are ignored on purpose. Each call has a 10 second deadline (`CDP response timeout for <method>`). A CDP error becomes `CDP error: <message>`.
-
-`Cdp::evaluate` calls `Runtime.evaluate` with `returnByValue` and `awaitPromise`. A JavaScript exception becomes `JS Exception: <text>`.
-
-## 5.4 Input conventions
-
-Mouse input is `Input.dispatchMouseEvent` in three steps: moved, pressed, released. The coordinates are **CSS pixels** straight from `getBoundingClientRect()`. CDP takes them **1:1**. Multiplying by `devicePixelRatio` would miss the target by a factor of 1.25 to 1.5, and the comment in `mouse_click` says so.
-
-Keyboard input is `Input.dispatchKeyEvent`, and the `press:` step emulates a **US keyboard**, independent of the system layout. The `code` is physical (`KeyA`, `Digit1`), and `vk` is the virtual key code. Only DOM `key` names are accepted (`Escape`, `ArrowLeft`, `Enter`). Aliases such as `Esc` or `Left` are refused, so each capability has one name. Text is entered with the `type:` step (`Input.insertText`), not with `press:`.
-
-## 5.5 The page harness
-
-The legacy WebView2 page previously defined `window.__UNIDTK_HARNESS__` (`core/ui/harness.js`, retired in session 162 when Tauri/WebView2 was removed in favor of the native Rune host inspector in [core/desktop/inspector.rs](../../core/desktop/inspector.rs)). The CLI kept three harness concepts:
-
-- `getSemanticTree()`: a list of the interactive elements, each with a numeric `id`, a `ref`, an accessible name, a `point` (the centre in CSS pixels), and an `occluded` flag with the `covering` element when something sits on top.
-- `getErrors(clear)`: the page errors collected since the last call. With `true`, the buffer is cleared.
-- `resolveTarget(target)`: maps a target string to a node. The order in the code is: a numeric id, then a stable reference `r<N>` (the `data-udtk-ref` attribute, which survives re-rendering), then `@testid`, and then the other locators.
-
-A node that has neither a test id nor an element id is marked `fragile: true`. The harness skips anything inside `.simulation-sandbox`, so that a diagnostic render is never offered as a target.
-
-## 5.6 Security boundary
-
-Honest statement, unchanged since the design decision of [Chapter 6](ch06-design-decisions.md#chapter-6-design-decisions): CDP was always on in legacy WebView2 builds (in native Rune builds `ping` reports `"cdpPort": null` and `udtk gui`/`udtk shot` automatically route through the authenticated native host inspector in [core/desktop/inspector.rs](../../core/desktop/inspector.rs)). When WebView2 was active, any local process of the same Windows user could connect to CDP and run JavaScript in the page; the boundary was the **Windows user account**, with Host-header checks and no CORS headers closing web-page access.
+The WebView2/CDP implementation is recorded in the migration history ([udtk migration](../history/rfcs/udtk-migration.md)). The old `pick_cdp_port()`, `merge_browser_args()`, and page harness were removed with WebView2; the rules they served are now stated in [ipc.md](../reference/ipc.md#r-ipc.host-inspector) and the shell contract ([shell.md](../reference/shell.md#r-shell.widget-contract)).

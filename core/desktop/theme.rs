@@ -174,7 +174,7 @@ impl Theme {
             on_accent: Color::WHITE,
             bg_base: color("#f2f4f7"),
             fg: color("#1e2230"),
-            bg_elevated: Color::WHITE,
+            bg_elevated: color("#1e2230"),
             scrim: color("#283046"),
             surface: color("#f2f4f7"),
             surface_deep: color("#e2e6ee"),
@@ -227,6 +227,12 @@ impl Theme {
         let legacy_v3_builtin = is_builtin && version < 4;
         if !legacy_v3_builtin {
             theme.apply(record, version < SCHEMA_VERSION);
+        }
+        // Stored Sea Glass / light custom records from earlier builds carried `#ffffff` as
+        // `bgElevRgb`, which vanishes over light surfaces (#481). Flip pure white to the
+        // theme's foreground ink whenever the panel surface is light.
+        if theme.is_light_surface() && theme.bg_elevated == Color::WHITE {
+            theme.bg_elevated = theme.fg;
         }
         if let Some(sizes) = record.get("sizes").and_then(Value::as_object) {
             for (id, size) in sizes {
@@ -695,5 +701,22 @@ mod tests {
         assert_eq!(v4_flat.look_str("mgLayout"), Some("bare"));
         let v4_jelly = Theme::normalize(&json!({ "id": "custom-2", "schemaVersion": 4, "material": "jelly", "mgLayout": "panel" }));
         assert_eq!(v4_jelly.look_str("mgLayout"), Some("panel"));
+    }
+
+    #[test]
+    fn sea_glass_bg_elevated_contrasts_on_light_surfaces() {
+        let sg = Theme::sea_glass();
+        assert!(sg.is_light_surface());
+        assert_ne!(sg.bg_elevated, Color::WHITE);
+        assert!(oklch_of(sg.bg_elevated).0 < 0.35, "Sea Glass bg_elevated must be dark");
+        // Stored legacy records with white bgElevRgb auto-correct on light surfaces.
+        let legacy = Theme::normalize(&json!({
+            "id": "sea-glass", "schemaVersion": 5, "bgElevRgb": "255, 255, 255",
+        }));
+        assert_eq!(legacy.bg_elevated, legacy.fg);
+        // Dark Nothing Classic keeps white bg_elevated.
+        let dark = Theme::nothing_classic();
+        assert!(!dark.is_light_surface());
+        assert_eq!(dark.bg_elevated, Color::WHITE);
     }
 }

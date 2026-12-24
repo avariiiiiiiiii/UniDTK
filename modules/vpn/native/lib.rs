@@ -16,7 +16,7 @@ use unidtk_shell::widget::{Act, Init, LocalTime, Surface, SurfaceSize, Theme, Vi
 
 mod settings;
 
-pub static WIDGET: WidgetType = WidgetType { id: "vpn", events: &[], make, settings: Some(settings::make) };
+pub static WIDGET: WidgetType = WidgetType { id: "vpn", events: &[], make, settings: Some(settings::make), overlay_only: false };
 
 fn make(_: &Init<'_>) -> Box<dyn Widget> {
     Box::new(Vpn::default())
@@ -494,13 +494,13 @@ impl Vpn {
     /// The panel height, `width` wide; `nested` is the compact form inside a host.
     fn panel_height(&self, theme: &Theme, width: f32, nested: bool) -> f32 {
         let error = self.status.as_ref().and_then(status_error);
-        let error_style = body(theme, 10.4);
+        let error_style = body(theme, 11.0);
         let error_width = width - if nested { 0.0 } else { 28.0 };
         let error_height = error.as_deref().map_or(0.0, |message| {
             let (_, measured) = rune::text::measure(message, &[], error_style, Some(error_width.max(1.0)));
-            measured.min(2.0 * 12.6)
+            measured.min(2.0 * 14.0)
         });
-        let mut height = 2.0 + 28.0 + 8.0 + 28.0 + 8.0 + 22.0;
+        let mut height = 2.0 + 28.0 + 8.0 + 30.0 + 8.0 + 28.0;
         if error.is_some() {
             height += 8.0 + error_height;
         }
@@ -547,8 +547,8 @@ impl Vpn {
                 .child(icon)
                 .child(
                     col().grow(1.0).min_w(0.0)
-                        .child(text(label.to_uppercase()).font(accent(theme, 10.4)).color(ink.alpha(0.8)).single_line())
-                        .child(text(line).font(body(theme, 10.4)).color(ink.alpha(0.4)).single_line().truncate()),
+                        .child(text(label.to_uppercase()).font(accent(theme, 11.0)).color(ink.alpha(0.88)).single_line())
+                        .child(text(line).font(body(theme, 11.0)).color(ink.alpha(0.62)).single_line().truncate()),
                 )
                 // Off stays pressable: with an empty or expired server list the tunnel is still
                 // the thing to switch off (`vpn_connect` accepts no key and takes the selected
@@ -558,11 +558,13 @@ impl Vpn {
                     vpn.toggle(next, act);
                 }));
 
-            let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(28.0).pl(8.0).pr(10.0).py(5.0).gap(6.0).radius(8.0).items_center().justify_between()
-                .fill(theme.bg_elevated.alpha(0.05)).border(1.0, theme.bg_elevated.alpha(0.08)).border_layout()
+            let mut button = row().key(format!("hit:vpn-server:{key}")).w_full().min_h(30.0).pl(8.0).pr(10.0).py(5.0).gap(6.0).radius(8.0).items_center().justify_between()
+                .fill(theme.bg_elevated.alpha(0.06)).border(1.0, theme.bg_elevated.alpha(0.14)).border_layout()
+                .hover(theme.bg_elevated.alpha(0.1))
+                .focusable(picker_enabled).focus_ring(2.0, 2.0, theme.accent)
                 .opacity(if picker_enabled { 1.0 } else { 0.55 })
-                .child(text(picker_label).font(body(theme, 10.4)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
-                .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.8)).single_line());
+                .child(text(picker_label).font(body(theme, 11.2)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
+                .child(text("⌄").font(body(theme, 12.8)).color(ink.alpha(0.82)).single_line());
             let revision = self.subscription_revision;
             if picker_enabled {
                 button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
@@ -587,7 +589,7 @@ impl Vpn {
             let picker = el().w_full().child(button);
 
             let notice = error.as_ref().map(|message| {
-                let error_style = body(theme, 10.4);
+                let error_style = body(theme, 11.0);
                 el().w_full().child(
                     text(message)
                         .font(error_style)
@@ -597,8 +599,8 @@ impl Vpn {
                 )
             });
 
-            let auto = row().w_full().pt(2.0).h(22.0).items_center().justify_between()
-                .child(text("АВТО").font(accent(theme, 9.6).tracking(0.48)).color(ink.alpha(0.5)))
+            let auto = row().w_full().pt(2.0).h(28.0).items_center().justify_between()
+                .child(text("АВТО").font(accent(theme, 11.0).tracking(0.48)).color(ink.alpha(0.68)))
                 .child(switch(v, format!("hit:vpn-auto:{key}"), auto_on, auto_pending, |vpn: &mut Vpn, act| {
                     let next = !vpn.auto_on();
                     vpn.set_auto(next, act);
@@ -744,15 +746,19 @@ fn body(theme: &Theme, size: f32) -> TextStyle {
     TextStyle::new(size, 400.0).family(Theme::family(theme.font_body)).lh_normal()
 }
 
-/// `.vpn-toggle`: 34 x 20, the knob 14 px 3 px in, green when on.
+/// `.vpn-toggle`: 44 x 28 hit target around a 38 x 22 pill track, 16 px white knob, focus ring
+/// and high-contrast off track (#522, #523, #481).
 fn switch(v: &View<'_>, key: String, on: bool, disabled: bool, press: impl Fn(&mut Vpn, &mut Act<'_>) + 'static) -> El {
     let theme = v.theme;
     // `transition: transform var(--dur-hover) ease`.
     let ease = v.motion.tween(v.motion.duration(unidtk_shell::widget::Token::Hover), unidtk_shell::motion::EASE);
-    let mut toggle = el().key(key).size(34.0, 20.0).radius(10.0)
-        .fill(if on { theme.status_ok } else { v.ink.alpha(0.22) })
-        .child(el().absolute(3.0, 3.0).size(14.0, 14.0).radius(7.0).fill(theme.bg_elevated).offset(if on { 14.0 } else { 0.0 }, 0.0).offset_motion(ease))
-        .opacity(if disabled { 0.6 } else { 1.0 });
+    let track = el().size(38.0, 22.0).radius(11.0)
+        .fill(if on { theme.status_ok } else { v.ink.alpha(0.36) })
+        .child(el().absolute(3.0, 3.0).size(16.0, 16.0).radius(8.0).fill(Color::WHITE).offset(if on { 16.0 } else { 0.0 }, 0.0).offset_motion(ease));
+    let mut toggle = col().key(key).size(44.0, 28.0).radius(14.0).items_center().justify_center()
+        .focusable(!disabled).focus_ring(2.0, 2.0, theme.accent)
+        .opacity(if disabled { 0.6 } else { 1.0 })
+        .child(track);
     if !disabled {
         toggle = toggle.on_press_tx(v.on(press));
     }

@@ -174,15 +174,26 @@ fn copy_within_budget(reader: &mut impl Read, writer: &mut impl std::io::Write, 
 }
 
 pub fn extract_single(archive_path: &Path, entry_name: &str, dest_dir: &Path) -> Result<std::path::PathBuf, String> {
+    extract_single_with_limit(archive_path, entry_name, dest_dir, MAX_EXTRACT_TOTAL_BYTES)
+}
+
+fn extract_single_with_limit(
+    archive_path: &Path,
+    entry_name: &str,
+    dest_dir: &Path,
+    limit: u64,
+) -> Result<std::path::PathBuf, String> {
     let file = File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Failed to read zip: {}", e))?;
 
     let mut entry = archive.by_name(entry_name).map_err(|e| format!("Entry not found: {}", e))?;
-    let safe_name = entry
-        .enclosed_name()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from(entry.mangled_name()));
-    let out_path = dest_dir.join(safe_name);
+    let Some(safe_name) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+        return Err(format!("Archive entry escapes destination: {}", entry.name()));
+    };
+    let out_path = dest_dir.join(&safe_name);
+    if !out_path.starts_with(dest_dir) {
+        return Err(format!("Archive entry escapes destination: {}", entry.name()));
+    }
 
     if entry.is_dir() {
         std::fs::create_dir_all(&out_path).map_err(|e| format!("Failed to create dir: {}", e))?;
@@ -191,7 +202,11 @@ pub fn extract_single(archive_path: &Path, entry_name: &str, dest_dir: &Path) ->
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent: {}", e))?;
         }
         let mut out_file = create_new_file(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file).map_err(|e| format!("Failed to write: {}", e))?;
+        if let Err(err) = copy_within_budget(&mut entry, &mut out_file, limit) {
+            drop(out_file);
+            let _ = std::fs::remove_file(&out_path);
+            return Err(err);
+        }
     }
 
     Ok(out_path)
@@ -400,6 +415,23 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!dest.join("b.bin").exists(), "partial file must be removed on limit");
+    }
+
+    #[test]
+    fn extract_single_rejects_traversal_and_enforces_size_limit() {
+        let root = Scratch::new("zip-single");
+        let dest = root.0.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let evil = root.0.join("evil.zip");
+        write_zip(&evil, &[("../escape.txt", b"boom")]);
+        assert!(extract_single(&evil, "../escape.txt", &dest).is_err());
+        assert!(!root.0.join("escape.txt").exists());
+
+        let big = root.0.join("big.zip");
+        write_zip(&big, &[("huge.bin", &[9u8; 64])]);
+        assert!(extract_single_with_limit(&big, "huge.bin", &dest, 32).is_err());
+        assert!(!dest.join("huge.bin").exists());
     }
 
     #[test]

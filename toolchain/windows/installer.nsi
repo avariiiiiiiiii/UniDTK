@@ -80,7 +80,7 @@ Section "Install"
   SetOutPath "$INSTDIR\fonts"
   File /r "${REPO_ROOT}\assets\fonts\*.*"
 
-  ; Module metadata/icons for native widgets, and retained UI folders for telegram & explorer.
+  ; Module metadata/icons for all native widgets.
   SetOutPath "$INSTDIR\modules\clock"
   File "${REPO_ROOT}\modules\clock\metadata.json"
   File "${REPO_ROOT}\modules\clock\icon.svg"
@@ -104,10 +104,10 @@ Section "Install"
   SetOutPath "$INSTDIR\modules\telegram"
   File "${REPO_ROOT}\modules\telegram\metadata.json"
   File "${REPO_ROOT}\modules\telegram\icon.svg"
-  File /r "${REPO_ROOT}\modules\telegram\ui\*.*"
 
   SetOutPath "$INSTDIR\modules\explorer"
-  File /r "${REPO_ROOT}\modules\explorer\ui\*.*"
+  File "${REPO_ROOT}\modules\explorer\metadata.json"
+  File "${REPO_ROOT}\modules\explorer\icon.svg"
 
   ; Project book (`udtk doc`).
   SetOutPath "$INSTDIR\book"

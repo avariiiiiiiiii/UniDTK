@@ -56,11 +56,7 @@ pub fn paint(card: El, theme: &Theme, tint: Color, radius: f32, expanded: bool, 
                 [(0.42, hi.alpha(0.0)), (1.0, derived(base, -0.07, 1.5, 0.02, theme.glass_depth * 0.75))],
             );
         }
-        let border_col = if theme.is_light_surface() {
-            hi.alpha(0.8)
-        } else {
-            theme.bg_elevated.alpha(theme.border_opacity.max(0.15))
-        };
+        let border_col = theme.bg_elevated.alpha(theme.border_opacity.max(0.16));
         return card.border(1.0, border_col);
     }
 
@@ -158,11 +154,11 @@ fn header(host: &Host, theme: &Theme, h: &Header<'_>, show_icon: bool, clip_radi
         .child(
             col().grow(1.0).min_w(0.0)
                 .child(text(h.name.to_string()).font(display_style(theme, 13.76, 500.0)).color(h.ink).single_line().truncate())
-                .child(text(h.desc.to_string()).font(style(theme, 10.56, 400.0)).color(h.ink.alpha(0.38)).single_line().truncate().mt(1.0)),
+                .child(text(h.desc.to_string()).font(style(theme, 11.2, 400.0)).color(h.ink.alpha(0.62)).single_line().truncate().mt(1.0)),
         )
         .child(
             el().size(16.0, 16.0)
-                .shape(crate::controls::glyph(&chevron, h.ink.alpha(if h.expanded { 0.5 } else { 0.22 }), 2.5))
+                .shape(crate::controls::glyph(&chevron, h.ink.alpha(if h.expanded { 0.68 } else { 0.48 }), 2.5))
                 .rotate(if h.expanded { std::f32::consts::FRAC_PI_2 } else { 0.0 })
                 .rotate_motion(turn),
         );

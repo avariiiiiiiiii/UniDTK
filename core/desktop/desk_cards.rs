@@ -236,15 +236,17 @@ fn style(theme: &Theme, size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).family(Theme::family(theme.font_body)).lh_normal()
 }
 
-/// `.shortcut-name`: 0.58 rem on 1.2 lines, at most two lines 68 px wide.
+/// `.shortcut-name`: 11 pt on 1.2 lines, at most two lines 68 px wide (#498).
+const NAME_SIZE: f32 = 11.0;
+
 fn name_style(theme: &Theme) -> TextStyle {
-    style(theme, 9.28, 400.0).lh(9.28 * 1.2)
+    style(theme, NAME_SIZE, 400.0).lh(NAME_SIZE * 1.2)
 }
 
 /// The lines a shortcut's name takes, one or two.
 fn name_lines(theme: &Theme, name: &str) -> f32 {
     let (_, h) = rune::text::measure(name, &[], name_style(theme), Some(68.0));
-    (h / (9.28 * 1.2)).round().clamp(1.0, 2.0)
+    (h / (NAME_SIZE * 1.2)).round().clamp(1.0, 2.0)
 }
 
 /// The SVG an element draws, tinted, or an empty box until the image cache has it.
@@ -263,7 +265,7 @@ fn grid_rows(theme: &Theme, items: &[Value]) -> Vec<f32> {
     names.chunks(4).map(|row| {
         let lines = row.iter().map(|name| name_lines(theme, name)).fold(1.0, f32::max);
         // 1 + 10 + 38 + 6 + the name + 8 + 1.
-        64.0 + lines * 9.28 * 1.2
+        64.0 + lines * NAME_SIZE * 1.2
     }).collect()
 }
 
@@ -282,12 +284,24 @@ pub fn folder_height(theme: &Theme, items: &[Value]) -> f32 {
     grid + if items.is_empty() { empty_note_height(theme) } else { 0.0 }
 }
 
-/// What a press on a shortcut does (`openShortcut`): everything goes through the shell as
-/// Explorer would open it. The page sends folders and "Explorer" to its own Explorer overlay,
-/// which the native host gets at G4; until then Windows Explorer opens them.
+/// What a press on a shortcut does (`openShortcut`): folders and "Explorer" open inside the
+/// native Explorer overlay when the `explorer` module is enabled; everything else launches
+/// through the Windows shell.
 fn launch(state: &mut Host, item: &Value) {
     let name = item["name"].as_str().unwrap_or_default();
-    let target = if name.trim().eq_ignore_ascii_case("explorer") { "explorer.exe" } else { item["target"].as_str().unwrap_or_default() };
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let is_explorer = name.trim().eq_ignore_ascii_case("explorer");
+    let explorer_enabled = !state.menu.disabled_modules.shown().is_some_and(|d| d.contains("explorer"));
+    if explorer_enabled && (is_explorer || kind.eq_ignore_ascii_case("folder")) {
+        let path = if is_explorer { "" } else { item["target"].as_str().unwrap_or_default() };
+        state.call("open_explorer", json!({ "path": path }), Box::new(|state: &mut Host, result, _tx: &mut Tx| {
+            if let Err(error) = result {
+                menu::error_toast(state, &format!("Не открылось: {error}"));
+            }
+        }));
+        return;
+    }
+    let target = if is_explorer { "explorer.exe" } else { item["target"].as_str().unwrap_or_default() };
     let args = item["args"].as_str().unwrap_or_default();
     state.call("launch_shortcut", json!({ "target": target, "args": args }), Box::new(|state: &mut Host, result, _tx: &mut Tx| {
         if let Err(error) = result {
@@ -446,12 +460,12 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
         let label = match renaming {
             // The box darkens the card with the scrim, so its text stays white, as it always drew.
             Some(rename) => el().w(68.0).px(4.0).py(2.0).radius(6.0).border(1.0, theme.accent).border_layout().fill(theme.scrim.alpha(0.4))
-                .child(crate::controls::text_field(&rename.edit, style(theme, 9.92, 400.0), Color::WHITE).single_line().key(format!("hit:rename:{item_id}"))
+                .child(crate::controls::text_field(&rename.edit, style(theme, NAME_SIZE, 400.0), Color::WHITE).single_line().key(format!("hit:rename:{item_id}"))
                     .on_edit(|state: &mut Host| &mut state.rename.as_mut().expect("renaming").edit)
                     .on_submit(|state: &mut Host, _tx: &mut Tx| finish_rename(state, true))),
             None => el().w(68.0).child(
                 text(name.clone()).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2)
-                    .color(if missing { theme.status_warn } else if light_open { ink.alpha(0.85) } else { ink.alpha(0.45) }),
+                    .color(if missing { theme.status_warn } else if light_open { ink.alpha(0.88) } else { ink.alpha(0.76) }),
             ),
         };
         let dragging = state.shortcut_drag.filter(|d| d.index == index && d.moved && state.open.as_deref() == Some(card.id.as_str()));
@@ -556,7 +570,7 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
     }
     if card.items.is_empty() {
         grid = grid.child(
-            el().w(BODY_W).py(10.0).child(text(EMPTY_NOTE).font(style(theme, 11.84, 400.0).lh(11.84 * 1.6)).color(ink.alpha(0.3)).align(Align::Center).wrap()),
+            el().w(BODY_W).py(10.0).child(text(EMPTY_NOTE).font(style(theme, 11.84, 400.0).lh(11.84 * 1.6)).color(ink.alpha(0.62)).align(Align::Center).wrap()),
         );
     }
     grid
@@ -597,7 +611,7 @@ pub fn nested_zone(state: &Host, desk: &Desk, theme: &Theme, ink: Color, host: &
         let arrow = [([12.0, 19.0], [12.0, 5.0]), ([5.0, 12.0], [12.0, 5.0]), ([12.0, 5.0], [19.0, 12.0])];
         let eject_id = child.clone();
         let head = row().w_full().min_h(20.0).items_center().justify_between()
-            .child(text(name.clone()).font(style(theme, 10.88, 400.0)).color(ink.alpha(0.6)))
+            .child(text(name.clone()).font(style(theme, 11.2, 400.0)).color(ink.alpha(0.75)))
             .child(
                 col().key(format!("hit:eject:{child}")).label(format!("Вынуть «{name}» на стол")).size(20.0, 20.0).radius(6.0).items_center().justify_center()
                     .hover(ink.alpha(0.1))

@@ -108,7 +108,7 @@ pub fn builtins() -> [Value; 2] {
             "id": "sea-glass", "name": "Sea Glass", "isBuiltin": true, "schemaVersion": SCHEMA_VERSION,
             "cardColorMode": "palette", "borderOpacity": 0.0,
             "accent": "#4a5fc1", "bgBase": "242, 244, 247", "fgRgb": "30, 34, 48", "onAccentRgb": "255, 255, 255",
-            "bgElevRgb": "255, 255, 255", "scrimRgb": "40, 48, 70", "surfaceRgb": "242, 244, 247", "surfaceDeepRgb": "226, 230, 238",
+            "bgElevRgb": "30, 34, 48", "scrimRgb": "40, 48, 70", "surfaceRgb": "242, 244, 247", "surfaceDeepRgb": "226, 230, 238",
             "statusOk": "#1a7f37", "statusWarn": "#9a6700", "statusError": "#c4402a", "statusInfo": "#0969da",
             "glassOpacity": 0.9, "glassRim": 0.85, "glassSheen": 0.6, "glassShadow": 0.6, "blur": 0,
             "radiusCard": 20, "radiusSurface": 30, "motionScale": 1.0, "motionProfile": "balanced",

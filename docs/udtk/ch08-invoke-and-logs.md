@@ -38,4 +38,4 @@ udtk logs --level ERROR          # expect [] when the app is healthy
 udtk logs --source frontend --limit 30
 ```
 
-`udtk logs` answers only as far as the journal goes. A page error that happened in the page itself is collected by the page harness and read with `getErrors`, which `gui` does for every step (see [Chapter 9](ch09-gui-driving-the-page.md#chapter-9-gui-driving-the-page)).
+`udtk logs` answers only as far as the journal goes. Runtime errors from the native desktop host go to the same journal; `udtk gui` returns the host's own receipt for every step (see [Chapter 9](ch09-gui-driving-the-page.md#chapter-9-gui-driving-the-native-desktop-host)).

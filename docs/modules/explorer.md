@@ -1,55 +1,48 @@
-# The Explorer Module: From an Open Request to a Directory Listing
+# The Explorer Module: From Win+E to a Native Overlay
 
-This chapter explains the `explorer` module step by step. It shows how the file manager window opens, how a folder path becomes a list of entries, how tabs, sorting, search, and preview are wired between the WebView and Rust, how file operations reach Win32 and the Shell, and how each step fails. After reading it you can follow any Explorer action from a click in the page to the call that performs it, and you know which Rust commands the page never calls.
+This chapter explains the `explorer` module as it works on the native Rune desk. It follows one request from `Win+E` or a desk folder shortcut through the shell's widget contract into the virtualized list, then through the Rust command table to Win32 and the Shell. After reading it you can follow any Explorer action from a key press to the call that performs it.
 
-The module follows the vertical-slice layout. The Rust half in `modules/explorer/rust/` does the Windows work; the UI half in `modules/explorer/ui/` owns the window state, the tabs, and the rendering. The two halves meet only through named commands ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)).
-
-Every mechanism here is taken from the code. Line numbers refer to the files as they are in this repository.
+The module follows the vertical-slice layout. The Rust half in `modules/explorer/rust/` does the Windows work; the native half in `modules/explorer/native/` owns the overlay state, tabs, rendering, and keyboard handling. The two halves meet only through named commands ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)).
 
 ## Files involved
 
 | File | Role |
 | :--- | :--- |
-| [fs.rs](../../modules/explorer/rust/fs.rs) | Directory listing and the `FileItem` record. |
-| [commands.rs](../../modules/explorer/rust/commands.rs) | The module, its command table, and the plain functions behind it: listing, drives, places, clipboard, operations, search index. |
-| [drives.rs](../../modules/explorer/rust/drives.rs), [files.rs](../../modules/explorer/rust/files.rs) | Drive enumeration; file info, shell open, create, rename, copy, delete. |
+| [lib.rs](../../modules/explorer/native/lib.rs) | `unidtk-native-explorer`: the `Explorer` widget, its events, keyboard shortcuts, tabs, search, preview, clipboard, and file operations. |
+| [model.rs](../../modules/explorer/native/model.rs) | Pure state (`Tab`, `Model`), natural sorting, path math, names, and byte formatting. |
+| [view.rs](../../modules/explorer/native/view.rs) | Rune rendering: tab bar, toolbar, sidebar, `virtual_rows` list/grid/search, preview pane, status bar, and context menu. |
+| [icons.rs](../../modules/explorer/native/icons.rs) | Inline stroke SVG paths tinted with the theme's ink tokens. |
+| [commands.rs](../../modules/explorer/rust/commands.rs) | The module, its 49-command table, and the functions behind it: listing, drives, places, clipboard, operations, search, thumbnails. |
+| [fs.rs](../../modules/explorer/rust/fs.rs), [files.rs](../../modules/explorer/rust/files.rs) | Directory listing; file info, shell open, create, rename, copy, delete. |
+| [preview.rs](../../modules/explorer/rust/preview.rs) | Preview metadata and the cached `get_image_thumbnail` decoder. |
 | [search.rs](../../modules/explorer/rust/search.rs), [clipboard.rs](../../modules/explorer/rust/clipboard.rs) | The search index; the Win32 clipboard formats. |
-| [hashing.rs](../../modules/explorer/rust/hashing.rs), [archive.rs](../../modules/explorer/rust/archive.rs), [preview.rs](../../modules/explorer/rust/preview.rs) | Hashes, ZIP archives, preview metadata. |
-| [registry.rs](../../modules/explorer/rust/registry.rs), [window.rs](../../modules/explorer/rust/window.rs) | The per-user shell overlay; parsing of the command line that asks for a folder. |
-| [explorer.js](../../modules/explorer/ui/explorer.js) | The controller `NothingExplorer`: navigation, rendering, selection, operations (2,621 lines). |
-| [tabs.js](../../modules/explorer/ui/tabs.js), [preview.js](../../modules/explorer/ui/preview.js), [context-menu.js](../../modules/explorer/ui/context-menu.js) | Tab manager, preview panel, context menu. |
-| [main.rs](../../core/kernel/main.rs), [ipc.rs](../../core/kernel/ipc.rs) | The kernel command dispatch and `open_explorer` event emission (`explorer-open`). *(The legacy `core/ui/` shell wrapper was retired in session 162; `modules/explorer/ui/` is retained as the reference UI pending native Rune porting.)* |
+| [hashing.rs](../../modules/explorer/rust/hashing.rs), [archive.rs](../../modules/explorer/rust/archive.rs) | Hashes and ZIP archives. |
+| [drives.rs](../../modules/explorer/rust/drives.rs), [registry.rs](../../modules/explorer/rust/registry.rs), [window.rs](../../modules/explorer/rust/window.rs) | Drive enumeration, the per-user file-manager verbs, and command-line path parsing. |
+| [metadata.json](../../modules/explorer/metadata.json), [icon.svg](../../modules/explorer/icon.svg) | Module identity and icon, next to the module like every other native module. |
+| [widget.rs](../../core/desktop/widget.rs), [shell.rs](../../core/desktop/shell.rs), [desk_cards.rs](../../core/desktop/desk_cards.rs) | The `overlay_only` widget type, `Widget::key`, `Act::open_canvas_overlay`, and shortcut routing. |
+| [main.rs](../../core/kernel/main.rs), [ipc.rs](../../core/kernel/ipc.rs) | The `open_explorer` command and the `explorer-open` event. |
+
+The legacy `modules/explorer/ui/` folder was retired in session 175; the module page and the installer no longer carry it.
 
 ---
 
 ## Step 1: How the explorer opens
 
-The explorer is an overlay on the desk, not a window of its own. Historically, the retired WebView2 shell (`core/ui/unidtk-core.js`) loaded `explorer.js` lazily with a dynamic import; `modules/explorer/ui/` is retained until the native Rune explorer port replaces it.
+The explorer is a full-canvas overlay on the native desk, not a window of its own. Nothing puts its id into the kernel: the shell learns that it mounts without a card from the widget contract.
 
-Four entry points all end in `openExplorer(path)`:
+- `unidtk_native_explorer::WIDGET` sets `overlay_only: true`, registers one kernel event (`explorer-open`), and has no resting `content()` ([modules/explorer/native/lib.rs](../../modules/explorer/native/lib.rs)). The shell's `sync` loop mounts every enabled `overlay_only` widget even though `desk.card(id)` is `None`, and keeps it in `widgets` so it receives its events ([core/desktop/shell.rs](../../core/desktop/shell.rs)).
+- The host exposes `Host::widget::<T>` for `virtual_rows` builders that need live widget fields (such as the rename `TextEdit`) next to `Host::widget_view`.
 
-1. **The `explorer-open` event.** The kernel's `open_explorer` command emits it through `unidtk_api::emit`.
-2. **The command line and the shell verbs.** The single-instance handler and the startup code both pass argv to `parse_open_arg`, then emit the same event.
-3. **A shortcut on the desk.** Desk shortcuts invoke `open_explorer` with the target path or `This PC`.
-4. **The `shell-open-explorer` and `unidtk-open-explorer` window events**, which carry an optional `detail.path`.
+Four entry points converge on the same `explorer-open` event:
 
-`parse_open_arg` in [window.rs](../../modules/explorer/rust/window.rs) understands `open <path>`, a bare drive or UNC path, and the explorer-style `/select,<file>` and `/e,<path>`. An empty result means `This PC`. The registry verbs of Step 11 pass `open "%1"`, so a folder double-clicked in Windows reaches this parser.
+1. **`Win+E`.** The backend's `hotkeys()` declares `Win+E` with `shows_desktop: true`; the kernel minimises windows and emits `explorer-open` with an empty path.
+2. **The `open_explorer` command.** Desk folder shortcuts and the "Explorer" shortcut call `open_explorer { path }`; the kernel emits `explorer-open` with that path ([desk_cards.rs](../../core/desktop/desk_cards.rs)).
+3. **The command line and the registry verbs.** The single-instance handler and `parse_open_arg` in [window.rs](../../modules/explorer/rust/window.rs) turn `open "%1"`, a drive path, or `/select,<file>` into the same event.
+4. **Any caller of `open_explorer` over IPC.** The write command is served only on the UI door, as before.
 
-Filename: modules/explorer/rust/window.rs
+When the event arrives and is not a reconnect snapshot, `Explorer::open_for_path` normalises the path, calls `act.open_canvas_overlay((1120.0, 680.0))` on first open, then restores the saved sort and tabs. On subsequent opens it switches to a matching tab or opens the requested folder.
 
-```rust
-pub fn parse_open_arg(args: &[String]) -> Option<String> {
-    // ... skips "--" flags, then:
-    if rest[0].eq_ignore_ascii_case("open") {
-        if rest.len() >= 2 { return Some(normalize_open_path(rest[1])); }
-        return Some(String::new());   // empty string means "This PC"
-    }
-    if looks_like_path(rest[0]) { return Some(normalize_open_path(rest[0])); }
-    None
-}
-```
-
-`openExplorer` shows the overlay through the surface manager, with the clicked element as the origin. If the controller is not ready yet, it waits once for `explorer-ready`. Then it adds a tab for the path, or switches to an existing tab that already has it. The controller itself is created when `explorer.js` loads: its constructor builds the tab manager, the preview panel, and the context menu, and then `init()` binds the events, restores the sort order and the tabs, and fills the sidebar.
+The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas_overlay_frame`) and opens it through the same single `surface::Morph` clip morph as every other surface (r[shell.one-morph](../reference/shell.md#r-shell.one-morph)). `Widget::content` returns `None`; the overlay is drawn by `Widget::overlay`, and its context menu by `Widget::overlay_popup`.
 
 ---
 
@@ -57,198 +50,154 @@ pub fn parse_open_arg(args: &[String]) -> Option<String> {
 
 Every navigation runs the same chain:
 
-1. `navigateTo(path)` (explorer.js line 283) normalizes drive input, so `c` and `c:` both become `C:\`. It marks the navigation in the tab, so an older, slower answer is discarded later.
-2. `scanDirectory(path)` (line 112) calls `invoke('scan_directory', { path })`.
-3. The kernel wrapper in [main.rs](../../core/kernel/main.rs) (line 994) is an `async fn`. It calls `explorer::commands::scan_directory`, which calls `fs::scan_directory_async`.
-4. `scan_directory_async` runs the blocking work on Tokio's blocking pool, so file I/O never runs on the window thread.
+1. `navigate(raw_path)` in [lib.rs](../../modules/explorer/native/lib.rs) normalises the input (`c` and `c:` become `C:\`), pushes it to the tab's history, clears the old selection and error, and bumps its navigation generation.
+2. `scan_active` sends `scan_directory { path }` with a 20 s timeout through `Act::call_within`.
+3. The kernel dispatches `scan_directory` from the command table, marked `read_ui(long, parallel)` so a slow disk never blocks the UI door or other widgets ([commands.rs](../../modules/explorer/rust/commands.rs)).
+4. `fs::scan_directory_async` runs the blocking `std::fs::read_dir` on the async runtime's blocking pool.
 
-Filename: modules/explorer/rust/fs.rs
+Each `FileItem` carries `name`, `path`, extension, `is_dir`, `is_hidden`, size, formatted created/modified times, and raw timestamps for sorting. Hidden and system entries are kept; only `desktop.ini` is dropped. The reply is accepted only if the tab still has the same id and `nav_gen`, so a slow answer for a folder the user already left is dropped.
 
-```rust
-pub async fn scan_directory_async(path: &str) -> Result<Vec<FileItem>, String> {
-    let path = path.to_string();
-    tokio::task::spawn_blocking(move || scan_directory(&path)).await...
-}
-
-pub fn scan_directory(path: &str) -> Result<Vec<FileItem>, String> {
-    // ... MY_PC and portable paths return an empty list
-    // ... "Path does not exist", "Not a directory" errors
-    let entries: Vec<FileItem> = std::fs::read_dir(&dir_path)
-        .map_err(|e| format!("Failed to read dir {}: {e}", dir_path.display()))?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| metadata_to_item(&e, DateStyle::default(), true))
-        .filter(|item| !item.name.eq_ignore_ascii_case("desktop.ini"))
-        .collect();
-    // ... logs the count, returns Ok(entries)
-}
-```
-
-The listing uses `std::fs::read_dir`, and each entry's attributes come from `entry.metadata()`. The one Windows-specific step is `MetadataExt::file_attributes()`: `metadata_to_item` (fs.rs line 42) reads the hidden bit (0x2) and the system bit (0x4). No direct Win32 call is made on this path.
-
-For each entry, `metadata_to_item`:
-
-- drops `desktop.ini` and keeps everything else, hidden and system files included;
-- stores a size for files only; folders get `None`;
-- converts the modified and created times to 100-nanosecond ticks since 1601 and formats them with `filetime_to_string`, which uses local time and the format `%m/%d/%Y %H:%M`;
-- keeps the raw seconds as `modified_time_raw` and `created_time_raw` for sorting;
-- drops the entry without a message if `entry.metadata()` fails.
-
-The record is `FileItem`: `name`, `path`, `is_dir`, `is_hidden`, `file_size`, the two display times, and the two raw times.
-
-Note: `get_drives` in `commands.rs` shows why blocking Windows calls are kept off the window thread. Volume and capacity queries can take a long time on a stale network drive, so the wrapper runs them on Tauri's blocking pool. The same rule is [kernel.no-blocking-main-thread](../reference/kernel.md#r-kernel.no-blocking-main-thread).
+A failed scan stores the Rust message in `tab.error`; the center pane then shows the error with three buttons: retry, back, and This PC (#134).
 
 ---
 
 ## Step 3: Sorting
 
-Sorting is done in the page. `sortItems` (explorer.js line 174) runs on every listing and every header click:
+Sorting lives in [model.rs](../../modules/explorer/native/model.rs) (`natural_cmp`, `sort_items`) and is applied to each listing and when a column header is clicked:
 
 - folders always come before files;
-- names compare with `Intl.Collator` set to `numeric: true`, so `file2` sorts before `file10`;
-- `size`, `modified` (the raw seconds), and `type` (the extension) compare as their names say; ties fall back to the name.
+- names compare naturally, so `file2` sorts before `file10`;
+- `size`, `modified` (raw timestamps), and `type` (extension) compare as their names say, with the natural name as the tie-breaker;
+- clicking the active column flips the direction; a new column starts ascending for `name` and `type`.
 
-`setSorting` (line 1798) sets the direction. Clicking the active column flips it. A new column starts ascending only for `name` and `type`. The pair is saved with `explorer_sort_set` after a 300 ms debounce (lines 1817-1825) and read back once at startup with `explorer_sort_get` (line 51). The kernel keeps it in `unidtk.redb` ([storage.md](../reference/storage.md)).
-
-Rust has a `sort_files` command with a different comparator (lowercase strings). The page never calls it.
+The pair is saved through `explorer_sort_set` and restored at startup with `explorer_sort_get` from the module's own store slice in `unidtk.redb` (r[storage.redb-only](../reference/storage.md#r-storage.redb-only)).
 
 ---
 
 ## Step 4: Rendering a listing
 
-`navigateTo` stores the sorted items in the tab and calls `renderFiles` (line 1061). That function drops `desktop.ini` again, shows an empty-folder label for an empty list, and draws either the grid or the list.
+[view.rs](../../modules/explorer/native/view.rs) draws the whole overlay with schema-v5 theme tokens (r[theme.tokens-only](../reference/desk.md#r-theme.tokens-only)): a tab bar, toolbar, sidebar, center pane, optional preview pane, and a status bar with item counts and selected bytes.
 
-Large folders are drawn in pieces so that one folder cannot stall the page:
+The layout switches between list and grid:
 
-```js
-const APPEAR_LIMIT = 24;   // later items appear without the stagger animation
-const RENDER_FIRST = 48;   // drawn at once
-const RENDER_CHUNK = 48;   // then 48 per animation frame; a newer render cancels the rest
-```
+- both modes use Rune's `virtual_rows`, so a folder with 10,000+ entries only builds the visible rows (#136);
+- grid rows are virtualized by row, with the column count derived from the center pane width;
+- the selected row and hover use `bg_elevated.alpha(...)`, which is visible on Sea Glass since session 175 (#481).
 
-Image files use the image itself as their icon, through `convertFileSrc(item.path)` with `loading="lazy"`, so each visible image in a folder is decoded as a thumbnail. Other files get an icon chosen by extension. Double-click calls `openItem`, a click calls `selectFile`, and the right button shows the context menu.
+Image files do not decode full-size images in the UI. The Explorer sets a debounced `thumb_due` (35 ms) after scrolling or selecting, and `pump_visible_thumbs` requests `get_image_thumbnail { path, maxPx }` for visible items only, at most four in flight. Ready thumbnails are cached on disk and loaded through `View::image_file`.
 
 ---
 
 ## Step 5: Tabs and history
 
-`TabManager` ([tabs.js](../../modules/explorer/ui/tabs.js)) keeps the tabs. A tab holds `id`, `path`, `title`, `history`, `historyIndex`, `items`, and `scrollTop`. The path `::MY_PC::` is the `This PC` tab.
+`Tab` keeps `id`, `path`, `title`, `history`, `history_index`, `items`, `loading`, `error`, `nav_gen`, and `scroll_y`. `::MY_PC::` is the This PC tab.
 
-- **Restore.** `restoreTabs()` calls `explorer_tabs_get`, which reads the saved list from the module's own slice of the database (`mods/explorer/tabs`). If nothing is saved, one `This PC` tab is opened.
-- **Save.** `_saveTabs()` runs after every add, switch, close, and navigation. It sends `[path, title]` pairs with `explorer_tabs_set`. It does nothing before the restore has finished, so an early `addTab` cannot overwrite the saved list.
-- **Close.** Closing the last tab opens `This PC`. Closing the active tab activates the tab that takes its index.
-- **Back, forward, up.** `goBack` and `goForward` move `historyIndex`. `goUp` removes the last segment, and at a drive root it goes to `This PC`. Keys: Alt+Left, Alt+Right, Backspace.
+- **Restore.** `explorer_tabs_get` returns the saved `(path, title)` pairs; if none exist, one This PC tab opens. Restoring sets `tabs_restored` before any save can run.
+- **Save.** `save_tabs` runs after add, switch, close, and navigation, sending `explorer_tabs_set` and ignoring the call before restore has finished.
+- **Close.** Closing the last tab opens This PC; closing the active tab activates the tab that takes its index.
+- **Back, forward, up.** `go_back`, `go_forward`, and `go_up` move through the tab's history; at a drive root, up goes to This PC.
 
-When a tab already holds items for the path, `navigateToSilent` (line 2244) draws the cached list at once and starts a background scan. The scan replaces the list only if it is still the current navigation. `_isNavigationCurrent` (lines 279-281) checks that the tab is active and that no newer navigation has started in it. A slow answer for a folder the user has left is therefore dropped.
+Keys: `Alt+Left`, `Alt+Right`, `Alt+Up`, `Backspace`, `Ctrl+T` (new tab), `Ctrl+W` (close tab).
 
 ---
 
 ## Step 6: Search
 
-Search has two halves. The Rust side keeps an in-memory index of one folder tree; the page sends queries and draws the results.
+Search has two halves: the Rust `SearchEngine` in [search.rs](../../modules/explorer/rust/search.rs) and the overlay's search state.
 
-**Building the index.** On the first query for a folder, the page calls `build_search_index` with the tab's path (line 2352). The index covers only that folder. `index_tree` in [search.rs](../../modules/explorer/rust/search.rs) walks it breadth-first, to 4 levels below the root, stops at 20,000 entries, and does not follow junctions (`is_reparse_point`). The command holds the index mutex for the whole crawl, so a query arriving during a rebuild waits for it.
-
-**Scoring.** `search` (line 172) compares lowercase strings. The first rule that matches gives the score:
-
-| Score | Match |
-| :--- | :--- |
-| 1.0 | the name equals the query |
-| 0.9 | the name starts with the query |
-| 0.7 | the name contains the query |
-| 0.5 | the full path contains the query |
-| 0.3 | the query letters appear in the name in order |
-
-The hits are sorted by score and cut to 100. `search_checked` then removes any hit whose path no longer exists.
-
-**The page.** The input waits 300 ms after the last keystroke (lines 1999-2003). A query under two characters closes the results and releases the index. A sequence token lets only the newest query draw. The first 30 results are drawn, with name and path passed through `escapeHtml`. A click opens the hit's parent folder and closes the search.
-
-`closeSearch()` (line 2364) is the only place the index is cleared (`clear_search_index`). Module shutdown does nothing, so the index lives in memory until then.
+- Typing two or more characters in the search box schedules `execute_search` after a 280 ms debounce. A shorter query clears the index and closes the results.
+- On the first query for the current folder, the overlay sends `build_search_index { root }` (`long`); the Rust side walks the folder to 4 levels and 20,000 entries without following junctions.
+- `search_files { query }` compares lowercase names with the same scoring rules as before (exact, prefix, contains, path contains, letters in order), sorts by score, cuts to 100, and checks that each hit still exists.
+- A sequence number lets only the newest query draw. Results are rendered with `virtual_rows`, and clicking a hit opens its folder and selects the file.
+- Closing search or closing the overlay clears the in-memory index with `clear_search_index`.
 
 ---
 
 ## Step 7: Selection, preview, and hashing
 
-`selectFile` (line 1305) handles plain, Ctrl, and Shift clicks. Shift selects a range in the sorted order from the last clicked item. Ctrl+A selects all.
+`click_item` handles plain, Ctrl, and Shift clicks. Shift selects a range from the anchor in sorted order; Ctrl+A selects all. The pointer handler reads the real Ctrl/Shift state through `GetKeyState`, so physical and inspector clicks behave the same.
 
-`PreviewPanel.showFile` ([preview.js](../../modules/explorer/ui/preview.js) line 12) follows the selection. For one item it shows the image (for image extensions) or a type icon, and fills size, type, and both times from the listing record. The file itself is not read. For several items it shows a synthetic entry with a count and no hash buttons.
+The preview pane (shown when toggled on and the overlay is at least 720 pt wide) follows the selection:
 
-The hash buttons call `hash_file_md5` or `hash_file_sha256` ([hashing.rs](../../modules/explorer/rust/hashing.rs)). Each opens the file and reads it in 8 KiB blocks into the digest. There is no size limit, no progress report, and no cancel. While it runs, the result line shows a counting label. A failure shows one fixed error label, and the cause is not shown. Both commands are `async` in the kernel, so they run off the window thread.
+- one image shows its cached thumbnail; other files show a type icon;
+- metadata lists type, size, created and modified times, and the hidden attribute;
+- text files request `get_text_preview { path, maxBytes: 16384 }` and show the first 1200 characters;
+- several selected items show the count and total size;
+- files have MD5 and SHA-256 buttons calling `hash_file_md5` / `hash_file_sha256` (`long, parallel`) with a 60 s timeout; a result can be clicked to copy it.
+
+The status bar shows `N objects`, and with a selection `selected: N (bytes)`, while the right side shows the current path or a busy label.
 
 ---
 
 ## Step 8: Opening files, folders, and terminals
 
-`openItem` (line 1266) decides what a double-click means:
+Double-click or `Enter` opens the focused item: a folder navigates, and a file calls `open_path_default`, which uses `ShellExecuteW` with the `open` verb. A failure becomes an error toast.
 
-1. A folder, or an entry named as the Recycle Bin, is navigated to.
-2. Otherwise `path_is_directory` is asked. A directory is navigated to.
-3. Otherwise `openFile` asks `path_is_directory` once more, then calls `open_path_default`.
+`open_terminal` opens the folder of the item (or the current folder) with Windows Terminal `wt -d`, then PowerShell, then `cmd /K`:
 
-`open_path_default` ([files.rs](../../modules/explorer/rust/files.rs) line 105) calls `ShellExecuteW` with the `open` verb and `SW_SHOWNORMAL`. A return value of 32 or less is an error, reported as `ShellExecute failed (n)`. `openFile` only writes that error to the console (explorer.js lines 1572-1576).
-
-`open_terminal` ([commands.rs](../../modules/explorer/rust/commands.rs) line 218) opens the folder of the item, or the parent of a file, or the home folder for `This PC`. It tries Windows Terminal (`wt -d`), then PowerShell with `-NoExit`, then `cmd /k`. Each attempt counts as a success if `spawn()` returned, not if the terminal works.
-
-Copy path calls the kernel command `set_clipboard_text`, which puts the text on the clipboard. If that fails, the page uses `navigator.clipboard`. Several selected paths are joined with CRLF. Send to Telegram dispatches a `telegram-send-file` event with the path.
+- PowerShell receives the folder through the environment variable `UNIDTK_TERM_DIR` instead of interpolating it into a command string (#135);
+- `cmd /K` relies on `current_dir` and passes no shell metacharacter path on the command line (#175).
 
 ---
 
 ## Step 9: Clipboard and file operations
 
-There are two clipboards. The page keeps `this.clipboard` (explorer.js line 33), which records whether the last action was a cut. The Windows clipboard receives the files only so that other programs can paste them.
+The overlay keeps its own clipboard (`paths`, `cut`) and also publishes paths to the Windows clipboard through `copy_to_clipboard`:
 
-**Copy and cut.** `copySelected` and `cutSelected` (lines 2520-2532) set the page clipboard and call `copy_to_clipboard`, which publishes a `CF_HDROP` block: a `DROPFILES` header and NUL-terminated wide paths, with an extra NUL at the end ([clipboard.rs](../../modules/explorer/rust/clipboard.rs) lines 54-77). Opening the Windows clipboard is retried ten times, 20 ms apart, because another process may hold it.
-
-**Paste.** `pasteFiles` (line 2534) uses the page clipboard, and reads the Windows clipboard only when that is empty. A cut calls `rename_path`; a copy calls `copy_path`. A copy onto its own source gets a `- Copy` name, or a numbered one (`_getUniqueCopyPath`, line 2499). Failures are collected and shown in the status line.
-
-**Delete.** `deleteSelected` (line 2406) calls `delete_to_recycle_bin` once per path. The Rust side runs `SHFileOperationW` with `FOF_ALLOWUNDO`, `FOF_NOCONFIRMATION`, and `FOF_SILENT`, so items go to the Recycle Bin without a prompt ([files.rs](../../modules/explorer/rust/files.rs) lines 310-341).
-
-**Rename.** `renameSelected` (line 2422) places an input over the name, with the part before the last dot selected. Enter or blur commits, Escape cancels. `rename_path` refuses to replace an existing path, except a case-only change of the same file, which is recognized by volume serial and file index (files.rs lines 172-233).
-
-**Copy.** `copy_path` (files.rs line 235) refuses a top-level junction or symbolic link and refuses a folder copied into itself. Inside a folder being copied, links are skipped without a message (lines 289-291).
-
-**Create.** `createFolder` and `createFile` (lines 1903 and 1926) try names in turn: `New Folder`, `New Folder (2)`, and so on, and `New File.txt`, `New File (2).txt`, and so on.
-
-Warning: `createFolder` assumes `create_directory` fails when the name is taken. It does not. `create_directory` calls `std::fs::create_dir_all` (files.rs lines 133-135), which succeeds for an existing directory. The first attempt therefore always succeeds, and the page refreshes the folder without creating anything. `createFile` is not affected: `create_empty_file` returns `already exists` (lines 137-141).
+- **Copy / Cut.** `Ctrl+C` and `Ctrl+X` set the local clipboard and publish `CF_HDROP`; the Windows clipboard receives every selected path.
+- **Paste.** `Ctrl+V` pastes the local clipboard if present, otherwise `paste_from_clipboard`; a cut calls `rename_path`, a copy calls `copy_path`, and copies onto an existing name get a `- Copy` suffix or a numbered variant from `unique_copy_name`.
+- **Delete.** `Delete` calls `delete_to_recycle_bin` (`long`) for each selected path, using `SHFileOperationW` with `FOO_ALLOWUNDO` and silence; the operation is logged/toasted on failure.
+- **Rename.** `F2` switches to the list view and makes the name editable in place; Enter commits, Escape cancels. The Rust side refuses `..` components and invalid file names (#194).
+- **New folder / New file.** The context menu asks for `Новая папка` / `Новый файл` through `next_free_name`, calls `create_directory` / `create_empty_file`, then starts inline rename. `create_directory` now fails when the path already exists, so the numbered loop works.
+- **Archives.** "Сжать в ZIP" calls `create_zip_archive`; for a ZIP target "Распаковать сюда" calls `extract_archive`. `extract_single` now refuses escaping entries through `enclosed_name` plus a destination prefix check and enforces the 4 GiB budget, removing partial files (#177).
 
 ---
 
-## Step 10: Archives
+## Step 10: Context menu and keyboard
 
-The archive code is complete in Rust and has no caller in the page.
+`overlay_popup` draws the context menu at the pointer's window coordinates (`PointerEvent::window_x/window_y`), clamped by the shell's `overlay_popup` layer. A right click on an item selects it and targets it; a right click on empty space targets the current folder.
 
-- `open_archive` reads the ZIP central directory and returns each entry with its sizes, plus totals.
-- `extract_archive` accepts an entry only through `enclosed_name()`, which rejects absolute paths and `..`, and checks that the joined path still starts with the destination. Bytes written are capped at 4 GiB, counted from what was actually produced. An entry that exceeds the cap is removed with its partial file; entries extracted before it stay on disk (archive.rs lines 76-124).
-- `create_archive` writes a Deflated ZIP. A folder becomes one empty directory entry; its contents are not walked (lines 172-173).
-- `is_zip_file` checks the signature `PK\x03\x04`.
+- Item menu: Open, Open terminal, Rename, Copy, Cut, Copy path, Compress to ZIP / Extract here, Delete to Recycle Bin.
+- Empty-space menu: New folder, New file, Paste, Open terminal here, Refresh.
+
+`Widget::key` receives unhandled keys while the Explorer is the open surface (r[shell.widget-contract](../reference/shell.md#r-shell.widget-contract)):
+
+| Key | Action |
+| :--- | :--- |
+| `Ctrl+C / X / V` | Copy, cut, paste |
+| `Ctrl+A` | Select all |
+| `Ctrl+T / Ctrl+W` | New tab / close tab |
+| `Ctrl+L` | Edit the address bar |
+| `Ctrl+F` | Focus search |
+| `F2 / F5` | Rename / refresh |
+| `Delete` | Move selection to the Recycle Bin |
+| `Alt+Left / Right / Up` | Back / forward / up |
+| `Backspace` | Up |
+| arrows, `Home`, `End`, `PageUp`, `PageDown` | Move selection (grid uses the column count) |
+| `Enter` | Open the focused item |
+
+Escape first closes the context menu, then cancels rename, then leaves address editing, then clears search; if none of those is open, the shell closes the overlay. A press outside closes the context menu first, otherwise the shell closes the overlay.
 
 ---
 
-## Step 11: The registry overlay
+## Step 11: Thumbnails and the cache
 
-At startup the kernel starts a background thread that calls `install_as_default_file_manager` (main.rs lines 2530-2535). It writes per-user keys under `HKCU\Software\Classes` only, which needs no administrator rights and does not touch `HKCR`. The keys cover `Directory`, `Drive`, `Folder`, the `explore` verbs, the directory background, and the Win+E class. Each verb sets an empty `DelegateExecute`, which skips Explorer's own handler so that the command line is used:
+`get_image_thumbnail` in [preview.rs](../../modules/explorer/rust/preview.rs) is a `read_ui(long, parallel)` command:
 
-Filename: modules/explorer/rust/registry.rs
-
-```rust
-let open_path = format!("\"{exe}\" open \"%1\"");
-set_open(DIR_OPEN, DIR_OPEN_CMD, &open_path);   // writes DelegateExecute="" and the command
-```
-
-A Start menu shortcut is installed too. `uninstall_as_default_file_manager` removes the same keys, but nothing calls it.
+- rejects files over 50 MiB and clamps the requested side to `32..=512` px;
+- decodes through the `image` crate under a global gate of at most four concurrent decodes;
+- keys the cache by path, size, modification time, and requested side (SHA-256 prefix), stored as PNG in `%LOCALAPPDATA%\UniDTK\cache\explorer-thumbs\` (r[install.data-in-localappdata](../reference/install.md#r-install.data-in-localappdata));
+- writes through a temporary file and an atomic rename, then prunes the cache to about 512 entries (oldest dropped down to 384).
 
 ---
 
-## Step 12: The socket door, the contract, and the lifecycle
+## Step 12: The command table, contract, and lifecycle
 
-**The commands.** The module declares its 44 commands in one table in [commands.rs](../../modules/explorer/rust/commands.rs) (`unidtk_api::module_commands!`), with the names the page calls. Two are `read_only` and also answered on the socket: `get_drives` and `get_user_places`. The other reads are `read_ui`, so a file preview or a hash never leaves through the unauthenticated socket, and the writes are reached only through the page. The search commands read the index the module holds.
+**The commands.** The module declares 49 commands in [commands.rs](../../modules/explorer/rust/commands.rs) (`unidtk_api::module_commands!`). Reads that touch the disk or files are marked `long` and/or `parallel` (`scan_directory`, `scan_directory_full`, `get_drives`, `get_folder_size`, hashes, archives, `get_text_preview`, `get_image_thumbnail`, `copy_path`, `delete_to_recycle_bin`, `build_search_index`). `read_only` socket commands stay limited to `get_drives`, `get_user_places`, and the sort/tab reads; file contents and mutations stay on the UI door (r[ipc.socket-read-only](../reference/ipc.md#r-ipc.socket-read-only)).
 
-**The contract.** The crate depends on `unidtk-api`, and on Tauri only for `tauri::async_runtime::block_on`, which drives the async bodies (`scan_directory`, `get_drives`). It does not depend on the kernel. The kernel serves every command of the table on a blocking thread, never on the window thread ([modules.command-table](../reference/modules.md#r-modules.command-table)).
+**The contract.** The Rust crate depends on `unidtk-api` only (no Tauri, no kernel). The native crate `unidtk-native-explorer` depends on `unidtk-shell` and `rune` only (r[modules.contract-only](../reference/modules.md#r-modules.contract-only), r[modules.no-module-to-module](../reference/modules.md#r-modules.no-module-to-module)). `toolchain/build.rs` checks that the native crate is declared in `toolchain/Cargo.toml` and registered in `core/desktop/main.rs`.
 
-**Drives.** `get_all_drives` ([drives.rs](../../modules/explorer/rust/drives.rs)) reads, for each present letter, the type with `GetDriveTypeW`, the label with `GetVolumeInformationW`, and the size with `GetDiskFreeSpaceExW`. A network drive is resolved to its UNC path through `WNetGetConnectionW`, loaded from `mpr.dll` at run time. The page waits 1,500 ms for this list, then falls back to `get_raw_drives`, which returns letters only (explorer.js lines 95-145).
-
-**Lifecycle.** `init` logs when the module is disabled and otherwise returns `Ok`; in diagnostic mode it calls `get_user_places` once. `shutdown` returns `Ok` at once and releases nothing. The kernel's registry starts and stops it with the others ([modules.lifecycle](../reference/modules.md#r-modules.lifecycle)).
-
-**Idempotence.** [modules.idempotent](../reference/modules.md#r-modules.idempotent) asks that commands be safe to repeat. `create_directory` is, and that is exactly why the New Folder loop in Step 9 never advances.
+**Lifecycle.** `init` captures the module store even when the module is disabled; the search engine stays empty when disabled. `shutdown` returns immediately. On reconnect (`on_connected`) an open overlay refreshes its current folder; `overlay_closed` clears transient state and the search index (r[modules.lifecycle](../reference/modules.md#r-modules.lifecycle)).
 
 ---
 
@@ -256,32 +205,22 @@ A Start menu shortcut is installed too. `uninstall_as_default_file_manager` remo
 
 | Operation | Where the failure goes |
 | :--- | :--- |
-| Listing a folder | The Rust message (`Path does not exist`, `Not a directory`, `Failed to read dir`) replaces the list in the empty-state text (explorer.js line 383). |
-| One entry's metadata | The entry is dropped without a message (fs.rs). |
-| Drives | After 1,500 ms the page falls back to raw drive letters. |
-| Search | Logged to the console; the results panel keeps its previous content. |
-| Rename, paste | Shown in the status line by `showOperationError`, with the Rust message. |
-| Delete, open file | Logged to the console only. Delete is per item and continues with the rest. |
-| Hash | One fixed error label, no cause. |
-| Terminal | Judged by whether the process started. |
+| Listing a folder | The center pane shows the Rust error with Retry, Back, and This PC buttons (#134). |
+| One entry's metadata | The entry is dropped silently by the Rust listing. |
+| Drives | Raw drive letters are seeded immediately; the full capacity scan fills in labels and bars when it answers (`long`). |
+| Thumbnail | Marked `Failed`; the item keeps its type icon. |
+| Search | An error toast; previous results stay until the next query. |
+| Rename, paste, new folder/file | Error toast with the Rust message. |
+| Hash | Error toast; the busy label resets. |
+| Open file / terminal | Error toast. |
+| ZIP extract | Error toast; escaping entries and over-budget files are refused and partial files removed. |
 
 ---
 
 ## Known gaps
 
-These gaps were seen in the code while writing this chapter.
-
-- **Names are inserted into markup without escaping.** `renderGrid` and `renderList` put `item.name` into `innerHTML` and `aria-label` (explorer.js lines 1188-1193 and 1235-1238). `escapeHtml` (line 17) is used only for search results (lines 2380-2382), although its comment says file names must never be parsed as markup. The characters that would open markup, `<`, `>`, and `"`, are on the invalid list of `is_valid_filename` (files.rs line 87), but the page does not call that function on listed names, so the code does not rely on it.
-- **Cut is a move only inside this window.** `copy_files_to_clipboard` takes a `_cut` argument and never reads it (clipboard.rs line 54). The Windows clipboard receives `CF_HDROP` alone, with no drop-effect flag, so another program or window sees a copy.
-- **New Folder never gets a number.** See the warning in Step 9.
-- **The Properties action cannot run.** `handleContextMenuAction('properties')` calls `showProperties`, which calls `previewPanel.showProperties` (explorer.js lines 1954-1957). `preview.js` does not define that method, and the context menu has no Properties entry, so the path is unreachable today.
-- **Open with opens the default verb.** `openFileWithSystem` calls `open_path_default`, which uses the `open` verb. No Open-with dialog is shown.
-- **Delete and open fail silently.** Both only log to the console, and delete asks for no confirmation.
-- **No text preview.** The preview panel shows images and metadata. `get_text_preview` is registered but has no caller (preview.rs line 62).
-- **No drag and drop.** There are no drag or drop handlers. The `.drop-overlay` style (explorer.css line 1370) is never made visible by any code.
-- **Hidden and system entries are not marked.** `is_hidden` is computed (fs.rs lines 52-57), but no UI code reads it.
-- **The Recycle Bin path is fixed to drive C.** `get_user_places` uses `C:\$Recycle.Bin` (commands.rs line 115), while `normalize_open_path` uses `SystemDrive` (window.rs lines 29-30).
-- **Commands with no page caller.** `sort_files`, `hash_file` (the CRC-32 variant), `get_file_preview`, `get_text_preview`, `get_file_icon`, `get_archive_info`, `is_zip_file`, `extract_archive`, `extract_archive_entry`, `create_zip_archive`, `get_folder_size`, `remove_from_search_index`, `get_search_suggestions`, `scan_directory_full`, `file_exists`, `clear_clipboard`, `is_drive_removable`, `get_unmounted_volumes`, `format_file_size`, `get_file_type_name`, `is_valid_filename`, and the portable-device commands are registered in the kernel but not called by the page. The portable-device commands are stubs that return empty lists (portable.rs).
-- **Two sort orders exist.** `sorting.rs` compares names as lowercase strings; the page uses a numeric collator (explorer.js line 178). Only the page order is used.
-- **`create_archive` does not add folder contents.** A folder becomes one empty entry (archive.rs lines 172-173).
-- **The uninstall path has no caller.** `uninstall_as_default_file_manager` is marked `dead_code` (registry.rs lines 247-248).
+- No drag and drop between Explorer and other windows.
+- Portable-device commands are stubs returning empty lists ([portable.rs](../../modules/explorer/rust/portable.rs)).
+- `uninstall_as_default_file_manager` still has no caller.
+- `create_archive` packs a folder as one empty directory entry rather than walking its contents.
+- No multi-window Explorer; one overlay and its tabs.

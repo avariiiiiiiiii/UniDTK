@@ -13,14 +13,14 @@ This is the book about `udtk`, the command-line bridge of **UniDTK** (Unified De
 - [Chapter 2. How a command travels](ch02-how-a-command-travels.md)
 - [Chapter 3. The two doors, and why writes stay on the UI door](ch03-the-two-doors-and-why-writes-stay-on-the.md)
 - [Chapter 4. The WebSocket door](ch04-the-websocket-door.md)
-- [Chapter 5. Controlling the WebView over CDP](ch05-controlling-the-webview-over-cdp.md)
+- [Chapter 5. Controlling the native desktop host](ch05-controlling-the-webview-over-cdp.md)
 - [Chapter 6. Design decisions](ch06-design-decisions.md)
 
 **Part II. Commands**
 
 - [Chapter 7. The command map](ch07-the-command-map.md)
 - [Chapter 8. `invoke` and `logs`](ch08-invoke-and-logs.md)
-- [Chapter 9. `gui`: driving the page](ch09-gui-driving-the-page.md)
+- [Chapter 9. `gui`: driving the native desktop host](ch09-gui-driving-the-page.md)
 - [Chapter 10. `shot` and `cdp-list`](ch10-shot-and-cdp-list.md)
 - [Chapter 11. `doctor`: the diagnostic loop](ch11-doctor-the-diagnostic-loop.md)
 - [Chapter 12. `tasks`, `autostart`, and `path`](ch12-tasks-autostart-and-path.md)

@@ -387,26 +387,26 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
     let jelly = theme.is_light_surface();
     let (w, h) = (v.frame.w, v.frame.h);
     let radius = theme.radius_surface;
-    let border_col = if jelly { Color::WHITE.alpha(0.8) } else { theme.bg_elevated.alpha(0.12) };
-    let sep_col = if jelly { v.ink.alpha(0.12) } else { theme.bg_elevated.alpha(0.08) };
+    let border_col = theme.bg_elevated.alpha(if jelly { 0.16 } else { 0.12 });
+    let sep_col = if jelly { v.ink.alpha(0.14) } else { theme.bg_elevated.alpha(0.1) };
     let (grain, grain_size) = v.grain();
 
     let title_style = TextStyle::new(12.0, 500.0)
         .family(Theme::family(theme.font_display))
         .tracking(0.8)
         .lh(12.0 * 1.2);
-    let desc_style = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
+    let desc_style = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
 
     let cross = [([18.0, 6.0], [6.0, 18.0]), ([6.0, 6.0], [18.0, 18.0])];
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);
     let close_btn = col()
         .key(format!("hit:mp3-close:{}", v.id))
         .label("Закрыть")
-        .size(22.0, 22.0)
-        .radius(11.0)
+        .size(28.0, 28.0)
+        .radius(14.0)
         .items_center()
         .justify_center()
-        .hover(if jelly { Color::WHITE.alpha(0.4) } else { theme.bg_elevated.alpha(0.1) })
+        .hover(theme.bg_elevated.alpha(0.12))
         .hover_motion(hover_anim, hover_anim)
         .child(el().size(14.0, 14.0).shape(glyph(&cross, v.ink.alpha(0.65), 2.2)))
         .on_press_tx(v.on::<Player>(|p, act| p.close_overlay(act)));
@@ -511,8 +511,8 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
             .justify_center()
             .child(
                 text(format!("Ошибка загрузки плейлистов: {err}"))
-                    .font(TextStyle::new(10.0, 400.0).family(Theme::family(theme.font_body)).lh_normal())
-                    .color(v.ink.alpha(0.7))
+                    .font(TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal())
+                    .color(v.ink.alpha(0.75))
                     .align(Align::Center)
                     .wrap(),
             );
@@ -529,7 +529,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
 
     // Tile 0: "Добавить" dashed card.
     let plus = [([12.0, 5.0], [12.0, 19.0]), ([5.0, 12.0], [19.0, 12.0])];
-    let add_name_style = TextStyle::new(10.0, 400.0)
+    let add_name_style = TextStyle::new(11.0, 400.0)
         .family(Theme::family(theme.font_body))
         .tracking(0.2)
         .lh_normal();
@@ -566,7 +566,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
         }));
     tiles.push(add_tile);
 
-    let name_style = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
+    let name_style = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
     for (idx, playlist) in player.library.playlists.iter().enumerate() {
         let pid = playlist["id"].as_str().unwrap_or_default().to_string();
         let display_name = playlist_name(playlist, idx);
@@ -602,7 +602,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
             .as_ref()
             .is_some_and(|r| r.playlist_id == pid);
         let label_el = if is_renaming {
-            let rename_style = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
+            let rename_style = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
             el().w(col_w)
                 .mt(4.0)
                 .px(4.0)
@@ -811,7 +811,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
     let y = menu.at.1.clamp(6.0, (v.canvas.1 - menu_h - 6.0).max(6.0));
 
     let label_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
-    let dim_font = TextStyle::new(10.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
+    let dim_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
     let hover_bg = if jelly { Color::WHITE.alpha(0.55) } else { theme.bg_elevated.alpha(0.09) };
     let sep_col = if jelly { v.ink.alpha(0.12) } else { theme.bg_elevated.alpha(0.08) };
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);

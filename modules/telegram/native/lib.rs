@@ -70,6 +70,7 @@ pub static WIDGET: WidgetType = WidgetType {
     ],
     make,
     settings: None,
+    overlay_only: false,
 };
 
 fn make(_: &Init<'_>) -> Box<dyn Widget> {

@@ -31,7 +31,7 @@ pub fn host_cmd(args: &[String]) -> Result<String, String> {
         }
         "quit" => quit()?,
         "desk" => desk(&args[2..])?,
-        _ => return Err("usage: udtk host [run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|desk <id> <field>=<value>...|quit]".into()),
+        _ => return Err("usage: udtk host [run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|drag <x> <y> <dx> <dy>|desk <id> <field>=<value>...|quit]".into()),
     };
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
 }

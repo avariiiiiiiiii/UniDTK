@@ -203,16 +203,17 @@ pub fn handles(look: &crate::controls::Look, at: Placement, special: bool) -> Ve
     out
 }
 
-/// `.widget-instance-remove`: a 22 px round "×" 5 px inside the card's top right, or centred
-/// above a narrow card so it never covers the top handle or drag shaft.
+/// `.widget-instance-remove`: a 28 px hit target round "×" inside the card's top right, or
+/// centred above a narrow card so it never covers the top handle or drag shaft (#531).
 pub fn remove_button(look: &crate::controls::Look, at: Placement, key: String) -> El {
     let cross = [([18.0, 6.0], [6.0, 18.0]), ([6.0, 6.0], [18.0, 18.0])];
-    let (x, y) = if at.w < 32.0 { ((at.w - 22.0) / 2.0, -26.0) } else { (at.w - 27.0, 5.0) };
-    col().key(key).label("Убрать виджет").absolute(x, y).size(22.0, 22.0).radius(11.0)
-        .fill(look.scrim.alpha(0.48)).border(1.0, look.elev.alpha(0.18))
-        .hover_fill(look.status_error.alpha(0.72)).hover_border(look.elev.alpha(0.32))
+    let (x, y) = if at.w < 36.0 { ((at.w - 28.0) / 2.0, -32.0) } else { (at.w - 32.0, 4.0) };
+    col().key(key).label("Убрать виджет").absolute(x, y).size(28.0, 28.0).radius(14.0)
+        .fill(look.scrim.alpha(0.64)).border(1.0, look.elev.alpha(0.24))
+        .hover_fill(look.status_error.alpha(0.85)).hover_border(look.elev.alpha(0.38))
+        .focusable(true).focus_ring(2.0, 2.0, look.accent)
         .items_center().justify_center()
-        .child(el().size(12.0, 12.0).shape(crate::controls::glyph(&cross, look.fg.alpha(0.82), 2.4)))
+        .child(el().size(12.0, 12.0).shape(crate::controls::glyph(&cross, rune::Color::WHITE.alpha(0.92), 2.4)))
 }
 
 /// The dots of the arrange grid: one every 32 px in 22 % ink, the canvas's background

@@ -1,18 +1,16 @@
 # Chapter 10. `shot` and `cdp-list`
 
 ```bash
-udtk shot [path] [--json|-j] [-q|--quiet] [-o|--output <path>]
+udtk shot [path] [--output <path>] [--json|-j] [-q|--quiet] [--host]
 udtk cdp-list
 ```
 
-`shot` asks CDP for a PNG (`Page.captureScreenshot`, from the surface, optimised for speed). The default file is `unidtk_YYYY-MM-DD_HH-MM-SS.png` in the **Screenshots** folder of the user, found through `SHGetKnownFolderPath`. If that folder cannot be created, it tries `Pictures\Screenshots`, then `Pictures`, and then the system temporary directory. A name that already exists gets `_1` to `_100` appended. A path without an extension gets `.png`. A relative path is taken from the current directory.
+`shot` asks the native host inspector for a PNG (`png`), which captures an offscreen GPU readback with true per-pixel alpha, and saves the bytes locally. The default file is `unidtk_host_YYYY-MM-DD_HH-MM-SS_<pid>.png` in the **Screenshots** folder of the user, found through `SHGetKnownFolderPath`. If that folder cannot be created, it tries `Pictures\Screenshots`, then `Pictures`, then the system temporary directory. A path without an extension gets `.png`. A relative path is taken from the current directory.
 
-Before writing, the file is checked: it must start with the PNG signature and be at least **1024 bytes**. Otherwise the error is `corrupted screenshot received (size: N bytes, expected valid PNG)`. If writing to the chosen place fails, the file goes to the temporary directory, and the output gives the path that was actually used.
+The reply is bounded by the inspector's 8 MiB / 16 MP limit and must start with the PNG signature; a malformed payload is rejected. An explicit output path is created exclusively, so an existing file is refused instead of overwritten. If writing fails, a partially written file is removed.
 
-`-q` prints only the absolute path. `--json` prints `{"ok": true, "path": ..., "bytes": N}`.
+`-q` / `--quiet` prints only the absolute path. Otherwise the JSON reply from the host is printed with the base64 payload removed and the saved `path` added. `--host` is accepted and targets the same native host; `--output` / `-o` names the file.
 
-When CDP is not reachable, the error carries a hint, and the hint tells two cases apart: `UniDTK application is not running. Start it via 'udtk run' or 'schtasks /run /tn UniDTK'` when the socket also fails, and `UniDTK core is running, but WebView2 CDP (port N) is not responding.` when only CDP fails.
+When the host is not reachable, the errors come from the native inspector resolution described in [Chapter 5](ch05-controlling-the-webview-over-cdp.md): missing or mismatched `host-inspector.<pid>.json`, a dead standalone PID, or kernel `host.mode == "web"` without a standalone host. There is no WebView2/CDP fallback.
 
-`cdp-list` prints the JSON list of CDP targets from `GET /json`.
-
-The native host is targeted automatically by `udtk shot` when the kernel's `ping` reports `host.mode == "native"`, or explicitly with `udtk shot --host [path]` / `udtk host shot [path]`. The inspector captures an offscreen true-alpha GPU readback (`capture: "wgpu-offscreen"`) and returns bounded PNG bytes; the CLI validates the signature and saves them locally. An explicit path is created exclusively, so an existing file is refused. Without a path it chooses a timestamp and process id in the same Screenshots directory. Native capture never falls back to WebView2 CDP. See [the inspector contract](../reference/ipc.md#r-ipc.host-inspector).
+`cdp-list` is retired. It returns an error explaining that WebView2 CDP is gone and points to `udtk host ping` or `udtk host tree`. The canonical surface commands are `udtk host` and `udtk gui` (Chapter 9). See [the inspector contract](../reference/ipc.md#r-ipc.host-inspector).

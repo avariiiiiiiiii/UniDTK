@@ -320,9 +320,9 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
     let jelly = theme.is_light_surface();
     let active_mode = PlayMode::from_flags(player.auto_shuffle, player.ai_dj_pref);
     let hover_anim = v.motion.tween(v.motion.duration(Token::Transient), STANDARD);
-    let accent_font = TextStyle::new(10.0, 500.0).family(Theme::family(theme.font_display)).tracking(0.4).lh_normal();
-    let accent_bold = TextStyle::new(10.0, 600.0).family(Theme::family(theme.font_display)).tracking(0.4).lh_normal();
-    let small_accent = TextStyle::new(9.0, 500.0).family(Theme::family(theme.font_display)).lh_normal();
+    let accent_font = TextStyle::new(11.0, 500.0).family(Theme::family(theme.font_display)).tracking(0.4).lh_normal();
+    let accent_bold = TextStyle::new(11.0, 600.0).family(Theme::family(theme.font_display)).tracking(0.4).lh_normal();
+    let small_accent = TextStyle::new(11.0, 500.0).family(Theme::family(theme.font_display)).lh_normal();
 
     // 1. Mode selector (3 pills).
     let active_bg = if jelly { v.ink } else { theme.bg_elevated.alpha(0.95) };
@@ -498,7 +498,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                                 row()
                                     .w_full()
                                     .h(4.0)
-                                    .child(el().grow(frac.max(0.0001)).h(4.0).radius(2.0).fill(if jelly { v.ink } else { theme.bg_elevated }))
+                                    .child(el().grow(frac.max(0.0001)).h(4.0).radius(2.0).fill(v.ink))
                                     .child(el().grow((1.0 - frac).max(0.0001))),
                             ),
                     ),
@@ -515,7 +515,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                 .fill(if jelly { Color::WHITE.alpha(0.45) } else { theme.scrim.alpha(0.25) })
                 .border(1.0, if jelly { v.ink.alpha(0.1) } else { theme.bg_elevated.alpha(0.06) });
             if let Some(ref err) = player.settings.model_error {
-                let err_font = TextStyle::new(9.5, 400.0).family(Theme::family(theme.font_body)).lh(12.5);
+                let err_font = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh(14.0);
                 model_box = model_box.child(text(err.clone()).font(err_font).color(theme.status_error).wrap());
             } else {
                 let done = player.settings.model_bytes_done;
@@ -554,7 +554,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                                 row()
                                     .w_full()
                                     .h(4.0)
-                                    .child(el().grow(frac.max(0.0001)).h(4.0).radius(2.0).fill(if jelly { v.ink } else { theme.bg_elevated }))
+                                    .child(el().grow(frac.max(0.0001)).h(4.0).radius(2.0).fill(v.ink))
                                     .child(el().grow((1.0 - frac).max(0.0001))),
                             ),
                     );

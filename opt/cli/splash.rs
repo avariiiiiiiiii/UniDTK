@@ -48,7 +48,7 @@ const GERMAN_K_BOTTOM: (u8, u8, u8) = (212, 155, 0);
 const COMMANDS: [(&str, &str); 4] = [
     ("control", "invoke · help"),
     ("telemetry", "doctor · logs"),
-    ("ui", "gui · shot · cdp-list"),
+    ("ui", "gui · shot · host"),
     ("system", "tasks · path · autostart · build · stop · run"),
 ];
 
@@ -562,7 +562,7 @@ mod tests {
                 assert!(display_width(l) <= 120, "line overflows: {:?}", l);
             }
             assert!(s.contains("Unified Desktop Täglich Kit"));
-            assert!(s.contains("cdp-list"));
+            assert!(s.contains("host"));
         }
     }
 

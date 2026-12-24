@@ -256,6 +256,7 @@ mod tests {
         events: &[],
         make: |_: &Init<'_>| Box::new(ExampleWidget),
         settings: Some(|| Box::<ExampleSettings>::default()),
+        overlay_only: false,
     };
     static WIDGET_TYPES: &[&WidgetType] = &[&EXAMPLE];
 

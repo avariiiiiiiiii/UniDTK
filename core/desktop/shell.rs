@@ -320,6 +320,10 @@ impl Host {
         self.types.iter().copied().find(|ty| ty.id == widget_type)
     }
 
+    fn is_overlay_only(&self, id: &str) -> bool {
+        self.widgets.get(id).is_some_and(|slot| slot.ty.overlay_only)
+    }
+
     /// What the desk shows: the layout with the folders and the switched-off modules.
     pub(crate) fn desk(&self) -> Option<Desk> {
         let layout = self.layout.as_ref()?;
@@ -350,12 +354,35 @@ impl Host {
                 }
             }
         }
+        // Overlay-only modules (such as Explorer) have no desk tile; mount them whenever enabled
+        // so they receive their subscribed kernel events and can open through `surface::Morph`.
+        let disabled = self.menu.disabled_modules.shown();
+        for &ty in self.types {
+            if !ty.overlay_only || disabled.is_some_and(|d| d.contains(ty.id)) {
+                continue;
+            }
+            keep.insert(ty.id.to_string());
+            let record = Value::Null;
+            match self.widgets.get_mut(ty.id) {
+                Some(slot) if std::ptr::eq(slot.ty, ty) => slot.widget.sync(&record),
+                _ => {
+                    let widget = (ty.make)(&Init { id: ty.id, record: &record });
+                    self.widgets.insert(ty.id.to_string(), Slot { gen: self.next_gen, ty, widget, visible: false, due: None });
+                    self.next_gen += 1;
+                    made.push(ty.id.to_string());
+                }
+            }
+        }
         self.widgets.retain(|id, _| keep.contains(id));
-        if self.open.as_ref().is_some_and(|open| desk.card(open).is_none()) {
+        if self.open.as_ref().is_some_and(|open| desk.card(open).is_none() && !self.is_overlay_only(open)) {
             self.open = None;
             self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        self.morphs.retain(|m| desk.card(&m.id).is_some());
+        let widgets = &self.widgets;
+        self.morphs.retain(|m| {
+            desk.card(&m.id).is_some()
+                || widgets.get(&m.id).is_some_and(|slot| slot.ty.overlay_only)
+        });
         if let Some(session) = self.arrange.as_mut() {
             session.drafts.retain(|id, _| desk.card(id).is_some());
         }
@@ -440,6 +467,15 @@ impl Host {
         // The stored theme outlives this call; the draft theme (while the menu edits it) does not,
         // so a row builder sees the stored one. Rows do not read the docks.
         let theme = self.layout.as_ref().map(|layout| &layout.theme)?;
+        if self.is_overlay_only(id) {
+            let frame = self.morphs.iter().find(|m| m.id == id)
+                .map(|m| m.frame)
+                .unwrap_or_else(|| Self::canvas_overlay_frame((self.canvas.0 * 0.85, self.canvas.1 * 0.85), self.canvas));
+            let tint = theme.panel_surface_color();
+            let ink = theme.panel_ink();
+            let box_rect = Placement { x: 0.0, y: 0.0, w: frame.w, h: frame.h };
+            return Some(self.view_of(id, theme, tint, ink, box_rect, box_rect, None, &[]));
+        }
         let desk = self.desk()?;
         let card = desk.card(id)?;
         let index = desk.cards.iter().position(|c| c.id == id)?;
@@ -450,6 +486,14 @@ impl Host {
         let frame_box = Placement { x: 0.0, y: 0.0, w: frame.w, h: frame.h };
         let tile_in_box = Placement { x: tile.x - frame.x, y: tile.y - frame.y, w: tile.w, h: tile.h };
         Some(self.view_of(id, theme, tint, ink, frame_box, tile_in_box, None, &[]))
+    }
+
+    /// Read-only access to a mounted widget by `id`, for `virtual_rows` closures that need
+    /// live fields (such as a `TextEdit` during inline rename) alongside [`Host::widget_view`].
+    pub fn widget<W: Widget>(&self, id: &str) -> Option<&W> {
+        let slot = self.widgets.get(id)?;
+        let any: &dyn Any = slot.widget.as_ref();
+        any.downcast_ref::<W>()
     }
 
     /// The view a widget draws with.
@@ -601,10 +645,30 @@ impl Host {
         self.card_tiles(&desk).get(index).copied()
     }
 
-    /// A module popup is centered on its tile, as the page's player popup is. It is not
-    /// clamped to the canvas: the actual window clips it at the display edge.
-    fn overlay_frame(tile: Placement, size: (f32, f32)) -> Placement {
-        Placement { x: tile.x + (tile.w - size.0) / 2.0, y: tile.y + (tile.h - size.1) / 2.0, w: size.0, h: size.1 }
+    /// A module popup is centered on its tile and clamped inside the desk canvas with a 10 pt
+    /// margin so popups near a display edge or on smaller screens never clip off-screen (#483).
+    fn overlay_frame(tile: Placement, size: (f32, f32), canvas: (f32, f32)) -> Placement {
+        const MARGIN: f32 = 10.0;
+        let max_w = (canvas.0 - 2.0 * MARGIN).max(160.0);
+        let max_h = (canvas.1 - 2.0 * MARGIN).max(160.0);
+        let w = size.0.min(max_w);
+        let h = size.1.min(max_h);
+        let x = (tile.x + (tile.w - w) / 2.0).clamp(MARGIN, (canvas.0 - MARGIN - w).max(MARGIN));
+        let y = (tile.y + (tile.h - h) / 2.0).clamp(MARGIN, (canvas.1 - MARGIN - h).max(MARGIN));
+        Placement { x, y, w, h }
+    }
+
+    /// A canvas-centered overlay frame for `overlay_only` modules (e.g. Explorer), clamped with
+    /// standard desk margins.
+    fn canvas_overlay_frame(size: (f32, f32), canvas: (f32, f32)) -> Placement {
+        const MARGIN: f32 = 16.0;
+        let max_w = (canvas.0 - 2.0 * MARGIN).max(320.0);
+        let max_h = (canvas.1 - 2.0 * MARGIN).max(240.0);
+        let w = size.0.min(max_w);
+        let h = size.1.min(max_h);
+        let x = ((canvas.0 - w) / 2.0).clamp(MARGIN, (canvas.0 - MARGIN - w).max(MARGIN));
+        let y = ((canvas.1 - h) / 2.0).clamp(MARGIN, (canvas.1 - MARGIN - h).max(MARGIN));
+        Placement { x, y, w, h }
     }
 
     fn valid_overlay_geometry(origin: Placement, radius: f32, size: (f32, f32)) -> bool {
@@ -615,13 +679,35 @@ impl Host {
     fn open_overlay(&mut self, id: &str, origin: Placement, radius: f32, size: (f32, f32), tx: &mut Tx) {
         if self.arrange.is_some() || !Self::valid_overlay_geometry(origin, radius, size) || !self.widgets.contains_key(id) { return; }
         let Some(tile) = self.tile_for(id) else { return };
-        let frame = Self::overlay_frame(tile, size);
+        let frame = Self::overlay_frame(tile, size, self.canvas);
         let origin = Placement { x: tile.x + origin.x, y: tile.y + origin.y, ..origin };
+        self.open_overlay_with_frame(id, frame, origin, radius, tx);
+    }
+
+    fn open_canvas_overlay(&mut self, id: &str, size: (f32, f32), tx: &mut Tx) {
+        if self.arrange.is_some() || !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 || !self.widgets.contains_key(id) {
+            return;
+        }
+        let frame = Self::canvas_overlay_frame(size, self.canvas);
+        // Subtle center origin so the canonical clip-morph expands cleanly from center.
+        let origin = Placement {
+            x: frame.x + frame.w * 0.2,
+            y: frame.y + frame.h * 0.2,
+            w: (frame.w * 0.6).max(64.0),
+            h: (frame.h * 0.6).max(64.0),
+        };
+        let radius = self.theme().radius_card;
+        self.open_overlay_with_frame(id, frame, origin, radius, tx);
+    }
+
+    fn open_overlay_with_frame(&mut self, id: &str, frame: Placement, origin: Placement, radius: f32, tx: &mut Tx) {
         self.folder_menu = None;
         desk_cards::finish_rename(self, true);
         let now = Instant::now();
         if let Some(other) = self.open.take() {
-            if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
+            if other != id {
+                if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
+            }
         }
         let theme = self.theme();
         let target_radius = theme.radius_surface;
@@ -648,8 +734,13 @@ impl Host {
 
     fn resize_overlay(&mut self, id: &str, size: (f32, f32), tx: &mut Tx) {
         if self.open.as_deref() != Some(id) || !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 { return; }
-        let Some(tile) = self.tile_for(id) else { return };
-        let frame = Self::overlay_frame(tile, size);
+        let frame = if let Some(tile) = self.tile_for(id) {
+            Self::overlay_frame(tile, size, self.canvas)
+        } else if self.is_overlay_only(id) {
+            Self::canvas_overlay_frame(size, self.canvas)
+        } else {
+            return;
+        };
         if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == id && m.is_overlay()) {
             morph.resize_overlay(frame, &self.motion, Instant::now());
             self.refresh_grain();
@@ -1064,6 +1155,7 @@ impl Host {
                     }
                 }
                 Op::OpenOverlay { origin, radius, size } => self.open_overlay(id, origin, radius, size, tx),
+                Op::OpenCanvasOverlay { size } => self.open_canvas_overlay(id, size, tx),
                 Op::ResizeOverlay { size } => self.resize_overlay(id, size, tx),
                 Op::Close => {
                     if self.open.as_deref() == Some(id) {
@@ -1623,6 +1715,33 @@ fn overlay_element(state: &Host, card: &Card, tile: Placement, theme: &Theme, no
     Some((surface, floating))
 }
 
+/// Renders an `overlay_only` module (no resting desk card) through the same clip-morph surface.
+fn overlay_only_element(state: &Host, id: &str, theme: &Theme, now: Instant, morph: &Morph) -> Option<(El, Option<El>)> {
+    let slot = state.widgets.get(id)?;
+    let frame = morph.frame_at(now);
+    let pose = morph.pose(now);
+    let tile_in_box = Placement { x: 0.0, y: 0.0, w: frame.w, h: frame.h };
+    let tint = theme.panel_surface_color();
+    let ink = theme.panel_ink();
+    let view = state.view_of(id, theme, tint, ink, frame, tile_in_box, Some(pose), &[]);
+    let content = slot.widget.overlay(&view)?;
+    let floating = if pose.open { slot.widget.overlay_popup(&view) } else { None };
+    let window = pose.clip.window(frame);
+    let mut body = el().absolute(0.0, 0.0).size(window.w, window.h).clip_rounded(pose.clip.radius)
+        .child(el().absolute(-window.x, -window.y).size(frame.w, frame.h).child(content));
+    if !pose.open {
+        body = body.child(el().absolute(0.0, 0.0).size(window.w, window.h)
+            .on_press(|_: &mut Host| {})
+            .on_secondary_press(|_: &mut Host, _, _| {}));
+    }
+    let panel = el().key(format!("card:overlay:{id}")).absolute(window.x, window.y).size(window.w, window.h)
+        .radius(pose.clip.radius).shadow(20.0, 48.0, theme.scrim.alpha(0.55))
+        .on_press(|_: &mut Host| {}).child(body);
+    let surface = el().key(format!("widget:overlay:{id}")).absolute(frame.x, frame.y).size(frame.w, frame.h)
+        .child(panel);
+    Some((surface, floating))
+}
+
 /// Unclipped floating popups (`Widget::overlay_popup`) owned by an open container card or any
 /// widget nested inside it (for example, the VPN server picker inside the Clock dashboard).
 fn card_floating_popups(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: &Theme, now: Instant, morph: &Morph) -> Vec<El> {
@@ -1745,6 +1864,16 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
                 }
             }
             None => resting.push(element),
+        }
+    }
+    for (order, morph) in state.morphs.iter().enumerate() {
+        if morph.is_overlay() && state.is_overlay_only(&morph.id) {
+            if let Some((popup, floating)) = overlay_only_element(state, &morph.id, &theme, now, morph) {
+                surfaces.push((order, popup));
+                if let Some(floating) = floating {
+                    floating_popups.push((order, floating));
+                }
+            }
         }
     }
     surfaces.sort_by_key(|(order, _)| *order);
@@ -1890,7 +2019,7 @@ fn add_popover(state: &Host, look: &Look, side_right: bool) -> El {
             .child(
                 col().grow(1.0).min_w(0.0).gap(1.0)
                     .child(text(module.meta["name"].as_str().unwrap_or(&module.id).to_string()).font(look.font(11.52, 400.0)).color(look.fg.alpha(0.88)).single_line().truncate())
-                    .child(text(module.meta["description"].as_str().unwrap_or(&module.id).to_string()).font(look.font(9.28, 400.0)).color(look.fg.alpha(0.42)).single_line().truncate()),
+                    .child(text(module.meta["description"].as_str().unwrap_or(&module.id).to_string()).font(look.font(11.0, 400.0)).color(look.fg.alpha(0.65)).single_line().truncate()),
             );
         if !disabled {
             option = option.on_press_tx(move |state: &mut Host, tx: &mut Tx| {
@@ -1953,9 +2082,17 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
             crate::menu_folders::paste(state, &folder);
             return true;
         }
-        return false;
     }
     if event.key != rune::Key::Escape {
+        if !state.menu.open && state.rename.is_none() && state.arrange.is_none() {
+            if let Some(id) = state.open.clone() {
+                let mut handled = false;
+                state.with_dyn(&id, tx, |widget, act| handled = widget.key(event, act));
+                if handled {
+                    return true;
+                }
+            }
+        }
         return false;
     }
     if state.folder_menu.take().is_some() {
@@ -2243,6 +2380,7 @@ mod redraw_tests {
         events: &["probe-event"],
         make: |_: &Init<'_>| Box::new(Probe { redraws: false }),
         settings: None,
+        overlay_only: false,
     };
     static TYPES: &[&WidgetType] = &[&PROBE];
 
@@ -2338,6 +2476,7 @@ mod redraw_tests {
             events: &[],
             make: |_: &Init<'_>| Box::new(OverlayProbe::default()),
             settings: None,
+            overlay_only: false,
         };
         static OVERLAY_TYPES: &[&WidgetType] = &[&OVERLAY_TY];
         let mut host = Host::new(
@@ -2422,12 +2561,14 @@ mod redraw_tests {
             events: &[],
             make: |_: &Init<'_>| Box::new(DockWidget),
             settings: None,
+            overlay_only: false,
         };
         static AMBIENT_TY: WidgetType = WidgetType {
             id: "micrographics",
             events: &[],
             make: |_: &Init<'_>| Box::new(AmbientProbe { cancelled: Default::default(), wheels: Default::default() }),
             settings: None,
+            overlay_only: false,
         };
         static BOTH: &[&WidgetType] = &[&DOCK_TY, &AMBIENT_TY];
         let cancelled = Arc::new(Mutex::new(0usize));
@@ -2515,5 +2656,71 @@ mod redraw_tests {
         let flat = Layout::from_event(&json!({ "rev": 2, "config": { "theme": { "id": "nothing-dark", "schemaVersion": 4 } } })).unwrap();
         let _ = host.accept_layout(flat);
         assert_eq!(host.grain.size(), (0, 0));
+    }
+
+    #[test]
+    fn overlay_frame_clamps_to_canvas_and_overlay_only_mounts_without_card() {
+        use std::sync::{Arc, Mutex};
+        let clamped = Host::overlay_frame(
+            Placement { x: 0.0, y: 0.0, w: 80.0, h: 80.0 },
+            (380.0, 536.0),
+            (400.0, 400.0),
+        );
+        assert!(clamped.x >= 10.0 && clamped.y >= 10.0);
+        assert!(clamped.x + clamped.w <= 390.0 + 0.01);
+        assert!(clamped.y + clamped.h <= 390.0 + 0.01);
+
+        #[derive(Default)]
+        struct FullOverlay {
+            keys: Arc<Mutex<Vec<rune::Key>>>,
+        }
+        impl Widget for FullOverlay {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn overlay(&self, _: &crate::widget::View<'_>) -> Option<El> { Some(el().size(100.0, 100.0)) }
+            fn on_event(&mut self, name: &str, _: &Value, _: bool, act: &mut Act<'_>) {
+                if name == "explorer-open" {
+                    act.open_canvas_overlay((960.0, 620.0));
+                    act.redraw();
+                }
+            }
+            fn key(&mut self, event: &rune::KeyEvent, _: &mut Act<'_>) -> bool {
+                self.keys.lock().unwrap().push(event.key.clone());
+                true
+            }
+        }
+        static FULL_TY: WidgetType = WidgetType {
+            id: "explorer",
+            events: &["explorer-open"],
+            make: |_: &Init<'_>| Box::new(FullOverlay::default()),
+            settings: None,
+            overlay_only: true,
+        };
+        static FULL_TYPES: &[&WidgetType] = &[&FULL_TY];
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::empty()),
+            (1280.0, 720.0),
+            1.0,
+            Default::default(),
+            FULL_TYPES,
+        );
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        host.widgets.insert(
+            "explorer".into(),
+            Slot {
+                gen: 1,
+                ty: &FULL_TY,
+                widget: Box::new(FullOverlay { keys: keys.clone() }),
+                visible: false,
+                due: None,
+            },
+        );
+        let mut tx = Tx::default();
+        assert!(host.deliver_event("explorer-open", &json!(""), false, &mut tx));
+        assert_eq!(host.open.as_deref(), Some("explorer"));
+        assert!(host.widget_view("explorer").is_some(), "overlay_only widgets must resolve widget_view for virtual_rows");
+        let down = rune::KeyEvent { key: rune::Key::Down, mods: Default::default() };
+        assert!(on_key(&mut host, &down, &mut tx));
+        assert_eq!(keys.lock().unwrap().as_slice(), &[rune::Key::Down]);
     }
 }

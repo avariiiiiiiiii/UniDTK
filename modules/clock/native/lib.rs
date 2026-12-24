@@ -18,7 +18,7 @@ use unidtk_shell::widget::{online, Act, Init, LocalTime, Placement, Surface, Sur
 pub use faces::Face;
 
 // The shared variant section in the widget sheet replaces the old face-only pane.
-pub static WIDGET: WidgetType = WidgetType { id: "clock", events: &[], make, settings: None };
+pub static WIDGET: WidgetType = WidgetType { id: "clock", events: &[], make, settings: None, overlay_only: false };
 
 fn make(init: &Init<'_>) -> Box<dyn Widget> {
     Box::new(Clock { face: face_of(init.record), online: true })

@@ -41,6 +41,9 @@ pub struct WidgetType {
     pub make: fn(&Init<'_>) -> Box<dyn Widget>,
     /// Optional menu pane, available even when this module has no tile (r[shell.widget-contract]).
     pub settings: Option<crate::settings::Factory>,
+    /// True for modules that have no resting desk tile and open solely as a canvas overlay
+    /// (for example the file explorer triggered by `explorer-open` / Win+E).
+    pub overlay_only: bool,
 }
 
 /// What a new widget is made from.
@@ -213,6 +216,12 @@ pub trait Widget: Any {
     /// Escape while it is on screen: `true` when it closed something of its own (a list, a
     /// popup), so the surface stays open.
     fn escape(&mut self, _act: &mut Act<'_>) -> bool {
+        false
+    }
+
+    /// Keyboard input routed while this widget is the open surface/overlay and no focused text
+    /// input consumed the key. Return `true` when handled.
+    fn key(&mut self, _event: &KeyEvent, _act: &mut Act<'_>) -> bool {
         false
     }
 
@@ -436,6 +445,7 @@ pub(crate) enum Op {
     Log(String),
     Open,
     OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
+    OpenCanvasOverlay { size: (f32, f32) },
     ResizeOverlay { size: (f32, f32) },
     Close,
     Hide,
@@ -511,6 +521,12 @@ impl<'t> Act<'t> {
     /// geometry is ignored. The popup uses the theme's surface radius and `motion` token.
     pub fn open_overlay(&mut self, origin: Placement, origin_radius: f32, size: (f32, f32)) {
         self.ops.push(Op::OpenOverlay { origin, radius: origin_radius, size });
+    }
+
+    /// Opens a canvas-centered overlay for an `overlay_only` module (or any widget) clamped to
+    /// the desk canvas with standard margins, animated through the single canonical morph.
+    pub fn open_canvas_overlay(&mut self, size: (f32, f32)) {
+        self.ops.push(Op::OpenCanvasOverlay { size });
     }
 
     /// Retargets this widget's open overlay to `size`, centered on the unchanged tile.

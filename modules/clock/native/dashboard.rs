@@ -32,7 +32,7 @@ fn style(theme_stack: &str, size: f32, weight: f32) -> TextStyle {
 pub fn calendar_metrics(time: ClockTime, theme: &Theme) -> (usize, f32, f32) {
     const PAD: f32 = 12.0;
     const GAP: f32 = 4.0;
-    let line = 9.6 * Theme::normal_line(theme.font_body);
+    let line = 11.0 * Theme::normal_line(theme.font_body);
     let weeks = theme_cells(time) / 7;
     let height = 2.0 + 2.0 * PAD + 11.2 * Theme::normal_line(theme.font_display) + 8.0 + (weeks as f32 + 1.0) * (line + 4.0) + weeks as f32 * GAP;
     (weeks, line, height)
@@ -54,19 +54,19 @@ pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, 
                 return el().w(cell).h(line + 4.0);
             }
             let today = day as u32 == time.day;
-            let label = text(day.to_string()).font(body(9.6, if today { 700.0 } else { 400.0 })).align(Align::Center);
+            let label = text(day.to_string()).font(body(11.0, if today { 700.0 } else { 400.0 })).align(Align::Center);
             let mut cell_el = col().w(cell).h(line + 4.0).items_center().justify_center();
             if today {
-                cell_el = cell_el.fill(theme.bg_elevated).radius(4.0);
-                cell_el.child(label.color(theme.scrim))
+                cell_el = cell_el.fill(theme.accent).radius(4.0);
+                cell_el.child(label.color(theme.on_accent))
             } else {
-                cell_el.child(label.color(ink.alpha(0.6)))
+                cell_el.child(label.color(ink.alpha(0.82)))
             }
         })
         .collect();
     let mut rows = col().gap(GAP).child(
         row().gap(GAP).children(NAMES.iter().map(|name| {
-            col().w(cell).h(line + 4.0).items_center().child(text(*name).font(body(9.6, 600.0)).color(ink.alpha(0.3)))
+            col().w(cell).h(line + 4.0).items_center().child(text(*name).font(body(11.0, 600.0)).color(ink.alpha(0.62)))
         })),
     );
     let mut cells = cells.into_iter();

@@ -59,6 +59,6 @@ Removing a command is a change of contract, so the old names are rejected rather
 | `check` | `unknown command`, exit 2 | `udtk doctor -check` |
 | `commands` | `unknown command`, exit 2 | `udtk help --json` |
 | `dev` | `unknown command`, exit 2 (there is no arm for it in the dispatcher) | `cd toolchain && cargo tauri dev` |
-| `udtk run --debug`, `udtk run -d` | Refused with an error: CDP is always on in release builds | `udtk gui`, `udtk shot` |
+| `udtk run --debug`, `udtk run -d` | Refused with an error: the native desktop host is always on | `udtk doctor --host`, `udtk shot` |
 | `-h`, `--help` | Not recognised; exit 2 | `udtk help` |
 | `-cargo`, `-sim`, `-app`, `-ipc` | Unrecognised `doctor` flags | `-check`, `-simulate`, `-ping` |

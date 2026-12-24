@@ -18,9 +18,6 @@ toolchain/dist/
 Thumbs.db
 
 # Large binaries (download via scripts)
-opt/libmpv/*.dll
-opt/libmpv/*.7z
-opt/libmpv/extracted/
 opt/onnxruntime/*.dll
 opt/singbox/*.exe
 opt/singbox/*.dll
@@ -29,7 +26,6 @@ opt/byedpi/*.exe
 
 # Built utility binaries mirrored next to their sources in opt/
 opt/cli/*.exe
-opt/vpn-helper/*.exe
 
 # Screenshots & root image artifacts
 /*.png

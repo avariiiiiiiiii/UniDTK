@@ -37,6 +37,7 @@ pub static WIDGET: WidgetType = WidgetType {
     events: &["audio-bands", "player-state", "sync-tasks", "ai-dj-progress", "ai-dj-model"],
     make,
     settings: Some(menu_settings::make),
+    overlay_only: false,
 };
 
 const ZONE_FLASH_MS: u64 = 120;

@@ -578,9 +578,11 @@ pub fn view(
     v: &View<'_>,
 ) -> El {
     let theme = v.theme;
+    let avail_w = (v.frame.w - 56.0).max(160.0);
+    let avail_h = (v.frame.h - 186.0).clamp(160.0, GRAPH_CANVAS_H);
     let (w, h) = (
-        if graph.canvas_size.0 > 1.0 { graph.canvas_size.0 } else { DEFAULT_CANVAS_W },
-        GRAPH_CANVAS_H,
+        if graph.canvas_size.0 > 1.0 { graph.canvas_size.0.min(avail_w) } else { avail_w.min(DEFAULT_CANVAS_W) },
+        avail_h,
     );
 
     // Paint edges and nodes into a single Shape in canvas-local screen points.
@@ -649,14 +651,14 @@ pub fn view(
         }
     }
 
-    let mono_style = TextStyle::new(9.0, 400.0).family(Theme::family(theme.font_mono)).lh_normal();
-    let body_bold = TextStyle::new(11.0, 600.0).family(Theme::family(theme.font_body)).lh_normal();
-    let body_meta = TextStyle::new(10.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
+    let mono_style = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_mono)).lh_normal();
+    let body_bold = TextStyle::new(11.5, 600.0).family(Theme::family(theme.font_body)).lh_normal();
+    let body_meta = TextStyle::new(11.0, 400.0).family(Theme::family(theme.font_body)).lh_normal();
 
     let mut container = el()
         .key(format!("hit:mp3-graph:{}", v.id))
         .w_full()
-        .h(GRAPH_CANVAS_H)
+        .h(h)
         .mt(6.0)
         .radius(12.0)
         .clip_rounded(12.0)
@@ -686,10 +688,10 @@ pub fn view(
 
     // Hint text at bottom-left.
     container = container.child(
-        el().absolute(8.0, GRAPH_CANVAS_H - 18.0).max_w(w - 16.0).child(
+        el().absolute(8.0, h - 20.0).max_w(w - 16.0).child(
             text("Тянуть — сдвиг • колесо — зум • клик — трек")
                 .font(mono_style)
-                .color(theme.fg.alpha(0.3))
+                .color(theme.fg.alpha(0.58))
                 .single_line()
                 .truncate(),
         ),
@@ -721,7 +723,7 @@ pub fn view(
                     .border(1.0, theme.bg_elevated.alpha(0.18))
                     .shadow(4.0, 16.0, Color::BLACK.alpha(0.6))
                     .child(text(title.to_string()).font(body_bold).color(theme.fg).single_line().truncate())
-                    .child(text(meta).font(body_meta).color(theme.fg.alpha(0.55)).single_line().truncate().mt(2.0)),
+                    .child(text(meta).font(body_meta).color(theme.fg.alpha(0.68)).single_line().truncate().mt(2.0)),
             );
         }
     }
@@ -742,11 +744,11 @@ pub fn view(
             col()
                 .absolute(0.0, 0.0)
                 .w_full()
-                .h(GRAPH_CANVAS_H)
+                .h(h)
                 .items_center()
                 .justify_center()
                 .fill(theme.scrim.alpha(0.85))
-                .child(text(message.to_string()).font(style).color(theme.bg_elevated.alpha(0.85))),
+                .child(text(message.to_string()).font(style).color(Color::WHITE.alpha(0.88))),
         );
     }
 
