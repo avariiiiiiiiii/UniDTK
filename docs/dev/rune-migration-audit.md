@@ -22,8 +22,7 @@ put in exactly one bucket:
 3. **Fixed** — sessions 137–154 removed it; the proof is in the current source.
 4. **Open in a Rust backend** — `modules/*/rust/` or `core/kernel/`, reached through both hosts.
 
-Note: for modules that are not ported yet (telegram, explorer, micrographics) their `ui/` half is
-still the shipped interface. Their WebView2 tickets are "frozen until the port", not fixed.
+Note: this register is the 2026-11-28 snapshot taken before the native ports of Telegram, Micrographics and Explorer were finished. Since session 175 all seven modules have a native Rune half (`modules/explorer/native` was the last), the WebView2 `ui/` folders of `telegram` and `explorer` are deleted, and the remaining visual and Explorer/CLI tickets were closed in sessions 175. The ticket lines below stay as the audit record of that snapshot.
 
 ## styles, core-ui, clock, glyph-bar, vpn, mp3-player (163)
 
