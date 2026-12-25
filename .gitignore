@@ -21,7 +21,6 @@ Thumbs.db
 opt/onnxruntime/*.dll
 opt/singbox/*.exe
 opt/singbox/*.dll
-opt/byedpi/*.exe
 *.7z
 
 # Built utility binaries mirrored next to their sources in opt/

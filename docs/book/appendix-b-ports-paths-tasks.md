@@ -12,7 +12,6 @@ Every port is on the loopback address, `127.0.0.1`. Nothing listens on a network
 | OS-assigned | WebSocket | The interface door of the page, after a handshake with a per-run token | Per run. Published as `wsPort` in the ping reply. | `ws.rs` binds `LOCALHOST` with port 0, and `ipc.rs` reports `wsPort`. |
 | 9222 if free, otherwise OS-assigned | CDP, the WebView2 remote debugging port | The WebView2 control. `udtk gui`, `udtk shot`, and `udtk cdp-list` use it. | Per run. Published as `cdpPort` in the ping reply. | `pick_cdp_port()` in `core/kernel/main.rs`, and `cdpPort` in `core/kernel/ipc.rs`. |
 | 12908 | SOCKS5 | The local listener of sing-box. The VPN module uses it, and so does the AI DJ model download. | Fixed | `SOCKS_PORT` in `modules/vpn/rust/vpn.rs` and `modules/mp3-player/rust/ai/model_fetch.rs`. |
-| 12909 | SOCKS5 | The ByeDPI instance (`ciadpi.exe`) run by the Telegram module | Fixed | `MANAGED_PROXY_PORT` in `modules/telegram/rust/telegram.rs`. |
 
 Note: the CLI takes the CDP port from the application. It asks for `cdpPort` over the socket door, and uses the reply. The constant `CDP_FALLBACK = 9222` in `opt/cli/main.rs` is used only when the reply has no `cdpPort`, which is the case for a kernel that does not publish its port.
 
@@ -26,7 +25,6 @@ The program folder is the folder that holds `unidtk.exe`. `unidtk_api::paths::in
 | :--- | :--- | :--- |
 | `unidtk.exe`, `unidtk-desktop.exe`, `unidtk-tg-worker.exe`, `udtk.exe`, `vpn-helper.exe` | `install_dir()`, `vpn_helper_exe()` in `core/api/src/paths.rs` | The kernel, native Rune desktop host, lazy out-of-process TDLib worker, CLI, and elevated VPN helper |
 | `unidtk-vpn-core.exe` | `singbox_exe()` in `core/api/src/paths.rs` | The VPN engine (renamed `sing-box.exe`). There is no fallback to another copy. |
-| `ciadpi.exe` | `byedpi_exe()` in `core/api/src/paths.rs`, and `resolve_binary("ciadpi.exe")` in `modules/telegram/rust/telegram.rs` | The ByeDPI proxy used by the Telegram module |
 | `tdjson.dll` | `TDJSON_PATH` or `install_dir()` inside `unidtk-tg-worker.exe` (`modules/telegram/rust/telegram.rs`) | The TDLib library (loaded lazily in the worker process, never inside `unidtk.exe`) |
 | `models\discogs-maest-129e\model.onnx` | `install.join("models")` in `modules/mp3-player/rust/ai/ai_dj.rs` | The AI DJ model, when the installer places it |
 | `modules\`, `scheduler-tasks\` | Installed by the installer | Module metadata and the task templates |
@@ -83,16 +81,16 @@ Note: the `start` action of the helper launches `sing-box.exe` with `singbox_con
 
 ## Environment variables
 
-The application (`unidtk.exe`) reads the following variables. A variable set in the process environment wins. The application also reads a `.env` file: `load_env_into_process()` in `core/kernel/main.rs` looks for `.env` in the program folder and up to five parent folders, and sets only the variables that are not already set.
+The application (`unidtk.exe`) reads the following variables. A variable set in the process environment wins. In a developer checkout (`<repo>\target\<profile>\unidtk.exe` where `<repo>\toolchain\Cargo.toml` exists), `load_env_into_process()` in `core/kernel/main.rs` also reads `<repo>\.env` for variables not already set. An installed binary under `C:\Program Files\UniDTK` never walks parent directories for `.env`.
 
 | Variable | Read in | When absent | Purpose |
 | :--- | :--- | :--- | :--- |
-| `TELEGRAM_API_ID` | `core/kernel/main.rs`, `modules/telegram/rust/telegram.rs` | The value baked in at build time from the repository `.env` (`embed_dotenv()` in `toolchain/build.rs`) | The Telegram API identifier |
-| `TELEGRAM_API_HASH` | Same as above | The value baked in at build time | The Telegram API hash |
+| `TELEGRAM_API_ID` | `modules/telegram/rust/telegram.rs` | Saved `redb` setting, or the module's built-in application default | The Telegram API identifier |
+| `TELEGRAM_API_HASH` | `modules/telegram/rust/telegram.rs` | Saved `redb` setting, or the module's built-in application default | The Telegram API hash |
 | `TDJSON_PATH` | `modules/telegram/rust/telegram.rs` | The `tdjson_path` in the Telegram configuration | The location of `tdjson.dll`. It overrides the configuration. |
 | `UNIDTK_TD_LOG_LEVEL` | `modules/telegram/rust/telegram.rs` | `2` | The TDLib log verbosity, from 1 to 5 |
 | `AI_DJ_MODEL_PATH` | `modules/mp3-player/rust/ai/ai_dj.rs` | The model is searched for in the usual folders | The path to the ONNX model. It is used only when the file is a valid model. |
-| `AI_DJ_MODEL_URL` | `modules/mp3-player/rust/ai/model_fetch.rs` | `https://huggingface.co/avari1250/discogs-maest-30s-pw-129e-onnx/resolve/03be6480f36b33045a04dc042891679b9599ddc7` | The base address of the model download (the published ONNX export, pinned to a commit) |
+| `AI_DJ_MODEL_URL` | `modules/mp3-player/rust/ai/model_fetch.rs` | `https://huggingface.co/avari1250/discogs-maest-30s-pw-129e-onnx/resolve/03be6480f36b33045a04dc042891679b9599ddc7` | HTTPS-only base address override for model download (default commit is SHA-256 pinned) |
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | `core/kernel/main.rs`, `merge_browser_args()` | Empty | Extra arguments for WebView2. A `--remote-debugging-port` in it is removed, because the application sets its own port. |
 | `PATH` | `core/kernel/path_env.rs` | The process `PATH` | Extended with the installed folder when the entry is registered |
 | `APPDATA` | `modules/mp3-player/rust/library/config.rs` | `USERPROFILE\AppData\Roaming` | Used only to find the old `qbc-music` configuration for migration |

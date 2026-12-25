@@ -9,8 +9,6 @@ use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{c_void, CStr, CString},
-    os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError}, Arc, Condvar, Mutex, OnceLock,
@@ -38,10 +36,6 @@ const CHAT_UPDATE_COALESCE: Duration = Duration::from_millis(150);
 const CHAT_UPDATE_MAX_HOLD: Duration = Duration::from_millis(450);
 const CHAT_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Maximum time the proxy worker waits for a connecting/auto-connect VPN before spawning ByeDPI.
-/// Raised from 4 s to 8 s so cold Wintun adoption finishes before spawning `ciadpi.exe` needlessly.
-const VPN_BYEDPI_GRACE: Duration = Duration::from_secs(8);
-
 /// Cap in-memory history per chat (oldest→newest Vec; drop from the front).
 const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
 
@@ -49,13 +43,8 @@ const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
 /// `updateFile` (TDLib error, client restart, etc.) cannot block retries forever.
 const DOWNLOAD_STALE_SECS: u64 = 30;
 
-/// Cooldown between failed attempts to (re)start the managed ciadpi proxy.
-/// Without it a dead ciadpi would be re-spawned (blocking up to ~5 s under the
-/// inner lock) on every status/chat poll.
-const PROXY_ENSURE_COOLDOWN: Duration = Duration::from_secs(30);
-
 /// The stuck-connection heal ignores the first two minutes after the client
-/// starts: a cold MTProto handshake through a desync proxy can legitimately
+/// starts: a cold MTProto handshake through a slow proxy can legitimately
 /// take tens of seconds, and resetting it mid-handshake makes things worse.
 const PROXY_HEAL_GRACE: Duration = Duration::from_secs(120);
 
@@ -83,158 +72,6 @@ const EXTRA_MY_USER: u64 = 1 << 50;
 
 const DEFAULT_TELEGRAM_API_ID: &str = "38708022";
 const DEFAULT_TELEGRAM_API_HASH: &str = "0d82dab78dc08e1393ee1e609c49b41d";
-
-// ─── Managed ByeDPI proxy (proxy_type "byedpi") ───
-//
-// ByeDPI (`ciadpi.exe` by hufrea) is a local user-space SOCKS5 proxy with a
-// DPI desync engine (split/disorder/fake/tlsrec) — no remote server, no admin,
-// no kernel driver. It replaces the old managed VLESS tunnel (dedicated
-// sing-box → home server), which no longer exists as a backend mode.
-// TDLib (SOCKS5-only) is pointed at the local ciadpi listener; ciadpi sends
-// desynced packets straight to Telegram. While the wallpaper VPN is up the
-// instance is not run at all — TDLib then goes direct and the VPN TUN carries
-// Telegram (see sync_vpn_proxy).
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-/// Local SOCKS5 port of the ByeDPI instance. The main VPN sing-box
-/// owns 12908, so this one must not collide with it.
-const MANAGED_PROXY_PORT: u16 = 12909;
-
-/// Desync profile shipped with ByeDPI's own windows bundle (`byedpi.bat`):
-/// split + disorder + http-mods + auto-fallback on torst + tlsrec split.
-/// Conservative (single TLS group, no custom fakes) so it works on most ISPs
-/// without tuning; users can still pick manual socks5/http/none instead.
-const BYEDPI_ARGS: &[&str] = &[
-    "--split", "1",
-    "--disorder", "3+s",
-    "--mod-http", "h,d",
-    "--auto", "torst",
-    "--tlsrec", "1+s",
-];
-
-/// Live child handle of the managed ByeDPI instance; `None` when not running
-/// (or when a leftover instance from a previous app run is being reused).
-static MANAGED_PROXY_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-
-/// ByeDPI executable: install dir (shipped with the app) or the vendored
-/// checkout copy (`opt/byedpi/ciadpi.exe`) in dev. No PATH lookup — the app
-/// must ship its own copy.
-fn byedpi_exe() -> Option<std::path::PathBuf> {
-    let install = unidtk_api::paths::byedpi_exe();
-    if install.is_file() {
-        return Some(install);
-    }
-    unidtk_api::paths::resolve_binary("ciadpi.exe")
-}
-
-/// True when `127.0.0.1:port` actually speaks SOCKS5 (greeting `05 01 00` →
-/// `05 00`). A bare TCP connect is not enough: a foreign process sitting on the
-/// port would be mistaken for the managed ciadpi and TDLib would be pointed at
-/// a service that cannot proxy anything.
-fn managed_proxy_port_open() -> bool {
-    socks5_probe(MANAGED_PROXY_PORT, Duration::from_millis(300))
-}
-
-fn socks5_probe(port: u16, timeout: Duration) -> bool {
-    use std::io::{Read, Write};
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return false;
-    }
-    let mut reply = [0u8; 2];
-    if stream.read_exact(&mut reply).is_err() {
-        return false;
-    }
-    reply == [0x05, 0x00]
-}
-
-/// Ensure the managed ByeDPI proxy is up and its SOCKS port is accepting
-/// connections. Reuses a still-running child, or a leftover instance from a
-/// previous app run listening on the same port (same args, same port).
-fn ensure_managed_proxy() -> Result<(), String> {
-    // One starter at a time: the port probe and the spawn share the lock, so two parallel
-    // commands cannot both see "port closed" and leave an orphaned child behind.
-    let mut guard = MANAGED_PROXY_CHILD.lock().unwrap();
-    let mut reusable = false;
-    if let Some(child) = guard.as_mut() {
-        match child.try_wait() {
-            Ok(None) => {
-                if managed_proxy_port_open() {
-                    reusable = true;
-                } else {
-                    // Alive but not listening — restart cleanly rather
-                    // than waiting forever.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            _ => {}
-        }
-    }
-    if reusable {
-        return Ok(());
-    }
-    *guard = None;
-
-    // A leftover (or foreign) SOCKS5 listener already owns the port.
-    if managed_proxy_port_open() {
-        unidtk_api::log(format!(
-            "telegram: reusing existing SOCKS5 listener on 127.0.0.1:{MANAGED_PROXY_PORT}"
-        ));
-        return Ok(());
-    }
-
-    let Some(exe) = byedpi_exe() else {
-        return Err(
-            "ciadpi.exe not found (bundled build missing?)".to_string(),
-        );
-    };
-
-    let mut child = Command::new(&exe)
-        .args(["-i", "127.0.0.1", "-p", &MANAGED_PROXY_PORT.to_string()])
-        .args(BYEDPI_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| format!("spawn ciadpi failed: {error}"))?;
-
-    for _ in 0..50 {
-        // Check the child first: if ciadpi died instantly, do not adopt a
-        // foreign listener that won the race for the port.
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("ciadpi exited early ({status})"));
-        }
-        if managed_proxy_port_open() {
-            *guard = Some(child);
-            unidtk_api::log(format!(
-                "telegram: managed proxy byedpi up on 127.0.0.1:{MANAGED_PROXY_PORT}"
-            ));
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(format!(
-        "ciadpi did not open 127.0.0.1:{MANAGED_PROXY_PORT} in time"
-    ))
-}
-
-/// Kill the managed ByeDPI instance if we started one. Called when the proxy
-/// type is switched away from "byedpi", when the wallpaper VPN takes over
-/// Telegram traffic, and on app exit.
-pub fn stop_managed_proxy() {
-    if let Some(mut child) = MANAGED_PROXY_CHILD.lock().unwrap().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
 
 #[cfg(windows)]
 use windows::{
@@ -648,10 +485,8 @@ pub struct TelegramRuntime {
     inner: Arc<Mutex<TelegramInner>>,
 }
 
-/// Process-wide handle so vpn.rs can re-sync the managed proxy on
-/// connect/disconnect without holding a Tauri State reference.
-static TELEGRAM_FOR_VPN: OnceLock<Arc<Mutex<TelegramInner>>> = OnceLock::new();
-static VPN_EVENTS_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+/// Process-wide handle for background chat-cache flushing and lifecycle shutdown/suspend.
+static TELEGRAM_RUNTIME_INNER: OnceLock<Arc<Mutex<TelegramInner>>> = OnceLock::new();
 /// The user switched the module off; unlike `SHUTTING_DOWN` this one comes back.
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
@@ -964,230 +799,6 @@ pub(crate) fn reload_cached_chats_into_host(inner: &Arc<Mutex<TelegramInner>>) {
     mark_cache_restored();
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct VpnGraceState {
-    connected: bool,
-    connecting: bool,
-    auto_connect: bool,
-}
-
-impl VpnGraceState {
-    fn from_payload(payload: &Value) -> Self {
-        Self {
-            connected: payload.get("connected").and_then(Value::as_bool).unwrap_or(false),
-            connecting: payload.get("connecting").and_then(Value::as_bool).unwrap_or(false),
-            auto_connect: payload
-                .get("auto_connect")
-                .or_else(|| payload.get("autoConnect"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }
-    }
-}
-
-#[derive(Default)]
-struct ProxySyncState {
-    requested: bool,
-    worker_started: bool,
-    vpn: Option<VpnGraceState>,
-}
-
-static PROXY_SYNC: OnceLock<(Mutex<ProxySyncState>, Condvar)> = OnceLock::new();
-
-fn proxy_sync_pair() -> &'static (Mutex<ProxySyncState>, Condvar) {
-    PROXY_SYNC.get_or_init(|| (Mutex::new(ProxySyncState::default()), Condvar::new()))
-}
-
-fn ensure_proxy_worker_started() {
-    let (lock, cvar) = proxy_sync_pair();
-    let should_spawn = {
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.worker_started {
-            false
-        } else {
-            st.worker_started = true;
-            true
-        }
-    };
-    if !should_spawn {
-        return;
-    }
-    if std::thread::Builder::new()
-        .name("unidtk-tg-proxy".into())
-        .spawn(move || proxy_sync_worker())
-        .is_err()
-    {
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.worker_started = false;
-        cvar.notify_all();
-    }
-}
-
-fn request_proxy_sync_detached() {
-    let (lock, cvar) = proxy_sync_pair();
-    {
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.requested = true;
-    }
-    cvar.notify_all();
-    ensure_proxy_worker_started();
-}
-
-fn request_proxy_sync(inner: &Arc<Mutex<TelegramInner>>) {
-    let _ = TELEGRAM_FOR_VPN.set(Arc::clone(inner));
-    request_proxy_sync_detached();
-}
-
-fn request_proxy_sync_if_needed(inner: &Arc<Mutex<TelegramInner>>) {
-    let config = load_config();
-    if normalize_proxy_type(config.proxy_type.as_deref()) != "byedpi" {
-        return;
-    }
-    let vpn_connected = vpn_connected_from_contract();
-    let need = {
-        let g = inner.lock().unwrap();
-        g.td.is_some()
-            && (g.vpn_connected != vpn_connected || (!vpn_connected && !managed_proxy_port_open()))
-    };
-    if need {
-        request_proxy_sync(inner);
-    }
-}
-
-fn current_vpn_grace(st: &ProxySyncState) -> VpnGraceState {
-    st.vpn
-        .or_else(|| unidtk_api::state("vpn").map(|p| VpnGraceState::from_payload(&p)))
-        .unwrap_or_default()
-}
-
-fn proxy_sync_worker() {
-    let (lock, cvar) = proxy_sync_pair();
-    loop {
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !st.requested && !SHUTTING_DOWN.load(Ordering::SeqCst) {
-                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            if SHUTTING_DOWN.load(Ordering::SeqCst) {
-                break;
-            }
-            // Brief coalesce window so simultaneous vpn/tdlib events batch into one pass.
-            let _ = cvar.wait_timeout(st, Duration::from_millis(25));
-        }
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.requested = false;
-        }
-        if SHUTTING_DOWN.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst) {
-            stop_managed_proxy();
-            continue;
-        }
-        let Some(inner) = TELEGRAM_FOR_VPN.get() else { continue };
-        let config = load_config();
-        let proxy_type = normalize_proxy_type(config.proxy_type.as_deref());
-        let mut vpn = {
-            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            current_vpn_grace(&st)
-        };
-        // Give auto-connecting VPN up to 4s to finish bringing up TUN before spawning ciadpi.exe.
-        if proxy_type == "byedpi" && !vpn.connected && (vpn.connecting || vpn.auto_connect) {
-            let deadline = Instant::now() + VPN_BYEDPI_GRACE;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                vpn = current_vpn_grace(&st);
-                if SHUTTING_DOWN.load(Ordering::SeqCst)
-                    || SUSPENDED.load(Ordering::SeqCst)
-                    || vpn.connected
-                    || !vpn.connecting
-                {
-                    break;
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (next, res) = cvar.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
-                st = next;
-                if res.timed_out() {
-                    vpn = current_vpn_grace(&st);
-                    break;
-                }
-            }
-        }
-        if SHUTTING_DOWN.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst) {
-            stop_managed_proxy();
-            continue;
-        }
-        if proxy_type != "byedpi" {
-            stop_managed_proxy();
-            let mut g = inner.lock().unwrap();
-            g.vpn_connected = vpn.connected;
-            if g.td.is_some() {
-                let _ = g.apply_proxy_config(&config);
-            }
-            continue;
-        }
-        if vpn.connected {
-            stop_managed_proxy();
-            let mut g = inner.lock().unwrap();
-            let transition = !g.vpn_connected;
-            g.vpn_connected = true;
-            if g.td.is_some() && transition {
-                unidtk_api::log("telegram: vpn up → disableProxy (traffic via TUN)");
-                let _ = g.send_disable_proxy();
-            } else if g.td.is_some() {
-                let _ = g.send_disable_proxy();
-            }
-            continue;
-        }
-        // VPN is down and proxy mode is byedpi: start ciadpi.exe OUTSIDE TelegramInner lock.
-        let (has_td, in_cooldown) = {
-            let mut g = inner.lock().unwrap();
-            g.vpn_connected = false;
-            let cooldown = g
-                .proxy_ensure_failed_at
-                .is_some_and(|t| t.elapsed() < PROXY_ENSURE_COOLDOWN);
-            (g.td.is_some(), cooldown)
-        };
-        if !has_td || in_cooldown {
-            continue;
-        }
-        let ensure_res = ensure_managed_proxy();
-        // Re-check live VPN & shutdown state AFTER spawning `ciadpi.exe` outside lock:
-        // if VPN came up in the meantime, tear `ciadpi.exe` down immediately so it never leaks.
-        let latest_vpn = {
-            let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            current_vpn_grace(&st)
-        };
-        if SHUTTING_DOWN.load(Ordering::SeqCst)
-            || SUSPENDED.load(Ordering::SeqCst)
-            || latest_vpn.connected
-        {
-            stop_managed_proxy();
-            let mut g = inner.lock().unwrap();
-            g.vpn_connected = latest_vpn.connected;
-            if latest_vpn.connected && g.td.is_some() {
-                unidtk_api::log("telegram: vpn came up during byedpi start → disableProxy");
-                let _ = g.send_disable_proxy();
-            }
-            continue;
-        }
-        let mut g = inner.lock().unwrap();
-        match ensure_res {
-            Ok(()) => {
-                g.proxy_ensure_failed_at = None;
-                let key = proxy_endpoint_key("socks5", "", "127.0.0.1", MANAGED_PROXY_PORT);
-                let _ = g.enable_or_add_proxy("127.0.0.1", MANAGED_PROXY_PORT, socks5_proxy_type("", ""), key);
-            }
-            Err(error) => {
-                g.proxy_ensure_failed_at = Some(Instant::now());
-                let _ = g.send_disable_proxy();
-                unidtk_api::log(format!("telegram: managed proxy unavailable: {error}; TDLib goes direct"));
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 struct ChatUpdateBatch {
     dirty: bool,
@@ -1204,7 +815,7 @@ fn chat_update_batch_pair() -> &'static (Mutex<ChatUpdateBatch>, Condvar) {
 }
 
 fn schedule_chat_update_emit(inner: &Arc<Mutex<TelegramInner>>) {
-    let _ = TELEGRAM_FOR_VPN.set(Arc::clone(inner));
+    let _ = TELEGRAM_RUNTIME_INNER.set(Arc::clone(inner));
     let (lock, cvar) = chat_update_batch_pair();
     let should_spawn = {
         let mut b = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,7 +881,7 @@ fn chat_update_emit_worker() {
         };
         unidtk_api::emit("telegram-chat-update", Value::Null);
         if save_cache {
-            if let Some(inner) = TELEGRAM_FOR_VPN.get() {
+            if let Some(inner) = TELEGRAM_RUNTIME_INNER.get() {
                 let snap = {
                     let mut g = inner.lock().unwrap();
                     if g.authorized && g.chats_cache_dirty && !g.chats.is_empty() {
@@ -1358,40 +969,10 @@ fn prestart_tdlib_async(inner: Arc<Mutex<TelegramInner>>) {
     }
 }
 
-/// VPN state from the contract.
-///
-/// This used to be a direct call to `vpn::is_connected()`, which made telegram and
-/// vpn depend on each other. Now vpn publishes a `vpn` event, and telegram
-/// reads the last known value — there is no dependency in either direction.
-fn vpn_connected_from_contract() -> bool {
-    unidtk_api::state("vpn")
-        .and_then(|payload| payload.get("connected").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
-}
-
-/// Subscribe to VPN changes. The core calls this once at startup.
-///
-/// Replaces the former callback `vpn -> telegram::on_vpn_state_changed()`.
-pub fn subscribe_vpn_events() {
-    if VPN_EVENTS_SUBSCRIBED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    unidtk_api::subscribe("vpn", |payload| {
-        let (lock, cvar) = proxy_sync_pair();
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.vpn = Some(VpnGraceState::from_payload(&payload));
-            st.requested = true;
-        }
-        cvar.notify_all();
-        ensure_proxy_worker_started();
-    });
-}
-
 impl TelegramRuntime {
     fn from_config(config: &TelegramConfig) -> Self {
         let inner = Arc::new(Mutex::new(TelegramInner::mock_with_config(config)));
-        let _ = TELEGRAM_FOR_VPN.set(Arc::clone(&inner));
+        let _ = TELEGRAM_RUNTIME_INNER.set(Arc::clone(&inner));
         Self { inner }
     }
 }
@@ -1455,16 +1036,13 @@ pub(crate) struct TelegramInner {
     attachment_file_owners: HashMap<i32, (String, String, Option<i64>)>,
     /// @extra → oneshot sender for in-flight `td_request` waiters.
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
-    /// Last VPN state seen by `sync_vpn_proxy`, so the managed proxy
-    /// is only re-applied on an actual connect/disconnect transition.
-    vpn_connected: bool,
     /// Last TDLib connection state, canonical: "ready" | "connecting" |
     /// "connecting_to_proxy" | "updating" | "waiting_for_network".
     /// Fed by `updateConnectionState`; used to surface network trouble and to
     /// re-apply the proxy when the connection gets stuck connecting.
     connection_state: String,
     /// When the connection last entered a connecting state — used to detect a
-    /// stuck connection and re-apply the managed proxy (see
+    /// stuck connection and re-apply the configured proxy (see
     /// `on_connection_state_changed`).
     connecting_since: Option<Instant>,
     /// id of the TDLib proxy record created for the current client (from the
@@ -1484,8 +1062,6 @@ pub(crate) struct TelegramInner {
     proxy_heal_next_at: Option<Instant>,
     /// When the TDLib client was created; gates the heal grace period.
     client_started_at: Option<Instant>,
-    /// Set after a failed managed-proxy (re)start; retries wait out the cooldown.
-    proxy_ensure_failed_at: Option<Instant>,
     /// Chat currently opened via TDLib `openChat` (required for read receipts
     /// and live updates to sync to Telegram servers / other devices).
     open_chat_id: Option<String>,
@@ -1557,7 +1133,6 @@ impl TelegramInner {
             downloading_files: HashMap::new(),
             attachment_file_owners: HashMap::new(),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            vpn_connected: false,
             connection_state: "initializing".into(),
             connecting_since: None,
             active_proxy_id: None,
@@ -1568,7 +1143,6 @@ impl TelegramInner {
             proxy_heal_attempt: 0,
             proxy_heal_next_at: None,
             client_started_at: None,
-            proxy_ensure_failed_at: None,
             open_chat_id: None,
             active_account_id,
             my_user_id: None,
@@ -1852,7 +1426,6 @@ impl TelegramInner {
         self.connecting_since = None;
         self.proxy_heal_attempt = 0;
         self.proxy_heal_next_at = None;
-        self.proxy_ensure_failed_at = None;
         self.client_started_at = None;
     }
 
@@ -1910,36 +1483,9 @@ impl TelegramInner {
         self.send_proxy_cmd("addProxy", add_proxy_request(server, port, kind, true))
     }
 
-    /// Apply the effective proxy mode to TDLib. Never blocks: if `ciadpi.exe` is not yet
-    /// listening, signals the coalesced background proxy worker (`proxy_sync_worker`) and
-    /// returns immediately without holding `TelegramInner` across process spawn.
+    /// Apply the effective proxy mode (`none`, `socks5`, or `http`) to TDLib.
     fn apply_proxy_config(&mut self, config: &TelegramConfig) -> Result<(), String> {
         let proxy_type = normalize_proxy_type(config.proxy_type.as_deref());
-        if proxy_type == "byedpi" {
-            if vpn_connected_from_contract() {
-                stop_managed_proxy();
-                unidtk_api::log(
-                    "telegram: proxy mode byedpi + VPN up → disableProxy (traffic via TUN)",
-                );
-                return self.send_disable_proxy();
-            }
-            if !managed_proxy_port_open() {
-                request_proxy_sync_detached();
-                return Ok(());
-            }
-            unidtk_api::log(format!(
-                "telegram: proxy mode byedpi + VPN down → SOCKS 127.0.0.1:{MANAGED_PROXY_PORT}"
-            ));
-            let key = proxy_endpoint_key("socks5", "", "127.0.0.1", MANAGED_PROXY_PORT);
-            return self.enable_or_add_proxy(
-                "127.0.0.1",
-                MANAGED_PROXY_PORT,
-                socks5_proxy_type("", ""),
-                key,
-            );
-        }
-        // Any other mode does not need the managed instance running.
-        stop_managed_proxy();
         if proxy_type == "none" {
             unidtk_api::log("telegram: proxy mode none → disableProxy");
             return self.send_disable_proxy();
@@ -2523,7 +2069,7 @@ impl TelegramInner {
                 self.handle_custom_emoji_stickers(&value);
             }
             // Reply to a tracked `addProxy` command: remember the record id so
-            // later heal/VPN toggles can re-enable it in place.
+            // later reconnect heals can re-enable it in place.
             Some("addedProxy") => {
                 if self.is_proxy_cmd_reply(&value) {
                     if let Some((id, key)) = parse_added_proxy(&value) {
@@ -2536,28 +2082,6 @@ impl TelegramInner {
                         unidtk_api::log(format!(
                             "telegram: proxy enabled id={id} {key} (is_enabled={is_enabled})"
                         ));
-                        // If a queued managed `byedpi` addProxy completed after VPN came up,
-                        // immediately disable it so TDLib routes via TUN (never override a
-                        // user's manual `socks5`/`http` proxy!).
-                        let managed_key = proxy_endpoint_key(
-                            "socks5",
-                            "",
-                            "127.0.0.1",
-                            MANAGED_PROXY_PORT,
-                        );
-                        let is_managed_byedpi = key == managed_key
-                            || normalize_proxy_type(load_config().proxy_type.as_deref()) == "byedpi";
-                        if is_enabled
-                            && is_managed_byedpi
-                            && (self.vpn_connected || vpn_connected_from_contract())
-                        {
-                            self.vpn_connected = true;
-                            stop_managed_proxy();
-                            unidtk_api::log(
-                                "telegram: stale managed byedpi addProxy arrived after VPN up → disableProxy",
-                            );
-                            let _ = self.send_disable_proxy();
-                        }
                     } else {
                         unidtk_api::log("telegram: addProxy reply without a usable proxy record");
                     }
@@ -2780,7 +2304,7 @@ impl TelegramInner {
         self.emit("telegram-status-update", self.status());
     }
 
-    /// Track connection health and heal a stuck managed proxy with a backoff.
+    /// Track connection health and heal a stuck manual proxy with a backoff.
     ///
     /// `Updating` is normal catch-up after a reconnect (can last minutes) and
     /// never triggers a heal; `WaitingForNetwork` means there is no network at
@@ -2796,10 +2320,10 @@ impl TelegramInner {
             return;
         }
         let since = *self.connecting_since.get_or_insert_with(Instant::now);
-        if self.td.is_none() || vpn_connected_from_contract() {
+        if self.td.is_none() {
             return;
         }
-        // Grace after client start: a cold MTProto handshake through a desync
+        // Grace after client start: a cold MTProto handshake through a slow
         // proxy can legitimately take tens of seconds.
         if let Some(started) = self.client_started_at {
             if started.elapsed() < PROXY_HEAL_GRACE {
@@ -2820,6 +2344,9 @@ impl TelegramInner {
             return;
         }
         let config = load_config();
+        if normalize_proxy_type(config.proxy_type.as_deref()) == "none" {
+            return;
+        }
         match self.apply_proxy_config(&config) {
             Ok(()) => {
                 unidtk_api::log("telegram: connection stuck — re-applied proxy config");
@@ -3849,10 +3376,10 @@ fn await_auth_progress(inner: &Arc<Mutex<TelegramInner>>, previous_state: &str, 
 unidtk_api::module_commands! {
     impl TelegramModule {
         read_only(long, parallel) "telegram_status" "Telegram runtime status" |this| Ok(status(&this.rt()?));
-        read_only(long, parallel) "telegram_chats" "Telegram chats" |this| Ok(chats(&this.rt()?));
-        read_only(long, parallel) "telegram_chats_archive" "Telegram archived chats" |this| Ok(archive_chats(&this.rt()?));
-        read_only(long, parallel) "telegram_folders" "Telegram chat folders" |this| Ok(chat_folders(&this.rt()?));
-        read_only(long, parallel) "telegram_chats_folder" "Chats inside a Telegram folder" |this, folder_id: i32| Ok(folder_chats(&this.rt()?, folder_id));
+        read_ui(long, parallel) "telegram_chats" "Telegram chats" |this| Ok(chats(&this.rt()?));
+        read_ui(long, parallel) "telegram_chats_archive" "Telegram archived chats" |this| Ok(archive_chats(&this.rt()?));
+        read_ui(long, parallel) "telegram_folders" "Telegram chat folders" |this| Ok(chat_folders(&this.rt()?));
+        read_ui(long, parallel) "telegram_chats_folder" "Chats inside a Telegram folder" |this, folder_id: i32| Ok(folder_chats(&this.rt()?, folder_id));
         write(long) "telegram_set_archived" "Move a chat to or from Archive" |this, request: TelegramArchiveRequest| set_chat_archived(&this.rt()?, request);
         read_ui(long, parallel) "telegram_messages" "Messages of a chat or a forum thread" |this, chat_id: String, thread_id: Option<i64>| match thread_id { Some(thread_id) if thread_id != 0 => messages_for_thread(&this.rt()?, chat_id, Some(thread_id)), _ => messages(&this.rt()?, chat_id), };
         read_ui(long, parallel) "telegram_composer_access" "Posting rights for the current Telegram account" |this, chat_id: String| composer_access(&this.rt()?, chat_id);
@@ -3868,7 +3395,7 @@ unidtk_api::module_commands! {
         Some(thread_id) if thread_id != 0 => older_messages_for_thread(&this.rt()?, chat_id, before_message_id, Some(thread_id)),
         _ => older_messages(&this.rt()?, chat_id, before_message_id),
     };
-        read_only(long, parallel) "telegram_messages_around" "Messages centered around a target message" |this, chat_id: String, message_id: String, thread_id: Option<i64>, limit: Option<u32>| messages_around(&this.rt()?, chat_id, message_id, thread_id, limit);
+        read_ui(long, parallel) "telegram_messages_around" "Messages centered around a target message" |this, chat_id: String, message_id: String, thread_id: Option<i64>, limit: Option<u32>| messages_around(&this.rt()?, chat_id, message_id, thread_id, limit);
         write(long) "telegram_send_message" "Send a text message" |this, request: TelegramSendRequest| send_message(&this.rt()?, request);
         read_ui(long, parallel) "telegram_chat_members" "Members of a chat, filtered by a query" |this, chat_id: String, query: Option<String>| chat_members(&this.rt()?, chat_id, query.unwrap_or_default());
         write(long) "telegram_send_attachment" "Send a file" |this, request: TelegramSendAttachmentRequest| send_attachment(&this.rt()?, request);
@@ -3936,20 +3463,16 @@ pub fn status(runtime: &TelegramRuntime) -> TelegramStatus {
             return inner.status();
         }
     }
-    request_proxy_sync_if_needed(&runtime.inner);
     runtime.inner.lock().unwrap().status()
 }
 
-/// Set by the single app-shutdown path: from then on [`sync_vpn_proxy`] only
-/// stops the managed proxy and never restarts it. `vpn::shutdown()` fires
-/// `on_vpn_state_changed()` mid-exit, which used to race a fresh proxy up
-/// while the app was already tearing down.
+/// Set by the single app-shutdown path so background workers exit cleanly.
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Called once on the app-shutdown path, before the VPN is stopped.
+/// Called once on the app-shutdown path to flush cached chats and wake workers.
 pub fn begin_shutdown() {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Some(inner) = TELEGRAM_FOR_VPN.get() {
+    if let Some(inner) = TELEGRAM_RUNTIME_INNER.get() {
         let snap = {
             let mut g = inner.lock().unwrap();
             if g.authorized && g.chats_cache_dirty && !g.chats.is_empty() {
@@ -3963,26 +3486,19 @@ pub fn begin_shutdown() {
             save_cached_chats(&account_id, chats);
         }
     }
-    if let Some((_, cvar)) = PROXY_SYNC.get() {
-        cvar.notify_all();
-    }
     if let Some((_, cvar)) = CHAT_UPDATE_BATCH.get() {
         cvar.notify_all();
     }
-    stop_managed_proxy();
 }
 
-/// Canonical proxy mode. Empty/missing defaults to "byedpi" (managed local
-/// desync). Legacy "vless" (pre-ByeDPI managed tunnel) maps onto "byedpi".
+/// Canonical proxy mode. Empty/missing values and legacy removed managed modes
+/// ("byedpi", "vless") map onto "none" (direct / system VPN TUN).
 fn normalize_proxy_type(raw: Option<&str>) -> String {
-    let mode = raw.unwrap_or("").trim().to_lowercase();
-    if mode.is_empty() {
-        return "byedpi".to_string();
+    match raw.unwrap_or("").trim().to_lowercase().as_str() {
+        "socks5" | "socks" => "socks5".to_string(),
+        "http" => "http".to_string(),
+        _ => "none".to_string(),
     }
-    if mode == "vless" {
-        return "byedpi".to_string();
-    }
-    mode
 }
 
 /// Canonical connection-state key derived from TDLib's `connectionState…`
@@ -4020,9 +3536,7 @@ fn proxy_kind_key(kind: Option<&str>) -> &'static str {
 /// `addProxy(proxy: Proxy, enable: Bool, comment: String)`.
 ///
 /// The legacy flat shape (top-level `server`/`port`/`type`) is rejected by this
-/// TDLib build with `400 Proxy must be non-empty` — that bug kept the managed
-/// ByeDPI proxy disabled and pushed Telegram onto a DPI-throttled direct
-/// connection (reconnect storms, request timeouts, heavy CPU churn).
+/// TDLib build with `400 Proxy must be non-empty`.
 fn add_proxy_request(server: &str, port: u16, kind: Value, enable: bool) -> Value {
     json!({
         "@type": "addProxy",
@@ -4066,34 +3580,6 @@ fn parse_added_proxy(value: &Value) -> Option<(i32, String)> {
     Some((id, proxy_endpoint_key(kind, username, server, port)))
 }
 
-/// Keep the managed "byedpi" proxy in step with the wallpaper VPN: VPN up →
-/// TDLib goes direct (Telegram traffic exits via the VPN TUN) and the
-/// managed ByeDPI proxy is stopped; VPN down → the proxy comes back
-/// up and TDLib proxies through it.
-///
-/// Called from:
-/// - `status()` (safety net if the frontend still polls),
-/// - `on_vpn_state_changed()` whenever vpn.rs flips CONNECTED (connect,
-///   disconnect, watchdog) — required because the frontend stops polling
-///   telegram status once authorized, so toggles used to leave the proxy stuck.
-///
-/// Manual proxy modes (socks5/http/none) are the user's explicit choice and
-/// are left untouched. Empty/missing proxyType defaults to "byedpi" (auto).
-fn sync_vpn_proxy(inner: &Arc<Mutex<TelegramInner>>) {
-    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst) {
-        stop_managed_proxy();
-        return;
-    }
-    request_proxy_sync(inner);
-}
-
-/// Entry point for vpn.rs (and any other module) after the CONNECTED flag changes.
-pub fn on_vpn_state_changed() {
-    if let Some(inner) = TELEGRAM_FOR_VPN.get() {
-        sync_vpn_proxy(inner);
-    }
-}
-
 pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     let inner = &runtime.inner;
     if !TD_PRESTART_IN_FLIGHT.load(Ordering::Acquire) {
@@ -4112,7 +3598,6 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             }
         }
     }
-    request_proxy_sync_if_needed(inner);
     {
         let g = inner.lock().unwrap();
         if !g.authorized {
@@ -6472,20 +5957,13 @@ pub fn debug_info(runtime: &TelegramRuntime) -> TelegramDebugInfo {
     let config_path = telegram_config_path();
     let tdjson_path = config.tdjson_path.trim().to_string();
     let proxy_kind = normalize_proxy_type(config.proxy_type.as_deref());
-    // "byedpi" is fully managed (own ciadpi on a fixed local port), so it
-    // needs no host/port from the config; manual socks5/http modes do.
-    let proxy_configured = if proxy_kind == "byedpi" {
-        true
-    } else {
-        !proxy_kind.is_empty()
-            && proxy_kind != "none"
-            && config
-                .proxy_host
-                .as_deref()
-                .map(|host| !host.trim().is_empty())
-                .unwrap_or(false)
-            && config.proxy_port.unwrap_or(0) > 0
-    };
+    let proxy_configured = matches!(proxy_kind.as_str(), "socks5" | "http")
+        && config
+            .proxy_host
+            .as_deref()
+            .map(|host| !host.trim().is_empty())
+            .unwrap_or(false)
+        && config.proxy_port.unwrap_or(0) > 0;
     TelegramDebugInfo {
         mode: inner.mode.clone(),
         authorized: inner.authorized,
@@ -7959,14 +7437,11 @@ fn with_config_defaults(mut config: TelegramConfig) -> TelegramConfig {
             config.tdjson_path = path.to_string_lossy().to_string();
         }
     }
-    // Default proxy is the managed ByeDPI desync, which auto-yields to the
-    // wallpaper VPN when that is connected. An explicit "none"/socks/http
-    // choice is preserved; only missing/blank values get the default.
-    // Legacy "vless" is migrated forward to "byedpi".
+    // Default proxy is direct ("none"). Legacy removed managed modes ("byedpi",
+    // "vless") and blank values normalize to "none"; explicit "socks5"/"http"
+    // choices are preserved.
     let proxy = normalize_proxy_type(config.proxy_type.as_deref());
-    if proxy == "byedpi" && config.proxy_type.as_deref().map(|p| p.trim().to_lowercase()) != Some("byedpi".into()) {
-        config.proxy_type = Some("byedpi".into());
-    }
+    config.proxy_type = Some(proxy);
     let active_id = config
         .active_account_id
         .clone()
@@ -8065,15 +7540,15 @@ const DECLARED_SETTINGS: &[SettingSpec] = &[
         label: "Прокси",
         summary: "Как Telegram ходит в сеть",
         kind: SettingKind::Choice {
-            options: &[("byedpi", "ByeDPI (управляемый)"), ("none", "Без прокси"), ("socks5", "SOCKS5"), ("http", "HTTP")],
-            default: "byedpi",
+            options: &[("none", "Без прокси"), ("socks5", "SOCKS5"), ("http", "HTTP")],
+            default: "none",
         },
         secret: false,
     },
     SettingSpec {
         key: "proxy_host",
         label: "Хост прокси",
-        summary: "Для SOCKS5 и HTTP; пусто для ByeDPI",
+        summary: "Для SOCKS5 и HTTP",
         kind: SettingKind::Text { placeholder: "127.0.0.1", max_chars: 255 },
         secret: false,
     },
@@ -8162,15 +7637,6 @@ pub static TELEGRAM_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
             file_name: "tdjson.dll",
             companions: &["libcrypto-3-x64.dll", "libssl-3-x64.dll", "z.dll"],
             min_bytes: 20_000_000,
-        },
-    },
-    unidtk_api::manifest::ModuleDependency {
-        id: "telegram:byedpi",
-        description: "ByeDPI local DPI-desync SOCKS proxy (managed)",
-        severity: unidtk_api::manifest::DependencySeverity::Optional,
-        kind: unidtk_api::manifest::DependencyKind::Executable {
-            file_name: "ciadpi.exe",
-            probe_args: Some(&["--help"]),
         },
     },
 ];
@@ -8348,40 +7814,48 @@ mod tests {
     }
 
     #[test]
-    fn proxy_mode_defaults_to_byedpi_and_migrates_vless() {
-        assert_eq!(normalize_proxy_type(None), "byedpi");
-        assert_eq!(normalize_proxy_type(Some("")), "byedpi");
-        assert_eq!(normalize_proxy_type(Some("vless")), "byedpi");
-        assert_eq!(normalize_proxy_type(Some("VLESS")), "byedpi");
+    fn proxy_mode_defaults_to_none_and_migrates_legacy_managed_modes() {
+        assert_eq!(normalize_proxy_type(None), "none");
+        assert_eq!(normalize_proxy_type(Some("")), "none");
+        assert_eq!(normalize_proxy_type(Some("byedpi")), "none");
+        assert_eq!(normalize_proxy_type(Some("ByeDPI")), "none");
+        assert_eq!(normalize_proxy_type(Some("vless")), "none");
+        assert_eq!(normalize_proxy_type(Some("VLESS")), "none");
         assert_eq!(normalize_proxy_type(Some("none")), "none");
+        assert_eq!(normalize_proxy_type(Some("socks")), "socks5");
         assert_eq!(normalize_proxy_type(Some("socks5")), "socks5");
         assert_eq!(normalize_proxy_type(Some("http")), "http");
 
-        let legacy = with_config_defaults(TelegramConfig {
+        let legacy_byedpi = with_config_defaults(TelegramConfig {
+            proxy_type: Some("byedpi".into()),
+            ..TelegramConfig::default()
+        });
+        assert_eq!(legacy_byedpi.proxy_type.as_deref(), Some("none"));
+
+        let legacy_vless = with_config_defaults(TelegramConfig {
             proxy_type: Some("vless".into()),
             ..TelegramConfig::default()
         });
-        assert_eq!(legacy.proxy_type.as_deref(), Some("byedpi"));
+        assert_eq!(legacy_vless.proxy_type.as_deref(), Some("none"));
 
         let manual = with_config_defaults(TelegramConfig {
-            proxy_type: Some("none".into()),
+            proxy_type: Some("socks5".into()),
             ..TelegramConfig::default()
         });
-        assert_eq!(manual.proxy_type.as_deref(), Some("none"));
+        assert_eq!(manual.proxy_type.as_deref(), Some("socks5"));
     }
 
     #[test]
     fn add_proxy_request_uses_modern_nested_schema() {
         // Regression guard: the legacy flat shape (`server`/`port`/`type` at the
-        // top level) is rejected by TDLib with `400 Proxy must be non-empty`,
-        // which silently kept the managed ByeDPI proxy disabled.
-        let request = add_proxy_request("127.0.0.1", 12909, socks5_proxy_type("", ""), true);
+        // top level) is rejected by TDLib with `400 Proxy must be non-empty`.
+        let request = add_proxy_request("127.0.0.1", 1080, socks5_proxy_type("", ""), true);
         assert_eq!(request["@type"], "addProxy");
         assert_eq!(request["enable"], true);
         assert_eq!(request["comment"], "");
         assert_eq!(request["proxy"]["@type"], "proxy");
         assert_eq!(request["proxy"]["server"], "127.0.0.1");
-        assert_eq!(request["proxy"]["port"], 12909);
+        assert_eq!(request["proxy"]["port"], 1080);
         assert_eq!(request["proxy"]["type"]["@type"], "proxyTypeSocks5");
         assert_eq!(request["proxy"]["type"]["username"], "");
         assert!(request.get("server").is_none(), "flat legacy shape must not return");
@@ -8428,26 +7902,20 @@ mod tests {
             "proxy": {
                 "@type": "proxy",
                 "server": "127.0.0.1",
-                "port": 12909,
+                "port": 1080,
                 "type": {"@type": "proxyTypeSocks5", "username": "", "password": ""}
             }
         });
         let (id, key) = parse_added_proxy(&reply).expect("addedProxy must parse");
         assert_eq!(id, 2);
-        // Must equal the key built by apply_proxy_config for the byedpi mode,
+        // Must equal the key built by apply_proxy_config for manual socks5,
         // otherwise `enableProxy(id)` would never be chosen over `addProxy`.
-        assert_eq!(key, proxy_endpoint_key("socks5", "", "127.0.0.1", MANAGED_PROXY_PORT));
-        assert_eq!(key, "socks5://@127.0.0.1:12909");
+        assert_eq!(key, proxy_endpoint_key("socks5", "", "127.0.0.1", 1080));
+        assert_eq!(key, "socks5://@127.0.0.1:1080");
     }
 
     #[test]
-    fn vpn_grace_state_parses_connecting_and_auto_connect_flags() {
-        let up = VpnGraceState::from_payload(&json!({ "connected": true, "connecting": false }));
-        assert!(up.connected && !up.connecting && !up.auto_connect);
-        let starting = VpnGraceState::from_payload(&json!({ "connected": false, "connecting": true, "auto_connect": true }));
-        assert!(!starting.connected && starting.connecting && starting.auto_connect);
-        let camel = VpnGraceState::from_payload(&json!({ "connected": false, "connecting": false, "autoConnect": true }));
-        assert!(camel.auto_connect);
+    fn auth_wait_state_detection_matches_interactive_prompts() {
         assert!(is_waiting_user_auth("WaitCode"));
         assert!(!is_waiting_user_auth("starting"));
     }
@@ -8557,8 +8025,8 @@ impl unidtk_api::Module for TelegramModule {
         TELEGRAM_DEPENDENCIES
     }
 
-    /// Telegram reads the VPN state when it starts, and must stop before the VPN:
-    /// the VPN's stop fires the state event that would start the proxy again.
+    /// Telegram starts after VPN so auto-connect TUN is brought up first and
+    /// torn down after TDLib exits.
     fn starts_after(&self) -> &'static [&'static str] {
         &["vpn"]
     }
@@ -8573,7 +8041,21 @@ impl unidtk_api::Module for TelegramModule {
 
         let _ = TELEGRAM_DB.set(ctx.db());
         // Read config ONCE for migration, runtime init, and readiness check.
+        // If a stored DB row still references a removed managed proxy mode
+        // (`byedpi`/`vless`), persist the normalized `none` choice once.
+        let had_legacy_proxy = ctx
+            .db()
+            .kv_get("config")
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<TelegramConfig>(&bytes).ok())
+            .and_then(|raw| raw.proxy_type)
+            .map(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "byedpi" | "vless"))
+            .unwrap_or(false);
         let config = load_config();
+        if had_legacy_proxy {
+            let _ = save_raw_config(&config);
+        }
         // Before the switched-off gate, so a disabled module's setting moves too.
         // The parent process already owns declared settings; the lazy worker process runs without them.
         #[cfg(windows)]
@@ -8593,7 +8075,7 @@ impl unidtk_api::Module for TelegramModule {
         let ready = is_config_tdlib_ready(&config);
         if !ctx.enabled() {
             mark_cache_restored();
-            unidtk_api::log("telegram: disabled — TDLib runtime kept inert, vpn events not subscribed");
+            unidtk_api::log("telegram: disabled — TDLib runtime kept inert");
         } else {
             #[cfg(windows)]
             let lazy_exe = (!worker_host::IN_WORKER_PROCESS.load(Ordering::Acquire))
@@ -8616,19 +8098,12 @@ impl unidtk_api::Module for TelegramModule {
                     ctx.db(),
                     Arc::clone(&runtime.inner),
                 );
-                let host_vpn = Arc::downgrade(&host);
-                unidtk_api::subscribe("vpn", move |payload| {
-                    if let Some(h) = host_vpn.upgrade() {
-                        h.forward_vpn(payload);
-                    }
-                });
                 *self.worker.lock().expect("telegram worker lock") = Some(host);
                 restore_cached_chats_async(Arc::clone(&runtime.inner));
                 unidtk_api::log(
                     "telegram: lazy out-of-process worker armed (tdjson deferred until panel opens)",
                 );
             } else {
-                subscribe_vpn_events();
                 restore_cached_chats_async(Arc::clone(&runtime.inner));
                 if ready {
                     prestart_tdlib_async(Arc::clone(&runtime.inner));
@@ -8637,7 +8112,6 @@ impl unidtk_api::Module for TelegramModule {
             #[cfg(not(windows))]
             {
                 let _ = lazy_exe;
-                subscribe_vpn_events();
                 restore_cached_chats_async(Arc::clone(&runtime.inner));
                 if ready {
                     prestart_tdlib_async(Arc::clone(&runtime.inner));
@@ -8684,8 +8158,7 @@ impl unidtk_api::Module for TelegramModule {
             host.stop_graceful(Duration::from_secs(2));
             return Ok(());
         }
-        stop_managed_proxy();
-        if let Some(inner) = TELEGRAM_FOR_VPN.get() {
+        if let Some(inner) = TELEGRAM_RUNTIME_INNER.get() {
             shutdown_client(inner);
         }
         Ok(())
@@ -8698,7 +8171,6 @@ impl unidtk_api::Module for TelegramModule {
         if self.worker_host().is_some() {
             return Ok(());
         }
-        subscribe_vpn_events();
         if ctx.enabled() && configured_tdlib_ready() {
             if let Ok(rt) = self.rt() {
                 prestart_tdlib_async(Arc::clone(&rt.inner));
@@ -8800,7 +8272,7 @@ impl unidtk_api::Module for TelegramModule {
         DECLARED_SETTINGS
     }
 
-    /// API id is a number, the hash no whitespace, the proxy choice one of the four, a port in
+    /// API id is a number, the hash no whitespace, the proxy choice one of the three, a port in
     /// range, and a proxy host/port only for SOCKS5 and HTTP.
     fn check_setting(&self, key: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<serde_json::Value, String> {
         match key {
@@ -8820,7 +8292,7 @@ impl unidtk_api::Module for TelegramModule {
             }
             "proxy_type" => {
                 let choice = new.as_str().unwrap_or_default();
-                if !matches!(choice, "byedpi" | "none" | "socks5" | "http") {
+                if !matches!(choice, "none" | "socks5" | "http") {
                     return Err("«Прокси»: нет такого варианта".into());
                 }
                 Ok(new)
@@ -8892,7 +8364,7 @@ fn migrate_settings(declared: &dyn ModuleSettings, config: &TelegramConfig) {
     if !config.tdjson_path.trim().is_empty() {
         move_value("tdjson_path", json!(config.tdjson_path));
     }
-    if let Some(kind) = config.proxy_type.as_deref().filter(|kind| matches!(*kind, "byedpi" | "none" | "socks5" | "http")) {
+    if let Some(kind) = config.proxy_type.as_deref().filter(|kind| matches!(*kind, "none" | "socks5" | "http")) {
         move_value("proxy_type", json!(kind));
     }
     if let Some(host) = config.proxy_host.as_deref().filter(|host| !host.trim().is_empty()) {

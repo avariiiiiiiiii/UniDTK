@@ -235,10 +235,10 @@ unidtk_api::module_commands! {
         read_ui "get_config" "Player settings" |this| Ok(crate::commands::get_config(&this.app_state()?));
         read_ui "get_config_path" "Where the player settings live" |this| Ok(crate::commands::get_config_path(&this.app_state()?));
         write "save_config" "Save player settings" |this, config: crate::library::config::AppConfig| crate::commands::save_config(&this.app_state()?, config);
-        read_only "list_tracks" "Library tracks" |this, search: Option<String>, sort_key: Option<String>, sort_dir: Option<String>| block(crate::commands::list_tracks(&this.app_state()?, search, sort_key, sort_dir));
+        read_ui "list_tracks" "Library tracks" |this, search: Option<String>, sort_key: Option<String>, sort_dir: Option<String>| block(crate::commands::list_tracks(&this.app_state()?, search, sort_key, sort_dir));
         read_ui "get_track" "One track" |this, track_id: String| block(crate::commands::get_track(&this.app_state()?, track_id));
         read_ui(long) "get_track_cover" "Local or cached cover art path for a track" |this, track_id: String, url: Option<String>| block(crate::commands::get_track_cover(&this.app_state()?, track_id, url));
-        read_only "list_playlists" "Library playlists" |this| block(crate::commands::list_playlists(&this.app_state()?));
+        read_ui "list_playlists" "Library playlists" |this| block(crate::commands::list_playlists(&this.app_state()?));
         read_ui "list_playlist_tracks" "Tracks of a playlist" |this, playlist_id: String, sort_key: Option<String>, sort_dir: Option<String>| block(crate::commands::list_playlist_tracks(&this.app_state()?, playlist_id, sort_key, sort_dir));
         write "sync_url" "Download a playlist or track from a URL" |this, url: String, name: Option<String>| block(crate::commands::sync_url(&this.app_state()?, url, name));
         write "sync_playlist" "Sync one playlist with its source" |this, playlist_id: String| block(crate::commands::sync_playlist(&this.app_state()?, playlist_id));

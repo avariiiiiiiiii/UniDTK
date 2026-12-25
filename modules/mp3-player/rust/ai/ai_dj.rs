@@ -170,6 +170,7 @@ impl AiDj {
         let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
             let model_path = find_model_path()?;
+            crate::ai::model_fetch::verify_model_integrity(&model_path)?;
             let session = ort::session::Session::builder()
                 .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
                 .commit_from_file(&model_path)
@@ -1221,6 +1222,7 @@ fn run_onnx_inference(mel_spec: &[Vec<f32>]) -> Result<Vec<f32>, String> {
     let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none() {
         let model_path = find_model_path()?;
+        crate::ai::model_fetch::verify_model_integrity(&model_path)?;
         let session = ort::session::Session::builder()
             .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
             .commit_from_file(&model_path)

@@ -7,7 +7,7 @@ The current client is a native Rune panel backed by a lazy TDLib worker. The loa
 - How TDLib is loaded at runtime, and what the four functions of its JSON interface do.
 - Why one receiver thread routes every reply and every update.
 - How a group becomes a forum, and how a community becomes a list of subchats.
-- How the managed ByeDPI proxy is started, probed, and stopped, and how the VPN state changes it.
+- How manual SOCKS5/HTTP proxy configuration and stuck-connection healing work.
 - How the two-pane widget preserves the reading position, draft and selected conversation.
 
 ## Files involved
@@ -20,9 +20,9 @@ The current client is a native Rune panel backed by a lazy TDLib worker. The loa
 | [modules/telegram/native/model.rs](../../modules/telegram/native/model.rs) | Conversation identity, draft scope, history, topic list and cursor. |
 | [modules/telegram/native/view.rs](../../modules/telegram/native/view.rs) | The dock strip, two-pane Rune surface, selection and actions. |
 | [modules/telegram/native/visual_tests.rs](../../modules/telegram/native/visual_tests.rs) | Real Rune layout, synthetic interaction and optional GPU capture. |
-| [core/api/src/paths.rs](../../core/api/src/paths.rs) | Locations of the data directory, the TDLib folder, and the ByeDPI binary. |
+| [core/api/src/paths.rs](../../core/api/src/paths.rs) | Locations of the data directory and the TDLib folder. |
 
-Native binaries sit in the repository's `opt/` folder. [toolchain/build.rs](../../toolchain/build.rs) copies them next to the built executable: the `copy_native_binaries` function scans `opt/tdlib-native/win32-x64`, `opt/onnxruntime`, `opt/singbox`, and `opt/byedpi` for `*.dll` and `*.exe` files. The TDLib folder contains `tdjson.dll`, `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `z.dll`, loaded lazily inside `unidtk-tg-worker.exe`.
+Native binaries sit in the repository's `opt/` folder. [toolchain/build.rs](../../toolchain/build.rs) copies them next to the built executable: the `copy_native_binaries` function scans `opt/tdlib-native/win32-x64`, `opt/onnxruntime`, and `opt/singbox` for `*.dll` and `*.exe` files. The TDLib folder contains `tdjson.dll`, `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `z.dll`, loaded lazily inside `unidtk-tg-worker.exe`.
 
 For current VPN engine packaging, see [the VPN chapter](vpn.md). Telegram does not select or install a VPN engine.
 
@@ -136,103 +136,42 @@ If the wait times out, the entry is removed from `pending`. If the client is shu
 
 `handle_update` is one `match` on the `@type` field of each update. Three groups matter here:
 
-- **Connection state.** `updateConnectionState` is normalized to `ready`, `connecting`, `connecting_to_proxy`, and so on. It is sent to the frontend as the event `telegram-connection-state`, and it drives the proxy heal described in Step 5.4.
+- **Connection state.** `updateConnectionState` is normalized to `ready`, `connecting`, `connecting_to_proxy`, and so on. It is sent to the frontend as the event `telegram-connection-state`, and it drives the manual proxy heal described in Step 4.2.
 - **Chat list changes.** `updateNewChat`, `updateChatTitle`, `updateChatLastMessage`, `updateChatReadInbox`, `updateChatPosition`, `updateChatNotificationSettings`, `updateChatViewAsTopics`, `updateCommunity`, and `updateCommunityFullInfo` go to `handle_chat_update`. Each one emits `telegram-chat-update`. `updateChatAddedToList` and `updateChatRemovedFromList` go to `handle_chat_list_update`, which also emits that event.
-- **Messages.** `updateNewMessage` is parsed and placed in the cache for its chat and topic (Step 6.3).
+- **Messages.** `updateNewMessage` is parsed and placed in the cache for its chat and topic (Step 5).
 
 Only the types above emit `telegram-chat-update`. The comment at that match explains why: TDLib sends many other updates even at rest (presence, options, file progress), and emitting an event for each one used to rebuild the whole widget about once a second. That rebuild reset the avatar cache and fought the message scroll position.
 
 ---
 
-## Step 4: The managed ByeDPI proxy
+## Step 4: Proxy configuration and reconnect healing
 
-### 4.1 What ByeDPI does
+### 4.1 Proxy modes
 
-ByeDPI (`ciadpi.exe`) is a local SOCKS5 proxy. It does not need a server, administrator rights, or a driver. It alters the first packets of a connection (split, disorder, and TLS record splitting) so that the network's DPI cannot read the destination. The module starts it with this fixed profile:
+Telegram does not ship or manage any local proxy subprocess. By default (`none`), TDLib sends `disableProxy` and connects directly over the system network (including the VPN TUN when the wallpaper VPN is active).
 
-```rust
-const BYEDPI_ARGS: &[&str] = &[
-    "--split", "1",
-    "--disorder", "3+s",
-    "--mod-http", "h,d",
-    "--auto", "torst",
-    "--tlsrec", "1+s",
-];
-```
+`normalize_proxy_type` maps the saved setting onto one of three canonical modes:
 
-It listens on `127.0.0.1:12909` (`MANAGED_PROXY_PORT`). The port is different from the VPN's SOCKS port 12908, so the two cannot collide.
+- `none` — direct connection (`disableProxy`). Empty, missing, and legacy removed managed values (`byedpi`, `vless`) are normalized to `none` on load and persisted back to `redb` on startup.
+- `socks5` (also accepts the alias `socks`) — manual SOCKS5 proxy configured via `proxy_host`, `proxy_port`, and optional credentials, sent to TDLib through `addProxy` / `enableProxy`.
+- `http` — manual HTTP proxy configured via `proxy_host`, `proxy_port`, and optional credentials.
 
-The module tells TDLib to use a SOCKS5 proxy at `127.0.0.1:12909`, through the request `addProxy`. TDLib then sends its Telegram traffic through ByeDPI.
+`TelegramModule::starts_after` still lists `vpn` so an auto-connecting VPN brings up the TUN interface before TDLib opens its session, and tears it down after TDLib exits.
 
-### 4.2 Starting the proxy
+### 4.2 The stuck-connection heal
 
-`ensure_managed_proxy` runs these steps:
+When a manual `socks5` or `http` proxy is configured and `updateConnectionState` reports `connecting` or `connecting_to_proxy` for a long time, the module re-applies the proxy configuration. The rules are in `on_connection_state_changed`:
 
-1. If a child process from an earlier call is still alive and its port answers, it is reused.
-2. If the port already answers as a SOCKS5 server, something is listening there, and the module reuses that listener.
-3. Otherwise it starts `ciadpi.exe -i 127.0.0.1 -p 12909` with the profile above, with no console window (`CREATE_NO_WINDOW`).
-4. It checks the child every 100 ms, for up to 50 tries (5 seconds). If the child exits, the error is `ciadpi exited early`. If the port opens, the child is kept.
-
-A port that is open is not enough. `socks5_probe` sends the SOCKS5 greeting `05 01 00` and requires the reply `05 00`. Without this check, another program on the same port would be taken for ByeDPI, and TDLib would be sent to a service that cannot proxy anything.
-
-If a start fails, `PROXY_ENSURE_COOLDOWN` (30 seconds) stops the module from trying again on every poll.
-
-### 4.3 Stopping the proxy
-
-`stop_managed_proxy` kills the child it started, if there is one, and waits for it. It runs when the proxy mode is changed away from `byedpi`, when the VPN takes over, and at shutdown (`begin_shutdown`).
-
-### 4.4 The proxy mode
-
-`normalize_proxy_type` turns the saved setting into one of the modes: an empty or missing value means `byedpi`, and the old value `vless` (from a managed VLESS tunnel that no longer exists) is migrated to `byedpi`. The other modes are `socks5`, `http`, and `none`. Those are the user's explicit choices, and the module leaves them alone.
-
----
-
-## Step 5: The VPN and the proxy
-
-### 5.1 Reading the VPN state
-
-The module does not import the VPN module. It reads the state from the contract:
-
-```rust
-fn vpn_connected_from_contract() -> bool {
-    unidtk_api::state("vpn")
-        .and_then(|payload| payload.get("connected").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
-}
-```
-
-`subscribe_vpn_events` registers a handler for `vpn` events. The handler calls `on_vpn_state_changed`, which calls `sync_vpn_proxy`. This is the only link between the two modules, and it runs in one direction, through the contract.
-
-### 5.2 What happens when the VPN changes
-
-`sync_vpn_proxy` decides what TDLib should use:
-
-- **VPN up:** Telegram traffic already leaves through the VPN's TUN. The module stops ByeDPI and tells TDLib to connect directly (`disableProxy`).
-- **VPN down:** the module starts ByeDPI, if needed, and points TDLib at `127.0.0.1:12909`.
-- **Heal:** if the VPN is down and the port is closed, the proxy is applied again. Without this, a single application after login could leave Telegram without any route.
-
-The function does nothing when the mode is not `byedpi`, or when TDLib is not running yet. In the second case, `apply_proxy_config` reads the VPN state directly when TDLib starts, so the first setup already takes the VPN into account.
-
-A note on the code: a comment near `ensure_started` says `apply_proxy_config()` reads `vpn::is_connected()`. The code now reads the contract (`vpn_connected_from_contract`). The comment is out of date and should be corrected.
-
-### 5.3 Why the frontend does not have to poll
-
-The comment on `sync_vpn_proxy` explains why this is event-driven. The frontend stops polling the Telegram status once the account is authorized. Before the event existed, a toggle of the VPN could leave the proxy in the wrong state until the next poll, which might never come.
-
-### 5.4 The stuck-connection heal
-
-When `updateConnectionState` reports `connecting` or `connecting_to_proxy` for a long time, the module applies the proxy configuration again. The rules are in `on_connection_state_changed`:
-
-- Nothing happens for 120 seconds after the TDLib client starts (`PROXY_HEAL_GRACE`), because a cold MTProto handshake through a DPI desync proxy can take tens of seconds.
+- Nothing happens in `none` (direct) mode, or while another proxy command is already in flight.
+- Nothing happens for 120 seconds after the TDLib client starts (`PROXY_HEAL_GRACE`), because a cold MTProto handshake through a slow proxy can take tens of seconds.
 - The state must have lasted at least 30 seconds (`PROXY_HEAL_BACKOFF_SECS[0]`).
 - Each heal is followed by a wait: 30, 120, or 300 seconds (`PROXY_HEAL_BACKOFF_SECS`), with the last value repeated.
-- No heal is attempted while the VPN is up, or while a proxy command is still in flight.
 
 When the state returns to `ready`, the counters are reset.
 
 ---
 
-## Step 6: Forum topics
+## Step 5: Forum topics
 
 The sidebar always stays visible. Selecting a known forum shows its topics in the right pane. An explicit action opens the whole history instead. `supergroup.is_forum` records capability; the view-as-topics preference alone must not erase a known capability. Metadata updates also update the matching cached chat.
 
@@ -240,13 +179,13 @@ The sidebar always stays visible. Selecting a known forum shows its topics in th
 
 An individual topic uses its actual `forum_topic_id`. History, older pages, search, jump, pinned messages, updates and outgoing messages must retain that topic. Topic rows are not selected by matching their title. The draft scope includes account, chat and topic. Returning from a topic restores its list, query and scroll offset.
 
-## Step 7: Communities and subchats
+## Step 6: Communities and subchats
 
 A peer with a linked chat still has its own history. The linked-chat button asks for `linkedOnly` rather than reinterpreting a failed forum query. The worker looks up the peer's supergroup and its full information. It follows `linked_chat_id` for a discussion and `community_id` for a community. `loadCommunityFullInfo` triggers a later update. A successful command reply is not the member list.
 
 The worker excludes hidden, inaccessible, duplicate and self entries. A linked row carries the Telegram chat ID, not a title or a community ID. A linked forum first opens its own topics; Back from a thread returns to that forum before returning to the community. The worker rejects responses belonging to a replaced account. An inaccessible or slow peer can be absent; the client never guesses from similar names.
 
-## Step 8: The widget
+## Step 7: The widget
 
 ### History and visibility
 
@@ -270,7 +209,7 @@ Context menus use the panel's drawn rectangle and the pointer's window coordinat
 
 A background download never opens a file. Only the current explicit request can open a photo or the Rune player. The player runs above the thread and stops on close or navigation. Decoder support depends on the Windows runtime. A protected attachment is not passed to Explorer or an external player. Documents require a fresh click after download, and unknown or executable file types are not launched through file associations.
 
-## Step 9: The verification record
+## Step 8: The verification record
 
 Use the release unit suites for `unidtk-mod-telegram` and `unidtk-native-telegram`. The `test-fixtures` development feature constructs an isolated Rune host with a synthetic account. It does not open the inspector listener, production desktop or TDLib. The optional ignored `capture_synthetic_widget` test takes `UNIDTK_FIXTURE_PNG_DIR` pointing to an empty scratch directory. Rune snapshots are not live `udtk shot --host` captures.
 

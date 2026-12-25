@@ -21,29 +21,272 @@
 use crate::log_store::LogStore;
 use crate::unidtk_db::UniDtkDatabase;
 use unidtk_api::commands::{CommandSpec, Door};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 pub const IPC_PORT: u16 = 26540;
 
-/// How many requests are served concurrently. Each connection is a separate
-/// thread, so extra requests receive `busy` instead of unbounded growth.
+/// How many requests are served concurrently. Checked in the accept loop BEFORE
+/// spawning a worker thread so bursts cannot spawn unbounded OS threads (#366).
 const MAX_INFLIGHT: usize = 8;
+/// Maximum byte length of a single JSON request line on the socket door (#367).
+const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// Per-run 256-bit CLI token guarding journal reads (`logs`, `log_max_id`,
+/// `log_delta`) on the loopback socket door (#365). Published only to
+/// `%LOCALAPPDATA%\UniDTK\ipc-cli.<pid>.json` with an owner-SID + SYSTEM DACL.
+static CLI_TOKEN: OnceLock<String> = OnceLock::new();
+
+fn requires_cli_token(cmd: &str) -> bool {
+    matches!(cmd, "logs" | "log_max_id" | "log_delta")
+}
+
+fn cli_token_file_path(dir: &std::path::Path, pid: u32) -> std::path::PathBuf {
+    dir.join(format!("ipc-cli.{pid}.json"))
+}
+
+pub fn cleanup_cli_token_file() {
+    let path = cli_token_file_path(&unidtk_api::paths::data_dir(), std::process::id());
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(windows)]
+fn write_private_cli_token_file(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{BOOL, CloseHandle, LocalFree, GENERIC_WRITE, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        MOVEFILE_REPLACE_EXISTING,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create ipc dir: {e}"))?;
+        }
+    }
+
+    let sddl = unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)
+            .map_err(|e| format!("OpenProcessToken: {e}"))?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(raw_token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(raw_token);
+            return Err("GetTokenInformation(TokenUser) returned zero length".into());
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let info_res = GetTokenInformation(
+            raw_token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(raw_token);
+        info_res.map_err(|e| format!("GetTokenInformation(TokenUser): {e}"))?;
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut sid_pwstr = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr)
+            .map_err(|e| format!("ConvertSidToStringSidW: {e}"))?;
+        let mut len = 0usize;
+        while *sid_pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_pwstr.0, len));
+        let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
+        format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
+    };
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let sddl_wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let src_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+        .map_err(|e| format!("ipc ACL: {e}"))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: BOOL(0),
+        };
+        let created = CreateFileW(
+            PCWSTR(src_wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            Some(&attributes),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        );
+        let _ = LocalFree(HLOCAL(descriptor.0));
+        let handle = created.map_err(|e| format!("create ipc token file: {e}"))?;
+        let mut file = std::fs::File::from_raw_handle(handle.0);
+        let write_res = file.write_all(contents);
+        drop(file);
+        if let Err(error) = write_res {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("write ipc token file: {error}"));
+        }
+        if let Err(error) = MoveFileExW(
+            PCWSTR(src_wide.as_ptr()),
+            PCWSTR(dst_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        ) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("publish ipc token file: {error}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn write_private_cli_token_file(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, contents).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(not(windows))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
+}
+
+fn publish_cli_token_file(token: &str) {
+    let dir = unidtk_api::paths::data_dir();
+    let pid = std::process::id();
+    let payload = serde_json::json!({ "pid": pid, "token": token }).to_string();
+    let path = cli_token_file_path(&dir, pid);
+    if let Err(error) = write_private_cli_token_file(&path, payload.as_bytes()) {
+        crate::log_line(format!("ipc: failed to write CLI token file: {error}"));
+    }
+    // Clean up stale token files from dead PIDs off the startup path.
+    let _ = thread::Builder::new().name("ipc-token-clean".into()).spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix("ipc-cli.") else { continue };
+            let Some(pid_str) = rest.strip_suffix(".json") else { continue };
+            let Ok(other_pid) = pid_str.parse::<u32>() else { continue };
+            if other_pid != pid && !is_pid_alive(other_pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+fn check_socket_cli_token(
+    cmd: &str,
+    presented: Option<&str>,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    if !requires_cli_token(cmd) {
+        return Ok(());
+    }
+    let Some(expected) = expected else {
+        return Err(format!("command '{cmd}' requires the local CLI token"));
+    };
+    let ok = presented
+        .is_some_and(|given| crate::ws::constant_time_eq(given.as_bytes(), expected.as_bytes()));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "command '{cmd}' requires the local CLI token from ipc-cli.<pid>.json"
+        ))
+    }
+}
+
+/// Reads a single newline-delimited request bounded to `max_bytes` (#367).
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    let n = reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_line(&mut line)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes {
+        return Err(format!(
+            "request too large (limit {max_bytes} bytes)"
+        ));
+    }
+    Ok(Some(line))
+}
 
 struct InflightGuard;
 
 impl InflightGuard {
-    fn acquire() -> Option<Self> {
-        let current = INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        if current >= MAX_INFLIGHT {
-            INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-            return None;
+    fn try_acquire(counter: &AtomicUsize, limit: usize) -> bool {
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            if current >= limit {
+                return false;
+            }
+            match counter.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
-        Some(Self)
+    }
+
+    fn acquire() -> Option<Self> {
+        Self::try_acquire(&INFLIGHT, MAX_INFLIGHT).then_some(Self)
     }
 }
 
@@ -65,6 +308,9 @@ impl IpcServer {
     }
 
     pub fn start(self) {
+        let token = CLI_TOKEN.get_or_init(crate::ws::new_token).clone();
+        publish_cli_token_file(&token);
+
         thread::Builder::new()
             .name("unidtk-ipc".into())
             .spawn(move || {
@@ -77,12 +323,23 @@ impl IpcServer {
                 };
                 crate::log_line(format!("ipc: listening on 127.0.0.1:{IPC_PORT}"));
                 for stream in listener.incoming() {
-                    match stream {
-                        Ok(s) => {
-                            let server = self.clone();
-                            thread::spawn(move || server.handle_conn(s));
-                        }
-                        Err(_) => continue,
+                    let Ok(mut s) = stream else { continue };
+                    let Some(inflight) = InflightGuard::acquire() else {
+                        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+                        let _ = writeln!(s, "{}", json_err("busy: too many ipc requests in flight"));
+                        let _ = s.flush();
+                        continue;
+                    };
+                    let server = self.clone();
+                    if thread::Builder::new()
+                        .name("unidtk-ipc-req".into())
+                        .spawn(move || {
+                            let _inflight = inflight;
+                            server.handle_conn(s);
+                        })
+                        .is_err()
+                    {
+                        crate::log_line("ipc: failed to spawn request handler thread");
                     }
                 }
             })
@@ -90,22 +347,18 @@ impl IpcServer {
     }
 
     fn handle_conn(&self, stream: TcpStream) {
-        let Some(_inflight) = InflightGuard::acquire() else {
-            let mut out = stream;
-            let _ = writeln!(out, "{}", json_err("busy: too many ipc requests in flight"));
-            let _ = out.flush();
-            return;
-        };
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(1500)));
-        let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| stream));
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        let response = self.route(&line);
-        let mut out = reader.get_mut().try_clone().unwrap();
+        let Ok(mut out) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let response = match read_bounded_line(&mut reader, MAX_IPC_REQUEST_BYTES) {
+            Ok(Some(line)) => self.route(&line),
+            Ok(None) => return,
+            Err(error) if error.starts_with("request too large") => json_err(&error),
+            Err(_) => return,
+        };
         let _ = write!(out, "{response}\n");
         let _ = out.flush();
     }
@@ -175,10 +428,16 @@ impl IpcServer {
         };
         // The envelope is optional on purpose: an older bridge sending only
         // `{cmd, args}` keeps working. When an id is present it is echoed back.
-        respond(
-            req.get("id").cloned(),
-            self.dispatch(&req, Door::Socket),
-        )
+        let id = req.get("id").cloned();
+        let cmd = req["cmd"].as_str().unwrap_or("");
+        if let Err(refusal) = check_socket_cli_token(
+            cmd,
+            req.get("token").and_then(|v| v.as_str()),
+            CLI_TOKEN.get().map(String::as_str),
+        ) {
+            return respond(id, Err(refusal));
+        }
+        respond(id, self.dispatch(&req, Door::Socket))
     }
 
 }
@@ -344,11 +603,12 @@ pub(crate) fn ping_payload() -> serde_json::Value {
     let snap = crate::host_supervisor::runtime_snapshot();
     serde_json::json!({
         "pong": true,
+        "pid": std::process::id(),
         // What this build speaks and can do. A client compares `proto` with its own
         // and refuses to guess when they differ (an installed bridge and the app are
         // replaced independently).
         "proto": PROTOCOL,
-        "capabilities": ["envelope-v1", "log-delta", "door-policy", "ws-door", "native-host"],
+        "capabilities": ["envelope-v1", "log-delta", "door-policy", "ws-door", "native-host", "cli-token-v1"],
         "cdpPort": serde_json::Value::Null,
         "wsPort": crate::ws::port(),
         "host": {
@@ -818,20 +1078,63 @@ mod route_tests {
 
     #[test]
     fn a_read_command_is_served_on_both_doors() {
-        for name in ["get_widget_config", "vpn_status", "player_status", "get_drives", "weather_current"] {
+        for name in ["get_widget_config", "vpn_status", "player_status", "telegram_status", "log_stats"] {
             assert!(door(name, Door::Socket).is_ok(), "'{name}' was served by the socket and must stay so");
             assert!(door(name, Door::Ui).is_ok());
         }
     }
 
-    /// The socket surface does not grow with the interface's getters: a file preview
-    /// read through the unauthenticated socket would hand any local process the user's files.
+    /// The socket surface does not expose personal data, location, or network-fetching lists:
+    /// those stay on the authenticated UI door (#333, #364, #365).
     #[test]
     fn an_interface_read_is_not_offered_to_the_socket() {
-        for name in ["get_file_preview", "get_text_preview", "telegram_messages"] {
+        for name in [
+            "get_file_preview",
+            "get_text_preview",
+            "telegram_messages",
+            "telegram_chats",
+            "telegram_chats_archive",
+            "telegram_folders",
+            "telegram_chats_folder",
+            "telegram_messages_around",
+            "list_tracks",
+            "list_playlists",
+            "get_drives",
+            "get_user_places",
+            "vpn_list_servers",
+            "weather_current",
+        ] {
             assert!(door(name, Door::Socket).is_err(), "'{name}' must stay off the socket");
             assert!(door(name, Door::Ui).is_ok());
         }
+    }
+
+    #[test]
+    fn socket_request_line_is_bounded_and_cli_token_guards_journal() {
+        let mut ok_reader = std::io::Cursor::new(b"{\"cmd\":\"ping\"}\n");
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 64).unwrap().as_deref(),
+            Some("{\"cmd\":\"ping\"}\n")
+        );
+        let huge = format!("{}\n", "x".repeat(MAX_IPC_REQUEST_BYTES + 16));
+        let mut huge_reader = std::io::Cursor::new(huge.as_bytes());
+        let err = read_bounded_line(&mut huge_reader, MAX_IPC_REQUEST_BYTES)
+            .expect_err("oversized request line must fail");
+        assert!(err.contains("request too large"), "{err}");
+
+        let counter = AtomicUsize::new(0);
+        assert!(InflightGuard::try_acquire(&counter, 2));
+        assert!(InflightGuard::try_acquire(&counter, 2));
+        assert!(!InflightGuard::try_acquire(&counter, 2));
+
+        // Open commands need no token; journal reads require exact match (#365).
+        assert!(check_socket_cli_token("ping", None, Some("tok")).is_ok());
+        assert!(check_socket_cli_token("vpn_status", None, Some("tok")).is_ok());
+        assert!(check_socket_cli_token("logs", None, Some("tok")).is_err());
+        assert!(check_socket_cli_token("logs", Some("wrong"), Some("tok")).is_err());
+        assert!(check_socket_cli_token("logs", Some("tok"), Some("tok")).is_ok());
+        assert!(check_socket_cli_token("log_max_id", None, Some("tok")).is_err());
+        assert!(check_socket_cli_token("log_delta", Some("tok"), Some("tok")).is_ok());
     }
 
     #[test]

@@ -36,18 +36,16 @@ pub struct ChatFolder {
 pub enum ProxyKind {
     #[default]
     None,
-    ByeDpi,
     Socks5,
     Http,
 }
 
 impl ProxyKind {
-    pub const ALL: [ProxyKind; 4] = [ProxyKind::None, ProxyKind::ByeDpi, ProxyKind::Socks5, ProxyKind::Http];
+    pub const ALL: [ProxyKind; 3] = [ProxyKind::None, ProxyKind::Socks5, ProxyKind::Http];
 
     pub fn from_str(raw: Option<&str>) -> Self {
-        match raw.unwrap_or_default().to_ascii_lowercase().as_str() {
-            "byedpi" => ProxyKind::ByeDpi,
-            "socks5" => ProxyKind::Socks5,
+        match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "socks5" | "socks" => ProxyKind::Socks5,
             "http" => ProxyKind::Http,
             _ => ProxyKind::None,
         }
@@ -55,8 +53,7 @@ impl ProxyKind {
 
     pub fn as_config_str(self) -> Option<&'static str> {
         match self {
-            ProxyKind::None => None,
-            ProxyKind::ByeDpi => Some("byedpi"),
+            ProxyKind::None => Some("none"),
             ProxyKind::Socks5 => Some("socks5"),
             ProxyKind::Http => Some("http"),
         }
@@ -65,7 +62,6 @@ impl ProxyKind {
     pub fn label(self) -> &'static str {
         match self {
             ProxyKind::None => "Нет",
-            ProxyKind::ByeDpi => "ByeDPI",
             ProxyKind::Socks5 => "SOCKS5",
             ProxyKind::Http => "HTTP",
         }

@@ -50,6 +50,10 @@ pub struct Frame {
 
 /// Default bounded capacity per subscriber stream queue before emitting an explicit gap.
 const SUBSCRIBER_QUEUE_CAPACITY: usize = 64;
+/// Maximum distinct event topics one WS connection may hold at once (#388).
+pub const MAX_TOPICS_PER_SUBSCRIBER: usize = 128;
+/// Maximum byte length of a single subscribed event name (#388).
+const MAX_TOPIC_NAME_LEN: usize = 128;
 
 #[derive(Default)]
 struct Broker {
@@ -295,31 +299,44 @@ impl Drop for Subscription {
 impl Subscription {
     /// Atomically subscribes `event` under the rings lock so catchup and live fan-out
     /// have zero gap or reordering window across concurrent `publish` calls.
-    pub fn subscribe_topic(&self, event: &str, since: Option<u64>) -> SubscribeInit {
+    /// Enforces [`MAX_TOPICS_PER_SUBSCRIBER`] per connection (#388).
+    pub fn subscribe_topic(&self, event: &str, since: Option<u64>) -> Result<SubscribeInit, String> {
+        if event.is_empty() || event.len() > MAX_TOPIC_NAME_LEN {
+            return Err("invalid event name".to_string());
+        }
         let init = {
             let Ok(rings) = broker().rings.lock() else {
-                return match since {
+                return Ok(match since {
                     None => SubscribeInit::Snapshot(None),
                     Some(c) => SubscribeInit::Gap { since: c },
-                };
-            };
-            let init = match since {
-                None => SubscribeInit::Snapshot(rings.get(event).and_then(|ring| ring.back().cloned())),
-                Some(c) => match replay_from_rings(&rings, event, c) {
-                    Some(frames) => SubscribeInit::Replay(frames),
-                    None => SubscribeInit::Gap { since: c },
-                },
+                });
             };
             if let Ok(mut inner) = self.state.inner.lock() {
+                if !inner.topics.contains(event) && inner.topics.len() >= MAX_TOPICS_PER_SUBSCRIBER {
+                    return Err(format!(
+                        "too many subscriptions (limit {MAX_TOPICS_PER_SUBSCRIBER})"
+                    ));
+                }
+                let init = match since {
+                    None => {
+                        SubscribeInit::Snapshot(rings.get(event).and_then(|ring| ring.back().cloned()))
+                    }
+                    Some(c) => match replay_from_rings(&rings, event, c) {
+                        Some(frames) => SubscribeInit::Replay(frames),
+                        None => SubscribeInit::Gap { since: c },
+                    },
+                };
                 inner.topics.insert(event.to_string());
                 if let Some(newest) = rings.get(event).and_then(|r| r.back()).map(|f| f.seq) {
                     inner.last_seq_by_event.insert(event.to_string(), newest);
                 }
+                init
+            } else {
+                return Err("subscriber state unavailable".to_string());
             }
-            init
         };
         recompute_topic_interest(event);
-        init
+        Ok(init)
     }
 
     pub fn unsubscribe_topic(&self, event: &str) {
@@ -328,6 +345,7 @@ impl Subscription {
             inner.stream_frames.retain(|f| f.event != event);
             inner.state_frames.retain(|f| f.event != event);
             inner.gaps.retain(|(ev, _)| ev != event);
+            inner.last_seq_by_event.remove(event);
             r
         } else {
             false
@@ -545,8 +563,8 @@ mod tests {
         publish("mt-state-isolated", serde_json::json!({ "level": 42 }));
 
         let sub = subscribe_with_capacity(16, std::sync::Arc::new(|| {}));
-        let init1 = sub.subscribe_topic("mt-stream", Some(cursor));
-        let init2 = sub.subscribe_topic("mt-state-isolated", None);
+        let init1 = sub.subscribe_topic("mt-stream", Some(cursor)).unwrap();
+        let init2 = sub.subscribe_topic("mt-state-isolated", None).unwrap();
 
         match init1 {
             SubscribeInit::Replay(frames) => {
@@ -565,5 +583,26 @@ mod tests {
         publish("mt-stream", serde_json::json!(3));
         let drained = sub.drain();
         assert_eq!(drained.len(), 1);
+    }
+
+    #[test]
+    fn subscriber_topic_count_is_bounded_and_unsubscribe_frees_slots() {
+        let sub = subscribe_with_capacity(8, std::sync::Arc::new(|| {}));
+        for i in 0..MAX_TOPICS_PER_SUBSCRIBER {
+            sub.subscribe_topic(&format!("cap-topic-{i}"), None)
+                .expect("within per-connection subscription cap");
+        }
+        // Re-subscribing an existing topic must still succeed at the cap.
+        sub.subscribe_topic("cap-topic-0", None)
+            .expect("re-subscribing an existing topic does not consume a new slot");
+        // Adding one more distinct topic must be refused.
+        let err = sub
+            .subscribe_topic("cap-topic-overflow", None)
+            .expect_err("exceeding subscription cap must fail");
+        assert!(err.contains("too many subscriptions"), "{err}");
+        // Unsubscribing frees a slot.
+        sub.unsubscribe_topic("cap-topic-0");
+        sub.subscribe_topic("cap-topic-overflow", None)
+            .expect("unsubscribing must free a slot");
     }
 }

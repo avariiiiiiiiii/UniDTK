@@ -546,16 +546,41 @@ impl Vpn {
         list_h.clamp(0.0, 200.0)
     }
 
+    /// Computes and caches the floating server-picker frame in canvas coordinates.
+    /// Called from both `panel` (standalone card) and `overlay_popup` (which receives
+    /// the open card or nesting host's canvas frame, e.g. Clock).
+    fn update_menu_geom(&self, v: &View<'_>) {
+        let menu_w = (v.frame.w - 32.0).clamp(240.0, 360.0);
+        let list_h = self.server_menu_list_height(v, menu_w);
+        let menu_h = 6.0 + 32.5 + list_h + 6.0 + 2.0;
+        let max_x = (v.canvas.0 - menu_w - 8.0).max(8.0);
+        let max_y = (v.canvas.1 - menu_h - 8.0).max(8.0);
+        let r = self.picker_rect.get();
+        let (x, y) = if r[2] > 1.0 && r[3] > 1.0 {
+            let x = (r[0] + (r[2] - menu_w) * 0.5).clamp(8.0, max_x);
+            let above = r[1] - menu_h - 6.0;
+            let below = r[1] + r[3] + 6.0;
+            let y = if above >= 8.0 {
+                above
+            } else if below + menu_h <= v.canvas.1 - 8.0 {
+                below
+            } else {
+                above.clamp(8.0, max_y)
+            };
+            (x, y)
+        } else {
+            let x = (v.frame.x + (v.frame.w - menu_w) / 2.0).clamp(8.0, max_x);
+            let y = (v.frame.y + v.frame.h - menu_h - 46.0).clamp(8.0, max_y);
+            (x, y)
+        };
+        self.menu_geom.set([x, y, menu_w, menu_h]);
+        self.menu_radius.set(v.theme.radius_card.min(20.0));
+    }
+
     /// The panel and its height, `width` wide; `nested` is the compact form inside a host.
     fn panel(&self, v: &View<'_>, width: f32, nested: bool) -> (El, f32) {
         if !nested {
-            let menu_w = (v.frame.w - 32.0).clamp(240.0, 360.0);
-            let list_h = self.server_menu_list_height(v, menu_w);
-            let menu_h = 6.0 + 32.5 + list_h + 6.0 + 2.0;
-            let x = (v.frame.x + (v.frame.w - menu_w) / 2.0).clamp(8.0, (v.canvas.0 - menu_w - 8.0).max(8.0));
-            let y = (v.frame.y + v.frame.h - menu_h - 46.0).clamp(8.0, (v.canvas.1 - menu_h - 8.0).max(8.0));
-            self.menu_geom.set([x, y, menu_w, menu_h]);
-            self.menu_radius.set(v.theme.radius_card.min(20.0));
+            self.update_menu_geom(v);
         }
         let height = self.panel_height(v.theme, width, nested);
         let key = format!("{}:{}", if nested { "nested" } else { "card" }, v.id);
@@ -847,6 +872,9 @@ impl Widget for Vpn {
     /// The open (or folding) server picker, drawn by the shell as an unclipped floating popup
     /// above the open card or nesting host (`r[shell.widget-contract]`).
     fn overlay_popup(&self, v: &View<'_>) -> Option<El> {
+        if v.frame.w > 1.0 && v.frame.h > 1.0 {
+            self.update_menu_geom(v);
+        }
         let revision = self.subscription_revision?;
         let (frame, pose) = v.morph("vpn-menu")?;
         if !self.menu && !v.morph_alive("vpn-menu") { return None; }

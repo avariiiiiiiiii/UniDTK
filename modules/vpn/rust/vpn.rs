@@ -244,7 +244,7 @@ fn remembered_server_key_from(settings: &VpnSettings) -> String {
 unidtk_api::module_commands! {
     impl VpnModule {
         read_only "vpn_status" "VPN runtime status" |this| Ok(status(&this.runtime));
-        read_only(long) "vpn_list_servers" "VPN servers" |this, subscription_revision: Option<u64>| list_servers(&this.runtime, subscription_revision);
+        read_ui(long) "vpn_list_servers" "VPN servers" |this, subscription_revision: Option<u64>| list_servers(&this.runtime, subscription_revision);
         read_ui "vpn_groups" "Each subscription: its provider's words, its server count and this machine's device id for it" |this| Ok(groups_status(&this.runtime));
         write(long) "vpn_refresh_servers" "Fetch the subscription again" |this| refresh_servers(&this.runtime);
         write(long) "vpn_connect" "Connect to a server (or the selected one)" |this, key: Option<String>, subscription_revision: Option<u64>| {
@@ -291,9 +291,10 @@ pub struct VpnServer {
     /// Its subscription's id.
     #[serde(default)]
     pub group: String,
-    // Preserve the historical behavior for cached URI entries. New Xray JSON
-    // uses verified TLS, and may deliberately omit an ALPN override.
-    #[serde(default = "legacy_tls_insecure")]
+    /// TLS certificate verification is enabled by default (`false`); only an
+    /// explicit `allowInsecure=1` / `insecure=1` parameter in a subscription URI
+    /// opts into skipping verification (#274).
+    #[serde(default)]
     pub tls_insecure: bool,
     #[serde(default)]
     pub tls_alpn: Option<Vec<String>>,
@@ -302,9 +303,9 @@ pub struct VpnServer {
     pub xray: Option<serde_json::Value>,
 }
 
-/// A server as the list commands show it: no id, password or key. `vpn_list_servers` is
-/// served on the socket, where any local process may read it; the full record stays in
-/// the module and its cache.
+/// A server as the list commands show it: no id, password or key. Served on the
+/// authenticated UI door (`vpn_list_servers` is `read_ui`); full credentials
+/// stay in the module and its private cache (`r[ipc.socket-read-only]`).
 #[derive(Clone, Serialize)]
 pub struct ServerView {
     pub key: String,
@@ -329,8 +330,6 @@ impl From<&VpnServer> for ServerView {
         }
     }
 }
-
-fn legacy_tls_insecure() -> bool { true }
 
 fn default_protocol_vless() -> String {
     "vless".into()
@@ -519,6 +518,13 @@ fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+fn parse_tls_insecure(params: &std::collections::HashMap<String, String>) -> bool {
+    params.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("allowInsecure") || k.eq_ignore_ascii_case("insecure"))
+            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
 fn parse_vless_line(line: &str) -> Option<VpnServer> {
     let rest = line.strip_prefix("vless://")?;
     let (main_part, fragment) = match rest.split_once('#') {
@@ -565,7 +571,7 @@ fn parse_vless_line(line: &str) -> Option<VpnServer> {
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
-        tls_insecure: true,
+        tls_insecure: parse_tls_insecure(&params),
         tls_alpn: None,
         xray: None,
     })
@@ -609,7 +615,7 @@ fn parse_trojan_line(line: &str) -> Option<VpnServer> {
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
-        tls_insecure: true,
+        tls_insecure: parse_tls_insecure(&params),
         tls_alpn: None,
         xray: None,
     })

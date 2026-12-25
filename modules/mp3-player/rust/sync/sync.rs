@@ -618,10 +618,17 @@ impl SyncManager {
                 .sum::<i64>();
         let starting_downloads = self.get_task(&task.id).map_or(0, |task| task.downloaded);
 
+        let mut validated_urls = Vec::with_capacity(urls.len());
+        for raw in urls {
+            let parsed = parse_source(raw)?;
+            validated_urls.push(parsed.as_str().to_string());
+        }
+
         let mut command = Command::new(self.config.resolve_yt_dlp());
         apply_headless_flags(&mut command);
         command
             .kill_on_drop(true)
+            .arg("--ignore-config")
             .arg("-f")
             .arg("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=aac]/bestaudio")
             .arg("--cookies-from-browser")
@@ -666,7 +673,7 @@ impl SyncManager {
             .stderr
             .take()
             .ok_or_else(|| "yt-dlp stderr was not captured".to_string())?;
-        let urls = urls.join("\n") + "\n";
+        let urls = validated_urls.join("\n") + "\n";
         let writer = tokio::spawn(async move { stdin.write_all(urls.as_bytes()).await });
 
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -796,10 +803,12 @@ impl SyncManager {
     }
 
     async fn fetch_playlist_snapshot(&self, source_url: &str) -> Result<PlaylistSnapshot, String> {
+        let validated = parse_source(source_url)?;
         let config = self.config.get();
         let mut command = Command::new(self.config.resolve_yt_dlp());
         apply_headless_flags(&mut command);
         command
+            .arg("--ignore-config")
             .arg("--cookies-from-browser")
             .arg(config.cookies_browser)
             .arg("--extractor-args")
@@ -809,7 +818,7 @@ impl SyncManager {
             .arg("--ignore-errors")
             .arg("--no-warnings")
             .arg("--")
-            .arg(source_url)
+            .arg(validated.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1293,9 +1302,12 @@ fn aggregate_progress(completed: i64, total: i64, fraction: f64) -> f64 {
     (completed as f64 + fraction) * 100.0 / total.max(1) as f64
 }
 
-fn parse_source(input: &str) -> Result<url::Url, String> {
+pub(crate) fn parse_source(input: &str) -> Result<url::Url, String> {
     let invalid = || "Enter a valid HTTP or HTTPS media URL".to_string();
-    if input.is_empty() || input.chars().any(char::is_control) {
+    if input.is_empty()
+        || input.starts_with('-')
+        || input.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err(invalid());
     }
     let url = url::Url::parse(input).map_err(|_| invalid())?;

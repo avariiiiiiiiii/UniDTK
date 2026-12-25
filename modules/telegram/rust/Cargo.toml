@@ -2,7 +2,7 @@
 name = "unidtk-mod-telegram"
 version = "0.1.0"
 edition = "2021"
-description = "Telegram vertical slice (TDLib bridge, managed proxy, multi-account)"
+description = "Telegram vertical slice (TDLib bridge, multi-account)"
 
 # Vertical slice for the `telegram` module (was `modules/telegram/telegram.rs`).
 # Lib-only crate, pulled in by the kernel as a real path dependency.

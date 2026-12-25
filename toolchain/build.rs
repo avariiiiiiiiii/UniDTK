@@ -27,11 +27,11 @@ fn module_icon_path(mod_dir: &Path) -> Option<PathBuf> {
 fn copy_native_binaries(target_dir: &Path) {
     let _ = std::fs::remove_file(target_dir.join("DirectML.dll"));
     let _ = std::fs::remove_file(target_dir.join("libmpv-2.dll"));
+    let _ = std::fs::remove_file(target_dir.join("ciadpi.exe"));
     let opt_dirs = [
         Path::new("../opt/tdlib-native/win32-x64"),
         Path::new("../opt/onnxruntime"),
         Path::new("../opt/singbox"),
-        Path::new("../opt/byedpi"),
     ];
     for opt_dir in &opt_dirs {
         if let Ok(entries) = std::fs::read_dir(opt_dir) {
@@ -207,28 +207,6 @@ fn generate_module_table() {
         .expect("write OUT_DIR/modules.json");
 }
 
-fn embed_dotenv() {
-    println!("cargo:rerun-if-changed=../.env");
-    let Ok(text) = std::fs::read_to_string("../.env") else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim().trim_matches('"');
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        println!("cargo:rustc-env={key}={value}");
-    }
-}
-
 /// Embeds the Windows application manifest (PerMonitorV2 DPI, asInvoker, Common-Controls 6)
 /// directly via MSVC link.exe — zero Tauri build-script dependency.
 fn embed_windows_manifest() {
@@ -289,12 +267,10 @@ fn main() {
     lint_modules_integrity();
     lint_module_contracts();
     generate_module_table();
-    embed_dotenv();
     embed_windows_manifest();
     println!("cargo:rerun-if-changed=../opt/tdlib-native/win32-x64");
     println!("cargo:rerun-if-changed=../opt/onnxruntime");
     println!("cargo:rerun-if-changed=../opt/singbox");
-    println!("cargo:rerun-if-changed=../opt/byedpi");
 
     if let Ok(out_dir) = std::env::var("OUT_DIR") {
         let out_path = Path::new(&out_dir);

@@ -4,8 +4,6 @@ This glossary defines the terms that the book and the code use. Each entry gives
 
 **AI DJ.** A feature of the mp3-player module. It runs the discogs-maest-129e ONNX model over tracks to get embeddings, builds a similarity graph, and finds transition paths between tracks. Source: `modules/mp3-player/rust/ai/ai_dj.rs`.
 
-**ByeDPI.** A local SOCKS5 proxy, shipped as `ciadpi.exe`, that sends desynchronized packets to get past blocking. The Telegram module runs it on `127.0.0.1:12909` and points TDLib at it.
-
 **CDP.** The Chrome DevTools Protocol, which WebView2 exposes on a local port that the `udtk` commands `gui`, `shot`, and `cdp-list` use. The port is chosen at launch and published in the reply to the ping.
 
 **Crash log.** The file `crash.log` in `%LOCALAPPDATA%\UniDTK`. The panic hook appends the full report of every panic to it. See [Chapter 9](ch09-when-things-fail.md).
@@ -52,7 +50,7 @@ This glossary defines the terms that the book and the code use. Each entry gives
 
 **Sea Glass.** The second built-in preset, with the id `sea-glass`. It uses the `jelly` material and a pastel palette, and it gives each user a personal palette on the first run.
 
-**SOCKS5.** A proxy protocol. sing-box exposes a local SOCKS5 listener on `127.0.0.1:12908`, and the ByeDPI instance listens on `127.0.0.1:12909`.
+**SOCKS5.** A proxy protocol. sing-box exposes a local SOCKS5 listener on `127.0.0.1:12908`.
 
 **StoreKind.** How a module's store is kept: `Shared` in the kernel's database, `OwnedDurable` as a user-data file of its own, or `OwnedCache` as a rebuildable file of its own.
 

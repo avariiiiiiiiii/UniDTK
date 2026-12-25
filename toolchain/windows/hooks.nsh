@@ -40,6 +40,7 @@
   Delete "$INSTDIR\sing-box.exe"
   Delete "$INSTDIR\DirectML.dll"
   Delete "$INSTDIR\libmpv-2.dll"
+  Delete "$INSTDIR\ciadpi.exe"
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"
   RMDir /r "$INSTDIR\scheduler-tasks"

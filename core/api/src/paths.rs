@@ -86,13 +86,6 @@ pub fn singbox_exe() -> PathBuf {
     install_dir().join(VPN_CORE_EXE_NAME)
 }
 
-/// ByeDPI (`ciadpi.exe`): local DPI bypass for the telegram module. Only
-/// next to the program, with no PATH fallback: the application must ship its own
-/// copy.
-pub fn byedpi_exe() -> PathBuf {
-    install_dir().join("ciadpi.exe")
-}
-
 /// The native VPN helper: next to the program, like the other binaries.
 /// Scheduler tasks launch it from the same place (elevated).
 pub fn vpn_helper_exe() -> PathBuf {
@@ -129,7 +122,6 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
         for opt in [
             "opt",
             "opt/singbox",
-            "opt/byedpi",
             "opt/onnxruntime",
             "opt/tdlib-native/win32-x64",
         ] {

@@ -143,8 +143,8 @@ unidtk_api::module_commands! {
         write "explorer_sort_set" "Set the Explorer sort column and direction" |this, column: String, ascending: bool| this.set_sort(&column, ascending);
         read_ui(long, parallel) "scan_directory" "Entries of a folder" |this, path: String| block(crate::commands::scan_directory(path));
         read_ui(long, parallel) "scan_directory_full" "Entries of a folder with sizes and details" |this, path: String| block(crate::commands::scan_directory_full(path));
-        read_only(long) "get_drives" "Mounted drives" |this| block(crate::commands::get_drives());
-        read_only "get_user_places" "User shell folders" |this| crate::commands::get_user_places();
+        read_ui(long) "get_drives" "Mounted drives" |this| block(crate::commands::get_drives());
+        read_ui "get_user_places" "User shell folders" |this| crate::commands::get_user_places();
         read_ui "path_is_directory" "Whether a path is a folder" |this, path: String| crate::commands::path_is_directory(path);
         read_ui "get_raw_drives" "Drives without a file system" |this| crate::commands::get_raw_drives();
         read_ui "get_unmounted_volumes" "Volumes without a drive letter" |this| crate::commands::get_unmounted_volumes();

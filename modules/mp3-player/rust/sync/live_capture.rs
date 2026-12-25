@@ -547,6 +547,7 @@ async fn resolve_stream(
     source_url: &str,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<LiveStream, String> {
+    let validated = crate::sync::sync::parse_source(source_url)?;
     let mut command = Command::new(config.resolve_yt_dlp());
     command
         .args([
@@ -573,7 +574,7 @@ async fn resolve_stream(
             "%(acodec)j",
             "--",
         ])
-        .arg(source_url);
+        .arg(validated.as_str());
 
     let (mut child, _job) = start_child(&mut command, "yt-dlp", cancel)?;
     let stdout = child.stdout.take().expect("stdout was piped");

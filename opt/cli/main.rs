@@ -82,7 +82,11 @@ fn main() {
 /// is an error rather than a guess (app and CLI are replaced independently).
 const PROTOCOL: u64 = 1;
 
-fn ipc(req: serde_json::Value) -> Result<String, String> {
+fn ipc_needs_cli_token(cmd: &str) -> bool {
+    matches!(cmd, "logs" | "log_max_id" | "log_delta")
+}
+
+fn ipc_raw(envelope: serde_json::Value) -> Result<String, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
@@ -98,7 +102,7 @@ fn ipc(req: serde_json::Value) -> Result<String, String> {
     stream
         .set_write_timeout(Some(Duration::from_millis(2500)))
         .map_err(|e| e.to_string())?;
-    let mut envelope = req;
+    let mut envelope = envelope;
     envelope["v"] = json!(PROTOCOL);
     envelope["id"] = json!(id);
     let mut buf = envelope.to_string();
@@ -130,6 +134,54 @@ fn ipc(req: serde_json::Value) -> Result<String, String> {
         Ok(serde_json::to_string_pretty(&v["result"]).unwrap_or_else(|_| resp))
     } else {
         Err(v["error"].as_str().unwrap_or("unknown error").to_string())
+    }
+}
+
+/// Reads the per-run CLI token for journal commands (`logs`, `log_max_id`,
+/// `log_delta`) from `%LOCALAPPDATA%\UniDTK\ipc-cli.<pid>.json`, resolving
+/// `<pid>` from `ping` once per CLI invocation (cached; refreshed once on retry).
+fn load_ipc_cli_token(force_refresh: bool) -> Option<String> {
+    use std::sync::Mutex;
+    static CACHED: Mutex<Option<String>> = Mutex::new(None);
+    if !force_refresh {
+        if let Some(tok) = CACHED.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Some(tok);
+        }
+    }
+    let ping_raw = ipc_raw(json!({ "cmd": command_inventory::SIMULATE_PING })).ok()?;
+    let ping: serde_json::Value = serde_json::from_str(&ping_raw).ok()?;
+    let pid = ping.get("pid").and_then(|v| v.as_u64())? as u32;
+    let path = unidtk_api::paths::data_dir().join(format!("ipc-cli.{pid}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let meta: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if meta.get("pid").and_then(|v| v.as_u64()) != Some(pid as u64) {
+        return None;
+    }
+    let token = meta.get("token").and_then(|v| v.as_str())?.to_string();
+    *CACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.clone());
+    Some(token)
+}
+
+fn ipc(req: serde_json::Value) -> Result<String, String> {
+    let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+    if !ipc_needs_cli_token(cmd) {
+        return ipc_raw(req);
+    }
+    let mut with_token = req.clone();
+    if let Some(token) = load_ipc_cli_token(false) {
+        with_token["token"] = json!(token);
+    }
+    match ipc_raw(with_token) {
+        Ok(ok) => Ok(ok),
+        Err(err) if err.contains("requires the local CLI token") => {
+            if let Some(token) = load_ipc_cli_token(true) {
+                let mut retry = req;
+                retry["token"] = json!(token);
+                return ipc_raw(retry);
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -266,8 +318,8 @@ const HANDLE_FLAG_INHERIT: u32 = 1;
 /// every inheritable handle of udtk, not only the three it is given: nulling
 /// stdio alone leaves udtk's own stdout and stderr, the caller's pipe, open in
 /// the app and in each helper the app starts (observed: `udtk build` read
-/// through a pipe returned only after the pipe was closed in `ciadpi.exe`, a
-/// grandchild). Clearing their inherit flag keeps them out. A later child that
+/// through a pipe returned only after the pipe was closed in a grandchild
+/// helper). Clearing their inherit flag keeps them out. A later child that
 /// inherits stdio on purpose is unaffected, because `Command` passes it a
 /// duplicate.
 fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {

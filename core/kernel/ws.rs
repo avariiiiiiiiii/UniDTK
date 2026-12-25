@@ -16,8 +16,9 @@
 //! command cannot behave differently depending on how it arrived.
 
 use std::net::{Ipv4Addr, TcpStream};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::ipc::IpcServer;
 
@@ -27,9 +28,107 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
 /// subscribed, peer disconnects arrive immediately via `FD_CLOSE` so idle
 /// connections sleep with zero periodic timer wakes (`WSA_INFINITE`).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum concurrent WebSocket connections (checked before spawning a thread, #368).
+const MAX_WS_CONNECTIONS: usize = 16;
+/// Maximum incoming WebSocket message size from a client (4 MiB, #368).
+const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single incoming WebSocket frame size (1 MiB, #368).
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+/// Minimum interval between rejected-connection journal entries so floods
+/// cannot evict the 5,000-entry journal (#369).
+const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 static PORT: OnceLock<u16> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
+static ACTIVE_WS_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+struct WsConnGuard;
+
+impl WsConnGuard {
+    fn acquire() -> Option<Self> {
+        try_acquire_slot(&ACTIVE_WS_CONNECTIONS, MAX_WS_CONNECTIONS).then_some(Self)
+    }
+}
+
+impl Drop for WsConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_WS_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct RejectLogThrottle {
+    last_emit: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectLogThrottle {
+    const fn new() -> Self {
+        Self {
+            last_emit: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, now: Instant, window: Duration) -> Option<u64> {
+        match self.last_emit {
+            Some(prev) if now.saturating_duration_since(prev) < window => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                let suppressed = self.suppressed;
+                self.suppressed = 0;
+                self.last_emit = Some(now);
+                Some(suppressed)
+            }
+        }
+    }
+}
+
+fn log_ws_rejection(reason: &str) {
+    static THROTTLE: Mutex<RejectLogThrottle> = Mutex::new(RejectLogThrottle::new());
+    let suppressed = THROTTLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(Instant::now(), REJECT_LOG_INTERVAL);
+    if let Some(suppressed) = suppressed {
+        if suppressed > 0 {
+            crate::log_line(format!("ws: {reason} (+{suppressed} suppressed)"));
+        } else {
+            crate::log_line(format!("ws: {reason}"));
+        }
+    }
+}
+
+/// Constant-time equality for fixed-length hex authentication tokens (#384).
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
 
 /// The port of this run's UI door. Public knowledge on purpose — the token is not.
 pub fn port() -> Option<u16> {
@@ -41,21 +140,38 @@ pub fn token() -> Option<String> {
     TOKEN.get().cloned()
 }
 
-/// Makes a fresh token. Derived from the OS-seeded hasher (`RandomState`) rather than
-/// pulling in a random-number dependency: it only has to be unpredictable to other
-/// local processes, and it is regenerated on every launch.
+/// Makes a fresh 256-bit cryptographically random token (64 hex chars) via
+/// Windows CSPRNG (`BCryptGenRandom`, #384).
 pub fn new_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
-    first.write_u64(std::process::id() as u64);
-    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
-    second.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0),
-    );
-    format!("{:016x}{:016x}", first.finish(), second.finish())
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+            .ok()
+            .expect("BCryptGenRandom failed while generating WS token");
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut urandom = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+        urandom.read_exact(&mut bytes).expect("read /dev/urandom");
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn ws_config() -> tungstenite::protocol::WebSocketConfig {
+    let mut cfg = tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    cfg
 }
 
 /// Binds an ephemeral loopback port and serves connections until the process ends.
@@ -81,9 +197,23 @@ pub fn start(server: IpcServer, token: String) -> Option<u16> {
             ));
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
+                let Some(guard) = WsConnGuard::acquire() else {
+                    log_ws_rejection("connection rejected (too many concurrent WS connections)");
+                    drop(stream);
+                    continue;
+                };
                 let server = server.clone();
                 let token = token.clone();
-                std::thread::spawn(move || serve(stream, server, token));
+                if std::thread::Builder::new()
+                    .name("unidtk-ws-conn".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        serve(stream, server, token);
+                    })
+                    .is_err()
+                {
+                    log_ws_rejection("connection rejected (failed to spawn WS worker thread)");
+                }
             }
         })
         .ok()?;
@@ -351,7 +481,11 @@ where
             return send_text(socket, refusal("subscribe needs an event name"));
         }
         let cursor = request.get("since").and_then(|value| value.as_u64());
-        match subscription.subscribe_topic(event, cursor) {
+        let init = match subscription.subscribe_topic(event, cursor) {
+            Ok(init) => init,
+            Err(error) => return send_text(socket, refusal(&error)),
+        };
+        match init {
             crate::events::SubscribeInit::Snapshot(Some(newest)) => {
                 // Tagged as a snapshot: catch-up frame, not a live delivery.
                 let message = serde_json::json!({
@@ -440,10 +574,27 @@ where
     let _ = stream.set_read_timeout(Some(HANDSHAKE_DEADLINE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut socket = match tungstenite::accept(stream) {
+    let mut socket = match tungstenite::accept_hdr_with_config(
+        stream,
+        |req: &tungstenite::handshake::server::Request,
+         resp: tungstenite::handshake::server::Response| {
+            // Native desktop host (`unidtk-desktop`) never sends an `Origin` header,
+            // whereas web browsers always attach one. Rejecting any upgrade carrying
+            // `Origin` blocks cross-site WebSocket hijacking (#368).
+            if req.headers().contains_key("origin") {
+                let mut denied = tungstenite::handshake::server::ErrorResponse::new(Some(
+                    "Origin header is not allowed on the native UI door".to_string(),
+                ));
+                *denied.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(denied);
+            }
+            Ok(resp)
+        },
+        Some(ws_config()),
+    ) {
         Ok(socket) => socket,
         Err(error) => {
-            crate::log_line(format!("ws: websocket handshake failed: {error}"));
+            log_ws_rejection(&format!("websocket handshake rejected: {error}"));
             return;
         }
     };
@@ -454,6 +605,7 @@ where
         Ok(tungstenite::Message::Text(text)) => text,
         _ => {
             let _ = socket.close(None);
+            log_ws_rejection("connection rejected (missing handshake frame)");
             return;
         }
     };
@@ -466,12 +618,15 @@ where
                 .and_then(|token| token.as_str())
                 .map(str::to_string)
         });
-    if presented.as_deref() != Some(token.as_str()) {
+    let valid_token = presented
+        .as_deref()
+        .is_some_and(|given| constant_time_eq(given.as_bytes(), token.as_bytes()));
+    if !valid_token {
         let _ = socket.send(tungstenite::Message::Text(refusal(
             "handshake required: send {\"hello\":{\"token\":\"…\"}} as the first frame",
         )));
         let _ = socket.close(None);
-        crate::log_line("ws: connection rejected (missing or wrong token)");
+        log_ws_rejection("connection rejected (missing or wrong token)");
         return;
     }
 
@@ -794,5 +949,70 @@ mod tests {
 
         drop(client);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn csprng_token_is_256_bit_hex_and_constant_time_eq_works() {
+        let a = new_token();
+        let b = new_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+        assert!(constant_time_eq(a.as_bytes(), a.as_bytes()));
+        assert!(!constant_time_eq(a.as_bytes(), b.as_bytes()));
+        assert!(!constant_time_eq(a.as_bytes(), &a.as_bytes()[..63]));
+    }
+
+    #[test]
+    fn ws_rejects_browser_origin_header_with_forbidden() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve_with_dispatch(
+                stream,
+                "secret-token".into(),
+                |_| Ok(serde_json::json!({})),
+                |_| (false, false),
+            );
+        });
+
+        let req = tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Origin", "https://evil.example")
+            .body(())
+            .unwrap();
+        let err = tungstenite::connect(req).expect_err("Origin header must be rejected");
+        match err {
+            tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), tungstenite::http::StatusCode::FORBIDDEN);
+            }
+            other => panic!("expected HTTP 403 rejection, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ws_rejection_log_throttle_and_connection_cap_behave_boundedly() {
+        let mut throttle = RejectLogThrottle::new();
+        let t0 = Instant::now();
+        assert_eq!(throttle.record(t0, Duration::from_secs(10)), Some(0));
+        assert_eq!(throttle.record(t0 + Duration::from_secs(1), Duration::from_secs(10)), None);
+        assert_eq!(throttle.record(t0 + Duration::from_secs(5), Duration::from_secs(10)), None);
+        assert_eq!(
+            throttle.record(t0 + Duration::from_secs(11), Duration::from_secs(10)),
+            Some(2)
+        );
+
+        let counter = AtomicUsize::new(0);
+        assert!(try_acquire_slot(&counter, 2));
+        assert!(try_acquire_slot(&counter, 2));
+        assert!(!try_acquire_slot(&counter, 2));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }

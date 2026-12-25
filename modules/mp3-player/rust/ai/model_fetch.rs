@@ -9,7 +9,7 @@
 //! * HTTP Range resume: after an interruption (read timeout, RST, application restart) the download
 //!   continues from the saved offset;
 //! * direct HTTPS is tried first; after repeated failures the same URL goes through the SOCKS proxy
-//!   `127.0.0.1:12908` (sing-box, as in the vpn module). ByeDPI (12909) is intentionally not used.
+//!   `127.0.0.1:12908` (sing-box, as in the vpn module).
 //!   If SOCKS does not respond either, the error is reported honestly:
 //!   "model unavailable, VPN required";
 //! * single-flight: a repeated request does not download the 331 MB twice;
@@ -20,10 +20,10 @@
 //! Integrity guarantees: the exact size comes from the server response (`Content-Length` /
 //! `Content-Range`); SHA-256 is computed incrementally while downloading and recomputed on resume
 //! (from the `.part` prefix); the result is written to the sidecar manifest `download_manifest.json`
-//! next to the model. A hash stated by the server is compared only when it is the real content hash
-//! (`X-Linked-ETag`): the plain `ETag` of the Xet CDN is a storage hash. Hash constants are not
-//! hardcoded in advance: the source may change the file, and a wrong constant would bake a download
-//! failure into the binary. The default source names a commit, so its bytes never change.
+//! next to the model. The default pinned Hugging Face commit verifies both files against
+//! compiled-in SHA-256 digests (`PINNED_GRAPH_SHA256`, `PINNED_WEIGHTS_SHA256`), and `ai_dj`
+//! re-verifies the manifest and hashes before loading the model into ONNX Runtime (#202).
+//! Redirects are bounded to `MAX_REDIRECTS` hops over HTTPS on allowlisted hosts only (#262).
 
 use std::{
     fs,
@@ -122,12 +122,15 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Streaming write buffer size (64 KiB).
 const CHUNK: usize = 64 * 1024;
 
-/// Transport of an attempt. ByeDPI (port 12909) is excluded from this by design.
+/// Transport of an attempt.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Transport {
     Direct,
     Socks,
 }
+
+/// Maximum HTTP redirect hops followed manually with scheme and host checks (#262).
+const MAX_REDIRECTS: usize = 5;
 
 impl Transport {
     const fn label(self) -> &'static str {
@@ -140,6 +143,7 @@ impl Transport {
     fn agent(self) -> Result<ureq::Agent, String> {
         let builder = ureq::AgentBuilder::new()
             .user_agent(USER_AGENT)
+            .redirects(0)
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(STALL_TIMEOUT)
             .timeout_write(WRITE_TIMEOUT);
@@ -185,6 +189,105 @@ fn backoff_delay(attempt: u32) -> Duration {
 /// and in `docs/modules/mp3-player-ai-dj.md`. The address can be overridden without rebuilding:
 /// `AI_DJ_MODEL_URL=<base-up-to-the-files>/`.
 const DEFAULT_SOURCE_BASE: &str = "https://huggingface.co/avari1250/discogs-maest-30s-pw-129e-onnx/resolve/03be6480f36b33045a04dc042891679b9599ddc7";
+
+/// Pinned SHA-256 digests of the default commit (`03be6480f36b33045a04dc042891679b9599ddc7`).
+/// Both `opt/models/discogs-maest-129e/*` and the published Hugging Face export match these
+/// exact digests (#202). Update together with `DEFAULT_SOURCE_BASE` on a new model export.
+const PINNED_GRAPH_SHA256: &str =
+    "2d3e03e0d3471ac672b9419aac033cccb4c8fa9d386f29bf2c8d462dd4eed6f7";
+const PINNED_WEIGHTS_SHA256: &str =
+    "3d8b448fc2823ca1504187b629138da53a20b54f2f6b245bc3e9d77f400d631b";
+
+/// Returns the compiled-in SHA-256 digest when `url` refers to the default pinned export.
+fn pinned_sha256_for_url(url: &str, file_name: &str) -> Option<&'static str> {
+    if !url.starts_with(DEFAULT_SOURCE_BASE) {
+        return None;
+    }
+    pinned_sha256_for_file(file_name)
+}
+
+fn pinned_sha256_for_file(file_name: &str) -> Option<&'static str> {
+    if file_name == graph_file() {
+        Some(PINNED_GRAPH_SHA256)
+    } else if file_name == weights_file() {
+        Some(PINNED_WEIGHTS_SHA256)
+    } else {
+        None
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_non_public_ip(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_huggingface_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "huggingface.co"
+        || h.ends_with(".huggingface.co")
+        || h == "hf.co"
+        || h.ends_with(".hf.co")
+}
+
+fn is_allowed_redirect_host(target_host: &str, initial_host: &str) -> bool {
+    let target = target_host.to_ascii_lowercase();
+    let initial = initial_host.to_ascii_lowercase();
+    if target == initial {
+        return true;
+    }
+    is_huggingface_host(&initial) && is_huggingface_host(&target)
+}
+
+/// Validates a model download URL (initial or redirect target).
+/// Production builds require `https://` and reject credentials or non-public IP targets (#202, #262).
+/// Unit tests may pass `allow_test_loopback = true` for their local loopback HTTP test server.
+fn validate_download_url(raw: &str, allow_test_loopback: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| format!("некорректный URL источника модели: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL источника модели не должен содержать логин/пароль".to_string());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("URL источника модели не содержит хост".to_string());
+    };
+    match parsed.scheme() {
+        "https" => {
+            if !allow_test_loopback && is_non_public_ip(host) {
+                return Err(format!("запрещён непубличный хост источника модели: {host}"));
+            }
+            Ok(parsed)
+        }
+        "http" if allow_test_loopback && is_loopback_host(host) => Ok(parsed),
+        other => Err(format!(
+            "источник модели должен использовать HTTPS (получена схема '{other}')"
+        )),
+    }
+}
 
 /// Test seam: a local server replaces the source, without touching the process environment.
 #[cfg(test)]
@@ -605,27 +708,35 @@ fn fetch_file(
     let url = source_url(&file_name);
 
     // This file may already be on disk from a previous chain (graph finished, interrupted during the
-    // weights, or the reverse): record it and do not download it again.
+    // weights, or the reverse): verify against pinned SHA-256 before reusing it.
+    let pinned_sha = pinned_sha256_for_url(&url, &file_name);
     if final_path.is_file() {
         if let Ok(meta) = fs::metadata(final_path) {
             let size = meta.len();
             if size > 0 {
                 let sha = sha256_file(final_path)?;
-                report_progress(
-                    epoch,
-                    done_before,
-                    &file_name,
-                    FileProgress {
-                        bytes_done: size,
-                        bytes_total: Some(size),
-                        attempt: 1,
-                        source: Transport::Direct.label(),
-                    },
-                );
+                let hash_ok = pinned_sha.is_none_or(|expected| sha.eq_ignore_ascii_case(expected));
+                if hash_ok {
+                    report_progress(
+                        epoch,
+                        done_before,
+                        &file_name,
+                        FileProgress {
+                            bytes_done: size,
+                            bytes_total: Some(size),
+                            attempt: 1,
+                            source: Transport::Direct.label(),
+                        },
+                    );
+                    unidtk_api::log(format!(
+                        "mp3-player: AI DJ модель «{file_name}» уже на диске ({size} байт), докачиваем остальное"
+                    ));
+                    return Ok((size, sha));
+                }
                 unidtk_api::log(format!(
-                    "mp3-player: AI DJ модель «{file_name}» уже на диске ({size} байт), докачиваем остальное"
+                    "mp3-player: AI DJ модель «{file_name}» на диске не совпала с закреплённым SHA-256, перекачиваем"
                 ));
-                return Ok((size, sha));
+                let _ = fs::remove_file(final_path);
             }
         }
     }
@@ -694,6 +805,74 @@ fn fetch_file(
     ))
 }
 
+/// Follows HTTP redirects manually up to [`MAX_REDIRECTS`] hops, enforcing HTTPS
+/// (loopback HTTP only in tests) and host allowlisting on every hop (#262).
+/// Preserves any `X-Linked-ETag` header seen on earlier hops (Hugging Face sets it
+/// on the `/resolve/` 302 redirect before handing off to its Xet CDN).
+fn get_with_safe_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    offset: u64,
+    allow_test_loopback: bool,
+) -> Result<(ureq::Response, Option<String>), AttemptFail> {
+    let mut current = validate_download_url(initial_url, allow_test_loopback)
+        .map_err(AttemptFail::Fatal)?;
+    let initial_host = current
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut linked_sha: Option<String> = None;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let request = if offset > 0 {
+            agent
+                .get(current.as_str())
+                .set("Range", &format!("bytes={offset}-"))
+        } else {
+            agent.get(current.as_str())
+        };
+        let response = request.call().map_err(classify_request_error)?;
+        if linked_sha.is_none() {
+            linked_sha = response_hash(&response);
+        }
+        let status = response.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_REDIRECTS {
+                return Err(AttemptFail::Fatal(format!(
+                    "превышен лимит редиректов ({MAX_REDIRECTS})"
+                )));
+            }
+            let Some(location) = response.header("location").map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(AttemptFail::Fatal(format!(
+                    "редирект HTTP {status} без заголовка Location"
+                )));
+            };
+            let next = current
+                .join(location)
+                .map_err(|e| AttemptFail::Fatal(format!("некорректный Location в редиректе: {e}")))?;
+            let next = validate_download_url(next.as_str(), allow_test_loopback)
+                .map_err(AttemptFail::Fatal)?;
+            let next_host = next.host_str().unwrap_or_default();
+            if !is_allowed_redirect_host(next_host, &initial_host) {
+                return Err(AttemptFail::Fatal(format!(
+                    "редирект на неразрешённый хост '{next_host}' отклонён"
+                )));
+            }
+            if !is_loopback_host(&initial_host) && is_non_public_ip(next_host) {
+                return Err(AttemptFail::Fatal(format!(
+                    "редирект на непубличный хост '{next_host}' отклонён"
+                )));
+            }
+            current = next;
+            continue;
+        }
+        return Ok((response, linked_sha));
+    }
+    Err(AttemptFail::Fatal(format!(
+        "превышен лимит редиректов ({MAX_REDIRECTS})"
+    )))
+}
+
 /// One attempt to download a file: Range resume from the current `.part` offset,
 /// streaming write, end-to-end SHA-256, and size/hash validation.
 #[allow(clippy::too_many_arguments)]
@@ -710,20 +889,15 @@ fn download_attempt(
         .agent()
         .map_err(|message| AttemptFail::Fatal(message))?;
     let offset = resume_offset(part_path);
-    let request = if offset > 0 {
-        agent
-            .get(url)
-            .set("Range", &format!("bytes={offset}-"))
-    } else {
-        agent.get(url)
-    };
-    let response = request
-        .call()
-        .map_err(classify_request_error)?;
+    let allow_test_loopback = cfg!(test);
+    let (response, hop_sha) =
+        get_with_safe_redirects(&agent, url, offset, allow_test_loopback)?;
 
     let status = response.status();
     // Integrity witnesses: the exact size and (if the server reports it) the hash.
-    let (total, expected_sha) = read_total(&response);
+    let (total, final_sha) = read_total(&response);
+    let expected_sha = final_sha.or(hop_sha);
+    let pinned_sha = pinned_sha256_for_url(url, file_name);
 
     let mut offset = offset;
     let total = match status {
@@ -846,11 +1020,26 @@ fn download_attempt(
             });
         }
     }
+    if let Some(pinned) = pinned_sha {
+        if !sha.eq_ignore_ascii_case(pinned) {
+            let message = format!(
+                "SHA-256 файла «{file_name}» не совпал с закреплённым ({pinned})"
+            );
+            return Err(if offset > 0 {
+                AttemptFail::Retryable {
+                    message,
+                    reset_offset: true,
+                }
+            } else {
+                AttemptFail::Fatal(message)
+            });
+        }
+    }
     if let Some(expected) = &expected_sha {
         // The hash the server gave did not match: when resuming, this means mixed
         // edits/encoding, the same cause as a page that changes while it is being fetched.
         // With a zeroed offset, the source itself is broken.
-        if *expected != sha {
+        if !sha.eq_ignore_ascii_case(expected) {
             let message = format!("SHA-256 не совпал с заявленным сервером ({expected})");
             return Err(if offset > 0 {
                 AttemptFail::Retryable {
@@ -1104,6 +1293,117 @@ fn read_manifest(dir: &Path) -> Option<DownloadManifest> {
             None
         }
     }
+}
+
+/// Verifies the on-disk ONNX model files before ONNX Runtime loads them (#202).
+///
+/// - When a sidecar `download_manifest.json` sits next to `graph_path`, it is parsed
+///   strictly (corrupt JSON is rejected) and every required model file is verified by
+///   exact byte size and SHA-256 against the manifest — and against the compiled-in
+///   pinned digests when the manifest points at `DEFAULT_SOURCE_BASE`.
+/// - When no manifest exists (e.g. bundled `opt/models/discogs-maest-129e/model.onnx`
+///   or `Program Files\UniDTK\models\discogs-maest-129e\model.onnx`), the default
+///   `model.onnx` + `model.onnx.data` pair is verified directly against
+///   [`PINNED_GRAPH_SHA256`] and [`PINNED_WEIGHTS_SHA256`].
+pub fn verify_model_integrity(graph_path: &Path) -> Result<(), String> {
+    let graph_meta = fs::metadata(graph_path)
+        .map_err(|e| format!("не удалось прочитать модель {}: {e}", graph_path.display()))?;
+    if !graph_meta.is_file() {
+        return Err(format!("модель {} не является файлом", graph_path.display()));
+    }
+    let dir = graph_path
+        .parent()
+        .ok_or_else(|| format!("у пути {} нет родительского каталога", graph_path.display()))?;
+    let graph_name = graph_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "некорректное имя файла модели".to_string())?;
+
+    let weights_path = if graph_meta.len() < 50 * 1024 * 1024 {
+        let candidates = [
+            dir.join("model.onnx.data"),
+            graph_path.with_extension("onnx.data"),
+            graph_path.with_extension("data"),
+        ];
+        Some(
+            candidates
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| "не найден файл весов model.onnx.data".to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let mpath = manifest_path(dir);
+    if mpath.exists() {
+        let raw = fs::read_to_string(&mpath)
+            .map_err(|e| format!("не удалось прочитать {MANIFEST_NAME}: {e}"))?;
+        let manifest: DownloadManifest = serde_json::from_str(&raw)
+            .map_err(|e| format!("повреждён {MANIFEST_NAME}, загрузка модели отклонена: {e}"))?;
+
+        let verify_entry = |path: &Path, name: &str| -> Result<(), String> {
+            let entry = manifest.files.get(name).ok_or_else(|| {
+                format!("в {MANIFEST_NAME} отсутствует запись для «{name}»")
+            })?;
+            let actual_size = fs::metadata(path)
+                .map_err(|e| format!("не удалось проверить размер {name}: {e}"))?
+                .len();
+            if actual_size != entry.size {
+                return Err(format!(
+                    "размер «{name}» ({actual_size}) не совпадает с {MANIFEST_NAME} ({})",
+                    entry.size
+                ));
+            }
+            let actual_sha = sha256_file(path)?;
+            if !is_sha256_hex(&entry.sha256) || !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+                return Err(format!(
+                    "SHA-256 файла «{name}» не совпадает с {MANIFEST_NAME}"
+                ));
+            }
+            if let Some(pinned) = pinned_sha256_for_url(&entry.url, name) {
+                if !actual_sha.eq_ignore_ascii_case(pinned) {
+                    return Err(format!(
+                        "SHA-256 файла «{name}» не совпадает с закреплённым хешем модели"
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        verify_entry(graph_path, graph_name)?;
+        if let Some(ref wpath) = weights_path {
+            let wname = wpath
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "некорректное имя файла весов".to_string())?;
+            verify_entry(wpath, wname)?;
+        }
+        return Ok(());
+    }
+
+    // No sidecar manifest: enforce compiled-in pinned SHA-256 for the shipped model files.
+    if let Some(pinned_graph) = pinned_sha256_for_file(graph_name) {
+        let actual = sha256_file(graph_path)?;
+        if !actual.eq_ignore_ascii_case(pinned_graph) {
+            return Err(format!(
+                "SHA-256 файла «{graph_name}» не совпадает с закреплённым хешем модели"
+            ));
+        }
+    }
+    if let Some(ref wpath) = weights_path {
+        if let Some(wname) = wpath.file_name().and_then(|n| n.to_str()) {
+            if let Some(pinned_weights) = pinned_sha256_for_file(wname) {
+                let actual = sha256_file(wpath)?;
+                if !actual.eq_ignore_ascii_case(pinned_weights) {
+                    return Err(format!(
+                        "SHA-256 файла «{wname}» не совпадает с закреплённым хешем модели"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Appends one file's entry while keeping the neighbouring ones (graph and weights share one
@@ -1404,9 +1704,8 @@ mod tests {
             transports_for_attempt(5),
             &[Transport::Direct, Transport::Socks]
         );
-        // ByeDPI 12909 never appears in the transport list.
+        // Local SOCKS transport matches the VPN module's sing-box inbound port.
         assert_eq!(SOCKS_PORT, 12908);
-        assert_ne!(SOCKS_PORT, 12909);
     }
 
     #[test]
@@ -1934,6 +2233,155 @@ mod tests {
         assert_eq!(manifest.files["model.onnx"].sha256, sha_hex(&graph));
         assert_eq!(manifest.files["model.onnx.data"].sha256, sha_hex(&weights));
         assert!(manifest.files["model.onnx.data"].url.ends_with("/model.onnx.data"));
+        verify_model_integrity(&dir.join("model.onnx")).expect("downloaded manifest verifies cleanly");
+        clear_model_dir(&guard);
+    }
+
+    #[test]
+    fn url_validation_enforces_https_and_blocks_private_hosts_in_production_mode() {
+        assert!(validate_download_url(&source_url_with(None, "model.onnx"), false).is_ok());
+        assert!(validate_download_url("https://mirror.example/base/model.onnx", false).is_ok());
+        assert!(validate_download_url("http://mirror.example/base/model.onnx", false).is_err());
+        assert!(validate_download_url("http://127.0.0.1:8080/model.onnx", false).is_err());
+        assert!(validate_download_url("https://127.0.0.1/model.onnx", false).is_err());
+        assert!(validate_download_url("https://169.254.169.254/latest", false).is_err());
+        assert!(validate_download_url("https://user:pass@mirror.example/model.onnx", false).is_err());
+        assert!(validate_download_url("file:///C:/Windows/win.ini", false).is_err());
+    }
+
+    #[test]
+    fn redirect_host_allowlist_and_hop_cap_are_enforced() {
+        assert!(is_allowed_redirect_host("cas-bridge.xethub.hf.co", "huggingface.co"));
+        assert!(is_allowed_redirect_host("cdn-lfs.huggingface.co", "huggingface.co"));
+        assert!(is_allowed_redirect_host("mirror.example", "mirror.example"));
+        assert!(!is_allowed_redirect_host("evil.example", "huggingface.co"));
+        assert!(!is_allowed_redirect_host("127.0.0.1", "huggingface.co"));
+        assert!(!is_allowed_redirect_host("huggingface.co.evil.example", "huggingface.co"));
+
+        let (dir, guard) = fake_model_dir("redirect-cap");
+        let final_path = dir.join("model.onnx");
+        let part_path = part_path_of(&final_path);
+
+        // Redirect to a foreign host is rejected immediately as fatal.
+        let base = serve(1, |_| {
+            http_response(
+                "302 Found",
+                &[("Location", "https://evil.example/model.onnx".to_string())],
+                b"",
+            )
+        });
+        set_source(&base);
+        let err = fetch_file(0, "graph", 0, &part_path, &final_path)
+            .expect_err("foreign redirect host must fail");
+        assert!(err.contains("неразрешённый хост"), "{err}");
+
+        // Exceeding MAX_REDIRECTS (5) loops fails fatally.
+        let base = serve(MAX_REDIRECTS + 1, |_| {
+            http_response("302 Found", &[("Location", "/model.onnx".to_string())], b"")
+        });
+        set_source(&base);
+        let err = fetch_file(0, "graph", 0, &part_path, &final_path)
+            .expect_err("redirect loop must fail");
+        assert!(err.contains("лимит редиректов"), "{err}");
+
+        // A valid same-host redirect preserves X-Linked-ETag from the 302 hop.
+        let body = vec![42u8; 512];
+        let wrong_sha = "ef".repeat(32);
+        let base = serve(2, {
+            let body = body.clone();
+            move |head| {
+                if head.starts_with("GET /model.onnx ") {
+                    http_response(
+                        "302 Found",
+                        &[
+                            ("Location", "/blob/model.onnx".to_string()),
+                            ("X-Linked-ETag", format!("\"{wrong_sha}\"")),
+                        ],
+                        b"",
+                    )
+                } else {
+                    http_response("200 OK", &[], &body)
+                }
+            }
+        });
+        set_source(&base);
+        let err = fetch_file(0, "graph", 0, &part_path, &final_path)
+            .expect_err("X-Linked-ETag from 302 hop must still verify final body");
+        assert!(err.contains("SHA-256"), "{err}");
+        clear_model_dir(&guard);
+    }
+
+    #[test]
+    fn verify_model_integrity_catches_tampering_and_corrupt_manifest() {
+        let (dir, guard) = fake_model_dir("integrity-check");
+        let mdir = dir.join("discogs-maest-129e");
+        let graph_path = mdir.join("model.onnx");
+        let weights_path = mdir.join("model.onnx.data");
+        let graph = b"fake-onnx-graph";
+        let weights = b"fake-onnx-weights";
+        write_file(&graph_path, graph);
+        write_file(&weights_path, weights);
+
+        // Without a manifest, non-pinned bytes must be rejected.
+        let err = verify_model_integrity(&graph_path)
+            .expect_err("unpinned bytes without manifest must be rejected");
+        assert!(err.contains("SHA-256"), "{err}");
+
+        // With a matching custom-mirror manifest, verification succeeds.
+        record_manifest(
+            &mdir,
+            "model.onnx",
+            ManifestFile {
+                url: "https://mirror.example/model.onnx".into(),
+                revision: None,
+                size: graph.len() as u64,
+                sha256: sha_hex(graph),
+                timestamp: 1,
+            },
+        )
+        .unwrap();
+        record_manifest(
+            &mdir,
+            "model.onnx.data",
+            ManifestFile {
+                url: "https://mirror.example/model.onnx.data".into(),
+                revision: None,
+                size: weights.len() as u64,
+                sha256: sha_hex(weights),
+                timestamp: 1,
+            },
+        )
+        .unwrap();
+        verify_model_integrity(&graph_path).expect("valid custom manifest must pass");
+
+        // Flipping one byte of the weights file fails verification.
+        let mut tampered = weights.to_vec();
+        tampered[0] ^= 0xFF;
+        write_file(&weights_path, &tampered);
+        assert!(verify_model_integrity(&graph_path).is_err());
+
+        // Restoring weights, then claiming DEFAULT_SOURCE_BASE with non-pinned hash fails.
+        write_file(&weights_path, weights);
+        record_manifest(
+            &mdir,
+            "model.onnx",
+            ManifestFile {
+                url: source_url_with(None, "model.onnx"),
+                revision: None,
+                size: graph.len() as u64,
+                sha256: sha_hex(graph),
+                timestamp: 1,
+            },
+        )
+        .unwrap();
+        assert!(
+            verify_model_integrity(&graph_path).is_err(),
+            "default source manifest must still match compiled-in pinned SHA-256"
+        );
+
+        // Corrupt JSON manifest must fail closed, never bypass integrity checks.
+        write_file(&manifest_path(&mdir), b"{not-json");
+        assert!(verify_model_integrity(&graph_path).is_err());
         clear_model_dir(&guard);
     }
 }

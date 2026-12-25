@@ -151,16 +151,26 @@ fn incompatible_xray_transport_and_policy_never_import_as_a_simpler_tunnel() {
 }
 
 #[test]
-fn legacy_plain_and_unpadded_base64_still_use_the_same_uri_codec() {
+fn legacy_plain_and_unpadded_base64_verify_tls_by_default_and_honor_explicit_opt_in() {
     use base64::Engine;
     let line = "vless://id@edge.example:443?security=tls#example";
     for candidate in [line.to_string(), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(line)] {
         let (servers, skipped) = super::parse_body(&candidate).unwrap();
         assert_eq!((servers.len(), skipped), (1, 0));
         let outbound = crate::build_singbox_outbound(&servers[0], "proxy", "192.0.2.1");
-        assert_eq!(outbound["tls"]["insecure"], true);
+        assert_eq!(outbound["tls"]["insecure"], false);
         assert_eq!(outbound["tls"]["alpn"], serde_json::json!(["h2", "http/1.1"]));
     }
+
+    let body = "\
+vless://id@edge.example:443?security=tls&allowInsecure=1#vless-opt-in\n\
+trojan://pass@edge.example:443?security=tls#trojan-default\n\
+trojan://pass@edge.example:443?security=tls&insecure=true#trojan-opt-in";
+    let (servers, skipped) = super::parse_body(body).unwrap();
+    assert_eq!((servers.len(), skipped), (3, 0));
+    assert_eq!(crate::build_singbox_outbound(&servers[0], "proxy", "192.0.2.1")["tls"]["insecure"], true);
+    assert_eq!(crate::build_singbox_outbound(&servers[1], "proxy", "192.0.2.1")["tls"]["insecure"], false);
+    assert_eq!(crate::build_singbox_outbound(&servers[2], "proxy", "192.0.2.1")["tls"]["insecure"], true);
 }
 
 #[test]

@@ -332,8 +332,8 @@ mod win_proc {
         })
     }
 
-    /// Strips `HANDLE_FLAG_INHERIT` from the child's own stdio handles so grandchild
-    /// processes (`ciadpi.exe`) cannot keep the parent's `stdout` pipe open after
+    /// Strips `HANDLE_FLAG_INHERIT` from the child's own stdio handles so any
+    /// grandchild processes cannot keep the parent's `stdout` pipe open after
     /// `unidtk-tg-worker.exe` exits, and returns raw `File` handles directly (safe
     /// under `#![windows_subsystem = "windows"]`).
     pub(super) fn take_worker_stdio() -> Result<(File, File), String> {
@@ -595,19 +595,6 @@ impl WorkerHost {
             st.last_activity = Instant::now();
         }
         self.cvar.notify_all();
-    }
-
-    pub(crate) fn forward_vpn(&self, payload: Value) {
-        let worker = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &st.lifecycle {
-                Lifecycle::Running(w) => Some(Arc::clone(w)),
-                _ => None,
-            }
-        };
-        if let Some(w) = worker {
-            let _ = w.send(json!({ "type": "vpn", "payload": payload }));
-        }
     }
 
     pub(crate) fn sync_kv(&self, key: &str, value: Option<&[u8]>) {
@@ -899,11 +886,9 @@ impl WorkerHost {
             .into_iter()
             .map(|(k, v)| (k, encode_hex(&v)))
             .collect();
-        let vpn_state = unidtk_api::state("vpn").unwrap_or(Value::Null);
         let init_msg = json!({
             "type": "init",
             "kv": kv_rows,
-            "vpn": vpn_state,
         });
         if let Err(err) = worker.send(init_msg) {
             worker.close_stdin(false);
@@ -991,7 +976,7 @@ impl WorkerHost {
             "telegram worker unloaded (idle)"
         });
         worker.close_stdin(!is_crash);
-        // Wait for process exit (or kill the Job Object including grandchild `ciadpi.exe`)
+        // Wait for process exit (or kill the Job Object including any grandchildren)
         // BEFORE releasing `Stopping`, guaranteeing `tdlib/db/db.sqlite` is unlocked.
         win_proc::SpawnedWorker::wait_or_kill(&worker.job, &worker.process, grace);
         drop(worker);
@@ -1167,7 +1152,7 @@ impl unidtk_api::ModuleDb for WorkerDb {
     }
 }
 
-/// Entrypoint for `unidtk-tg-worker.exe`: runs TDLib + ByeDPI strictly inside the child
+/// Entrypoint for `unidtk-tg-worker.exe`: runs TDLib strictly inside the child
 /// process, communicating over newline-JSON `stdin`/`stdout` pipes without opening `redb`.
 #[cfg(windows)]
 pub fn run_worker_stdio() -> i32 {
@@ -1202,10 +1187,6 @@ pub fn run_worker_stdio() -> i32 {
 
     let emit_tx = writer_tx.clone();
     unidtk_api::set_emitter(move |event, payload| {
-        // Never echo parent-fed `"vpn"` state events back up to `unidtk.exe`.
-        if event == "vpn" {
-            return;
-        }
         let _ = emit_tx.send(json!({
             "type": "event",
             "event": event,
@@ -1244,10 +1225,6 @@ pub fn run_worker_stdio() -> i32 {
         }
     }
 
-    if let Some(vpn_payload) = init_msg.get("vpn").filter(|v| !v.is_null()) {
-        unidtk_api::emit("vpn", vpn_payload.clone());
-    }
-
     let worker_db = Arc::new(WorkerDb::new(initial_kv, writer_tx.clone()));
     let module = Arc::new(super::TelegramModule::new());
     let ctx = unidtk_api::ModuleContext::new("telegram", worker_db.clone());
@@ -1276,11 +1253,6 @@ pub fn run_worker_stdio() -> i32 {
                 };
                 match msg.get("type").and_then(Value::as_str) {
                     Some("shutdown") => break,
-                    Some("vpn") => {
-                        if let Some(payload) = msg.get("payload") {
-                            unidtk_api::emit("vpn", payload.clone());
-                        }
-                    }
                     Some("kv_sync") => {
                         if let Some(key) = msg.get("key").and_then(Value::as_str) {
                             let val = msg

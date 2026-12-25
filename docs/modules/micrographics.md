@@ -64,7 +64,7 @@ fn init(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
 
 `WeatherRuntime` is a small clonable handle around one shared cell. The module holds it, and `init` fills the cell. `init` also registers a clone with the host, because the kernel's location-permission window writes the user's answer into it. `snapshot()` returns a copy of the latest snapshot, with staleness decided at read time, so a cached value cannot claim to be fresh hours after it was taken. Without a store or before the first observation, the door says so: `weather: no observation yet`. It does not return a zeroed reading.
 
-The socket door and the UI door both reach this function. `weather_current` is a `read_only` command in the module's own table (`unidtk_api::module_commands!`, micrographics.rs), which every door serves through the kernel's registry.
+The authenticated UI door reaches this function. `weather_current` is a `read_ui` command in the module's own table (`unidtk_api::module_commands!`, micrographics.rs), so the observed place stays off the unauthenticated socket door (`r[ipc.socket-read-only]`).
 
 The panel gets its data in two ways, both in `widget.js`. It listens for the `weather-update` event, which the worker emits after every committed change. On load it also calls `weather_current` through `invoke`, retrying at 0, 250, 1000, and 3000 ms because the modules may not be started yet. A one-second timer calls `schedule()`, but only while the document is visible, and a repaint runs layout only when the cell signature changes.
 

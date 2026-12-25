@@ -69,7 +69,6 @@ Section "Install"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\libcrypto-3-x64.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\libssl-3-x64.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\z.dll"
-  File "${REPO_ROOT}\opt\byedpi\ciadpi.exe"
   File "${REPO_ROOT}\assets\app-icons\icon.ico"
 
   ; Task Scheduler XML templates.

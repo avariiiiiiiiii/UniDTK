@@ -2080,7 +2080,7 @@ pub fn create_module() -> Box<dyn unidtk_api::Module> {
 // the panel would have no way to detect.
 unidtk_api::module_commands! {
     impl MicrographicsModule {
-        read_only "weather_current" "Ambient weather observation" |this| this
+        read_ui "weather_current" "Ambient weather observation" |this| this
             .runtime
             .snapshot()
             .ok_or_else(|| "weather: no observation yet".to_string());

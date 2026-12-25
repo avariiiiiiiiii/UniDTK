@@ -166,6 +166,7 @@ pub(crate) fn app_shutdown(app: &KernelHandle, wait_for_vpn: bool) {
         return;
     }
     log_line("shutdown: begin");
+    crate::ipc::cleanup_cli_token_file();
     // Early durable checkpoint before slow/external shutdown hooks (VPN schtasks).
     crate::logging::flush();
 
@@ -392,40 +393,48 @@ pub fn trigger_display_change() {
     });
 }
 
-fn load_env_into_process() {
-    let mut dir = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    for _ in 0..6 {
-        let candidate = dir.join(".env");
-        if let Ok(text) = std::fs::read_to_string(&candidate) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim().trim_matches('"').to_string();
-                    if !k.is_empty() && std::env::var(k).is_err() {
-                        std::env::set_var(k, v);
-                    }
-                }
-            }
-            break;
-        }
-        if !dir.pop() {
-            break;
-        }
+/// Resolves a repository `.env` strictly for a developer checkout binary
+/// (`<repo>/target/<profile>/unidtk.exe` where `<repo>/toolchain/Cargo.toml`
+/// exists). An installed copy under `C:\Program Files\UniDTK` must never walk
+/// parent directories (`C:\Program Files\`, `C:\`, etc.) to pick up stray `.env`
+/// files (#385).
+fn dev_checkout_env_path(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let profile_dir = exe_path.parent()?;
+    let target_dir = profile_dir.parent()?;
+    if !target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+    {
+        return None;
     }
-    for (key, baked) in [
-        ("TELEGRAM_API_ID", option_env!("TELEGRAM_API_ID")),
-        ("TELEGRAM_API_HASH", option_env!("TELEGRAM_API_HASH")),
-    ] {
-        if let Some(value) = baked {
-            if !value.is_empty() && std::env::var(key).is_err() {
-                std::env::set_var(key, value);
+    let repo_root = target_dir.parent()?;
+    if !repo_root.join("toolchain").join("Cargo.toml").is_file() {
+        return None;
+    }
+    let candidate = repo_root.join(".env");
+    candidate.is_file().then_some(candidate)
+}
+
+fn load_env_into_process() {
+    let Some(exe) = std::env::current_exe().ok() else {
+        return;
+    };
+    let Some(candidate) = dev_checkout_env_path(&exe) else {
+        return;
+    };
+    if let Ok(text) = std::fs::read_to_string(&candidate) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim().trim_matches('"').to_string();
+                if !k.is_empty() && std::env::var(k).is_err() {
+                    std::env::set_var(k, v);
+                }
             }
         }
     }
@@ -483,6 +492,34 @@ mod shutdown_latch_tests {
         });
         assert_eq!(signal.wait(), 42);
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn dotenv_lookup_only_accepts_dev_checkout_never_installed_parents() {
+        let root = std::env::temp_dir().join(format!("unidtk-dotenv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let installed_dir = root.join("Program Files").join("UniDTK");
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=bad\n").unwrap();
+        std::fs::write(root.join("Program Files").join(".env"), "SECRET=bad2\n").unwrap();
+        assert_eq!(
+            super::dev_checkout_env_path(&installed_dir.join("unidtk.exe")),
+            None,
+            "installed executable must never walk parent folders for .env"
+        );
+
+        let repo = root.join("repo");
+        let target_release = repo.join("target").join("release");
+        std::fs::create_dir_all(&target_release).unwrap();
+        std::fs::create_dir_all(repo.join("toolchain")).unwrap();
+        std::fs::write(repo.join("toolchain").join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(repo.join(".env"), "DEV_ONLY=1\n").unwrap();
+        assert_eq!(
+            super::dev_checkout_env_path(&target_release.join("unidtk.exe")),
+            Some(repo.join(".env"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
