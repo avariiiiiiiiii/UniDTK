@@ -80,7 +80,6 @@
 - [Audit register, 2026-11-09](dev/audit-2026-11-09.md)
 - [Open issues against the Rune host](dev/rune-migration-audit.md)
 - [Plan: a kernel that knows no module](dev/plan-kernel-cleanup.md)
-- [Plan: the native desktop host on Rune](dev/plan-rune-host.md)
 - [Native MP3 player downloads plan](dev/plan-native-mp3-downloads.md)
 
 # History
@@ -88,6 +87,7 @@
 - [About the history](history/README.md)
 - [Session log](sessions.md)
 - [Architecture notes](history/architecture-notes.md)
+- [Plan: the native desktop host on Rune](history/plan-rune-host.md)
 - [RFC: core audit](history/rfcs/core-audit.md)
 - [RFC: agent end-to-end testing and IPC](history/rfcs/agent-e2e-and-ipc.md)
 - [RFC: shell interception](history/rfcs/shell-interception.md)

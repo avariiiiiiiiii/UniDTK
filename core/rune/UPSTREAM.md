@@ -4,7 +4,7 @@ The crates in this directory are a copy of part of Rune, a native GPU UI framewo
 
 - **Repository:** `https://github.com/anomalyco/rune`
 - **Branch and commit:** `dev` at `2b7dbf223b84b58bcfb1e5a9e92577b9244540dd` (2026-11-11)
-- **Why a copy and not a dependency:** UniDTK owns its renderer. From the import on, this is UniDTK code; upstream changes are read and taken by hand, never pulled. The plan is [the native desktop host on Rune](../../docs/dev/plan-rune-host.md).
+- **Why a copy and not a dependency:** UniDTK owns its renderer. From the import on, this is UniDTK code; upstream changes are read and taken by hand, never pulled. The plan is [the native desktop host on Rune](../../docs/history/plan-rune-host.md).
 
 ## What was taken
 

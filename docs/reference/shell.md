@@ -1,6 +1,6 @@
 # The native shell and the widget contract
 
-The native desk (`core/desktop`, the `unidtk-shell` library, drawn by Rune) replaces the page step by step ([the Rune host plan](../dev/plan-rune-host.md)). This chapter states what the shell owns, what a module's widget owns, and the contract between them. The page's own rules stay in [desk.md](desk.md), [motion.md](motion.md) and [surfaces.md](surfaces.md); the shell keeps them, and this chapter says how.
+The native desk (`core/desktop`, the `unidtk-shell` library, drawn by Rune) replaced the WebView2 page ([the Rune host plan](../history/plan-rune-host.md)). This chapter states what the shell owns, what a module's widget owns, and the contract between them. The desk's rules stay in [desk.md](desk.md), [motion.md](motion.md) and [surfaces.md](surfaces.md); the shell keeps them, and this chapter says how.
 
 ## Who owns what
 

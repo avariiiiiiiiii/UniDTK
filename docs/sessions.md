@@ -10,7 +10,7 @@ format: "Chronological MOC / GitHub Markdown"
 
 # UniDTK — Engineering Session Log
 
-> **Navigation:** [← UniDTK Master MOC](status.md) | [Normative architecture](reference/README.md) | [Rune host plan](dev/plan-rune-host.md) | [CLI Bridge](udtk/README.md)
+> **Navigation:** [← UniDTK Master MOC](status.md) | [Normative architecture](reference/README.md) | [Rune host plan](history/plan-rune-host.md) | [CLI Bridge](udtk/README.md)
 >
 > **Purpose:** Complete chronological log of engineering sessions, debugging post-mortem investigations, system changes and verification measurements at runtime. New sessions are added per Step 10 of the engineering protocol in `AGENTS.md`, with the date, Git Commit SHA, proven root cause and file links stated explicitly.
 

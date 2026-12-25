@@ -53,7 +53,7 @@ Carried over, with proof:
   `#406` fixed font lists and eight palette slots.
 
 Non-area tickets: `#17` (the migration itself) is in progress; `#18` (leave Cargo for Blaze) is out
-of scope by [plan-rune-host](plan-rune-host.md); `#536` and `#537` are open on the WebView2 side.
+of scope by [plan-rune-host](../history/plan-rune-host.md); `#536` and `#537` are open on the WebView2 side.
 
 ## kernel, cli, installer, docs (111)
 

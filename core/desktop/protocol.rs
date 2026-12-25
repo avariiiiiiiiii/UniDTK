@@ -1,6 +1,6 @@
 //! Shared wire limits of the experimental native inspector (r[ipc.host-inspector]).
 //! Compiled by both the host and its CLI client; the kernel's managed endpoint follows
-//! in the next G0 slice, as recorded in `docs/dev/plan-rune-host.md`.
+//! in the next G0 slice, as recorded in `docs/history/plan-rune-host.md`.
 
 use std::io::Read;
 use std::net::TcpStream;

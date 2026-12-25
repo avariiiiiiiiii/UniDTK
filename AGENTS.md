@@ -66,15 +66,15 @@ Every task in the `UniDTK` repository must go through the following strict proto
 9. **Merge the branches into the main line:**
    - When branches are used, make sure there are no conflicts and merge all work into the main branch (`master`/`main`). Leave no dangling branches or junk files.
 10. **Rebuild the release, install into Program Files, run, verify and measure via CLI, update the documentation:**
-    - **The release build and deployment are done ONLY with the single command `udtk build`** (from the checkout, `target\release\udtk.exe`). It is forbidden to build by hand with `cargo build`, to copy binaries into `Program Files`, or to rebuild in separate phases. `udtk build` stops the application itself, in one pass `cargo tauri build --bundles nsis` builds all four binaries and the installer, silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. Manual copying that bypasses the installer does not re-register the scheduler tasks and breaks the installation rules.
+    - **The release build and deployment are done ONLY with the single command `udtk build`** (from the checkout, `target\release\udtk.exe`). It is forbidden to build by hand with `cargo build`, to copy binaries into `Program Files`, or to rebuild in separate phases. `udtk build` stops the application itself, builds the native release binaries in one `cargo build --release --bins` pass, packages the standalone NSIS installer (`toolchain/windows/installer.nsi` via `makensis`, zero Tauri/WebView2), silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. Manual copying that bypasses the installer does not re-register the scheduler tasks and breaks the installation rules.
     - The only build command: `udtk build [-j N]` (the default thread count comes from `.cargo/config.toml`; `-j` overrides it via `CARGO_BUILD_JOBS`). The binary from which `udtk build` is launched moves itself aside (rename) during the build and is restored afterwards; self-build from `Program Files` is forbidden (ACL).
-    - Canonical binaries in a dev run: `target/release/unidtk.exe`, `target/release/udtk.exe`, `target/release/vpn-helper.exe`, `target/release/unidtk-desktop.exe`; in the shipped product — the install directory `C:\Program Files\UniDTK` (filled by the installer; nothing is copied by hand).
+    - Canonical binaries in a dev run: `target/release/unidtk.exe`, `target/release/udtk.exe`, `target/release/vpn-helper.exe`, `target/release/unidtk-desktop.exe`, `target/release/unidtk-tg-worker.exe`; in the shipped product — the install directory `C:\Program Files\UniDTK` (filled by the installer; nothing is copied by hand).
     - Launch the application (via Task Scheduler `schtasks /run /tn UniDTK` or `udtk run`).
     - Run an end-to-end measurement of metrics and a log check via the CLI:
       - `udtk doctor [--simulate]` — full diagnostics with simulated user actions, without damaging data.
       - `udtk doctor -ping` — responsiveness of the core and modules (record the RTT in ms).
-      - `udtk logs --level ERROR` and `udtk logs --source frontend --limit 30` — check for the absence of JS errors and rendering exceptions.
-      - `udtk shot` — **MANDATORY screenshot** via the CLI for a visual layout audit on any UI/DOM change (saved automatically to Pictures/Screenshots with a timestamp, prints the absolute path; checked by the agent via `view_file`), and a check for the absence of "Failed to fetch", empty widgets, and broken styles. For backend/CLI tasks the screenshot serves as a basic sanity check of window stability.
+      - `udtk logs --level ERROR` and `udtk logs --source frontend --limit 30` — check for the absence of runtime errors and rendering exceptions.
+      - `udtk shot` — **MANDATORY screenshot** via the CLI for a visual layout audit on any UI change (captured via native `wgpu` readback, saved automatically to `Pictures/Screenshots` with a timestamp, prints the absolute path; checked by the agent via `view_file`), and a check for the absence of empty widgets and broken styles. For backend/CLI tasks the screenshot serves as a basic sanity check of window stability.
     - **Documentation record:**
       1. **Session log ([`docs/sessions.md`](docs/sessions.md)):** Every session is recorded under the current date, strictly following the 5-paragraph standard:
          - *Paragraph 1 (Context and symptoms):* The essence of the task or the symptoms of the problem;
@@ -91,15 +91,15 @@ Every task in the `UniDTK` repository must go through the following strict proto
 
 ## 3. Live debugging commands via the CLI bridge (`opt/cli`)
 
-The project implements its own native command-line tool (binary `udtk`, source `opt/cli/main.rs`, built by the single Cargo project `toolchain` into `target/release/udtk.exe`). It uses TCP IPC (`127.0.0.1:26540`) and a native WebSocket CDP in Rust (`tungstenite`), without external scripts or third-party environments.
+The project implements its own native command-line tool (binary `udtk`, source `opt/cli/main.rs`, built by the single Cargo project `toolchain` into `target/release/udtk.exe`). It uses TCP IPC (`127.0.0.1:26540`) and the native Rune host inspector (`r[ipc.host-inspector]`), without external scripts, WebView2/CDP, or third-party environments.
 
 ### 3.1 Diagnostics, compilation, and status:
 * `udtk doctor [-kernel|-modules|-ping|-env|-check|-quick|-simulate|-all]` (or the built `target/release/udtk.exe doctor ...`)  
-  Comprehensive diagnostics: compilation, presence of DLLs (`libmpv-2.dll`, `tdjson.dll`, `sing-box.exe`), `.env` variables, Task Scheduler task status, core IPC availability, and safe user simulation (`--simulate`).
+  Comprehensive diagnostics: compilation, presence of bundled runtimes (`tdjson.dll`, `onnxruntime.dll`, `unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `wintun.dll`), `.env` variables, Task Scheduler task status, core IPC availability, native host readiness, and safe user simulation (`--simulate`).
 * `udtk doctor -check` — checks backend compilation via the CLI bridge (runs a build check, takes tens of seconds, not instant).
-* `udtk doctor -ping` — checks the responsiveness of the core IPC server.
+* `udtk doctor -ping` — checks the responsiveness of the core IPC server and native host proxy.
 * `udtk invoke <cmd> [json-args]` — direct call of a core or module command by its name from the manifest (`player_status`, `vpn_status`, `telegram_status`, `log_stats`, …).
-  **`invoke` is a socket door, and it is read-only by design.** Commands declared in the contract as `write` (writing to the log, volume, future VPN/Telegram/explorer operations) are **not** served through it. A refusal with the reason "changes state, and write commands stay on the UI door" is the norm, not a fault. Writes go only through the interface door (Tauri or an authenticated WebSocket); from the CLI they are checked indirectly, via `udtk gui js:…` or by their effects (`udtk logs`). Full list — `udtk help --json`.
+  **`invoke` is a socket door, and it is read-only by design.** Commands declared in the contract as `write` (writing to the log, volume, VPN/Telegram/explorer operations) are **not** served through it. A refusal with the reason "changes state, and write commands stay on the UI door" is the norm, not a fault. Writes go only through the authenticated WebSocket interface door; from the CLI they are exercised via the native inspector (`udtk gui` / `udtk host`) or verified by their effects (`udtk logs`). Full list — `udtk help --json`.
 * `udtk logs [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]` — selects records of the core and frontend system log from the `redb` database.
 * `udtk path [status|ensure|remove]` — checks, registers or removes `udtk.exe` in the user's Windows `PATH`.
 * `udtk doc` — renders the book (the pages in `docs/SUMMARY.md`) to HTML in the cache and opens it, as `rustup doc` opens the Rust documentation.
@@ -107,29 +107,28 @@ The project implements its own native command-line tool (binary `udtk`, source `
 
 ### 3.2 Managing Windows Task Scheduler tasks and autostart:
 * `udtk tasks status` — checks the state of all registered Windows tasks.
-* `udtk tasks register [all|name]` — generates the XML and registers tasks with automatic privilege elevation via UAC:
+* `udtk tasks register [all|name]` — generates the XML and registers tasks with automatic privilege elevation:
   - `UniDTK` — automatic start of the shell at user logon (`InteractiveToken`, unelevated).
-  - `UniDTKSingbox` — elevated helper for the Sing-Box TUN adapter (`HighestAvailable`).
+  - `UniDTKPrewarm` — boot-time OS page-cache warmer (`udtk prewarm`, `SYSTEM`).
+  - `UniDTKSingbox` — elevated helper for the bundled VPN engine TUN adapter (`HighestAvailable`).
   - `UniDTKVpnStop` — elevated helper that stops VPN processes (`HighestAvailable`).
 * `udtk tasks cleanup-old` — automatically finds and deletes obsolete tasks (`NothingWallpaper*`).
 * `udtk autostart [status|enable|disable]` — quick management of the logon task.
 
 ### 3.3 Lifecycle management and build:
-* `udtk build [-j N]` — **the only release build command**: stops the application, in one pass `cargo tauri build --bundles nsis` builds all four binaries and the NSIS installer, silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. `-j` overrides the thread count (`CARGO_BUILD_JOBS`); self-build from `Program Files` is forbidden (ACL).
-* `udtk stop` — graceful stop of the application (first its own `quit_app` via CDP, then forced termination of whatever holds the DLLs, and `schtasks /end` for the elevated helpers) — so that the files can be replaced.
-* `udtk run [args...]` — launches the installed application (it lives in the same directory as the CLI: in the shipped product `C:\Program Files\UniDTK`, in a dev run `target\release`). The `--debug` flag has been removed: CDP is always enabled, and the port is discovered via `udtk doctor -ping`.
-* Dev entry without a CLI command: `cd toolchain && cargo tauri dev`.
+* `udtk build [-j N]` — **the only release build command**: stops the application gracefully (`WM_CLOSE` + fallback), builds all native release binaries in one `cargo build --release --bins` pass, packages the standalone NSIS installer (`makensis`, zero Tauri), silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. `-j` overrides the thread count (`CARGO_BUILD_JOBS`); self-build from `Program Files` is forbidden (ACL).
+* `udtk stop` — graceful stop of the application (`WM_CLOSE` to the kernel window, then forced termination of whatever holds the DLLs, and `schtasks /end` for the elevated helpers) — so that the files can be replaced.
+* `udtk run [args...]` — launches the installed application (it lives in the same directory as the CLI: in the shipped product `C:\Program Files\UniDTK`, in a dev run `target\release`).
 
-**Release build order (verified in practice).** Only `udtk build` builds and deploys. The application must be stopped before the files are replaced (otherwise `os error 32` without a file name); `udtk build` performs the stop itself. The build is heavy: thin LTO is memory-hungry, so the thread count is set in `.cargo/config.toml` (`[build] jobs`), and the compiler stack is `RUST_MIN_STACK=134217728`; `-j N` overrides via `CARGO_BUILD_JOBS`. Tests: `cargo test --release --workspace -j 1` (`-j 2` brings down two LTO builds at once, `0xc000012d`). On an **empty** `target/`, `build.rs` defers binary-resource checks to the bundler: `tauri_build` sees an empty resource map, while the installer validates the real resources after Cargo has produced all four binaries. Placeholder executables are not needed.
+**Release build order (verified in practice).** Only `udtk build` builds and deploys. The application must be stopped before the files are replaced (otherwise `os error 32` without a file name); `udtk build` performs the stop itself. The build is heavy: thin LTO is memory-hungry, so the thread count is set in `.cargo/config.toml` (`[build] jobs`), and the compiler stack is `RUST_MIN_STACK=134217728`; `-j N` overrides via `CARGO_BUILD_JOBS`. Tests: `cargo test --release --workspace -j 1` (`-j 2` brings down two LTO builds at once, `0xc000012d`).
 
-**The CLI in depth** (one contract, two doors, own protocol, transport flags `tauri`/`shadow`/`ws`) — [the `udtk` book](docs/udtk/README.md); the history of the migration is [docs/history/rfcs/udtk-migration.md](docs/history/rfcs/udtk-migration.md).
+**The CLI in depth** (one contract, two doors, own protocol) — [the `udtk` book](docs/udtk/README.md); the history of the migration is [docs/history/rfcs/udtk-migration.md](docs/history/rfcs/udtk-migration.md).
 
-### 3.4 Visual and DOM control via CDP:
-* `udtk gui tree` — a compact semantic tree of the interactive elements of WebView2.
+### 3.4 Visual and UI control via the native host inspector:
+* `udtk host [ping|tree|frames|hit|bench|desk|run]` — direct inspection and control of the native Rune desktop host.
+* `udtk gui tree` — a compact semantic tree of the interactive elements of the native Rune host.
 * `udtk gui click:<target> | type:<target>:<text> | press:<key>` — physical input emulation with a receipt, a log delta, and a refusal when the target is covered.
-* `udtk gui js:<expr>` — runs arbitrary JavaScript in the context of the active WebView2.
-* `udtk shot [path] [--json]` — takes a screenshot of the screen via CDP (by default saves to Pictures/Screenshots with a local timestamp and prints the absolute path).
-* `udtk cdp-list` — lists the active pages and CDP targets.
+* `udtk shot [path] [--json]` — takes a screenshot of the native Rune host via GPU readback (`wgpu-readback`; by default saves to `Pictures/Screenshots` with a local timestamp and prints the absolute path).
 * `udtk help --json` — the machine-readable manifest of the CLI bridge commands.
 
 ---

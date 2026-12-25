@@ -1,4 +1,4 @@
-//! `unidtk-shell`: the native desktop host, drawn by Rune (`docs/dev/plan-rune-host.md`), as a
+//! `unidtk-shell`: the native desktop host, drawn by Rune (`docs/history/plan-rune-host.md`), as a
 //! library: the `unidtk-desktop` binary (`main.rs`) registers the modules' widgets and calls
 //! [`main`].
 //!
