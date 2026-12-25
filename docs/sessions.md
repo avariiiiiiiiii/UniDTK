@@ -3,7 +3,7 @@ title: UniDTK Sessions Journal (Engineering Session Log)
 type: journal
 project: unidtk
 version: "0.1.0"
-updated_at: "2026-12-24"
+updated_at: "2026-12-25"
 status: active
 format: "Chronological MOC / GitHub Markdown"
 ---
@@ -20,6 +20,7 @@ format: "Chronological MOC / GitHub Markdown"
 
 | Session | Date | Git Commit | Key task / Subsystem | Main affected files |
 | :---: | :---: | :---: | :--- | :--- |
+| **178** | 2026-12-25 | `2ccc1b0` | Promote `rune-transition` (`c00097d`) to `main` via fast-forward, retire `UniDTK-rune` worktree & `rune-transition` branch, archive completed Rune host plan to `docs/history/`, sync `AGENTS.md`/`README.md`/`docs/status.md`, clean build & full verification from single `main` checkout | [status](status.md), [plan-rune-host](history/plan-rune-host.md), [SUMMARY](SUMMARY.md), [AGENTS](../AGENTS.md), [README](../README.md), [this journal](sessions.md) |
 | **177** | 2026-12-24 | `8c12563` | Canonical local morphs for every inner popup (VPN, MP3, Explorer, Telegram, core folder/`+ Виджет`) and Telegram chat-list/main-pane/settings/auth transitions from tracked element origins; exact clip windows via instant layout changes | [surface](../core/desktop/surface.rs), [shell](../core/desktop/shell.rs), [telegram](../modules/telegram/native/view.rs), [shell reference](reference/shell.md), [Telegram guide](modules/telegram.md) |
 | **176** | 2026-12-24 | `1327889` | Native Explorer web parity: 46 file-type + 49 folder + 15 context-menu icons from the old WebView set, default stretched full-width grid, two-line tile names, list Name/Size/Type/Modified columns, tab bar title removed | [icons](../modules/explorer/native/icons.rs), [view](../modules/explorer/native/view.rs), [model](../modules/explorer/native/model.rs), [Explorer guide](modules/explorer.md) |
 | **175** | 2026-12-24 | `59f961f` | Native Rune Explorer overlay (virtualized list/grid/search, cached thumbnails, preview/hashes, context menu, keyboard/tabs), Sea Glass `bg_elevated` and native readability/hit-target polish, CLI/installer/libmpv cleanup | [native explorer](../modules/explorer/native/lib.rs), [view](../modules/explorer/native/view.rs), [shell](../core/desktop/shell.rs), [theme](../core/desktop/theme.rs), [CLI](../opt/cli/main.rs), [Explorer guide](modules/explorer.md) |
@@ -6518,3 +6519,25 @@ Extended the single morph engine (`r[shell.one-morph]`, `r[motion.clip-morph]`, 
 ### 177.5 Verification and metrics
 
 `cargo test --release --workspace --no-fail-fast -j 1 -- --test-threads=1` passed **750 passed, 0 failed, 6 ignored** (including the new `surface::tests::a_view_morph_stays_opaque_and_retargets_from_its_visible_box`, `surface::tests::project_origin_starts_transitions_from_a_patch_at_the_nearest_edge` and `shell::redraw_tests::widget_local_morphs_open_close_and_reverse_through_the_host`; Telegram native 49 passed / 1 ignored, shell 120 passed, Explorer native 6 passed). One transient Windows loopback timeout hit the pre-existing kernel `host_read_proxies_declared_in_inventory_and_forward_lock_free` test on the first run; standalone retries passed 28/29 and the clean workspace rerun passed with zero failures. Canonical `udtk build -j 3` completed `build OK` -> `build to install to start to verify OK` with `[]` errors (8m 16s). Live installed build in `C:\Program Files\UniDTK`: `udtk doctor -ping` **3 ms**, `udtk doctor --host` **6 ms** (`attached + ready`, scale 1.5), `udtk logs --level ERROR` **`[]`**, `udtk logs --source frontend --limit 30` **`[]`**, `udtk doc --check` **`book: ok`**. Idle live memory: `unidtk` **13.5 MB** Private Commit / **36.5 MB** WS, `unidtk-desktop` **53.8 MB** / **68.5 MB**; with the Telegram panel and a chat loaded, `unidtk` **18.0 MB** / **40.1 MB**, `unidtk-desktop` **74.6 MB** / **92.1 MB**. Visual audit with `udtk shot`: `unidtk_177_desk.png`, `unidtk_177_telegram_open.png` (chat list opened from the dock), `unidtk_177_telegram_chat.png` (chat pane opened from a chat row), `unidtk_177_telegram_chat_menu.png`, `unidtk_177_telegram_accounts.png` (account popover opened after dismissing the menu), `unidtk_177_telegram_tab.png` (filter tab switched to Personal); live logs stayed `[]` after the interactions.
+
+## Session 178 - 2026-12-25 (2ccc1b0) - Promote Rune desk to main and retire rune-transition worktree
+
+### 178.1 Context and symptoms
+
+After session 177 finished feature parity and local morphs across all seven shipped native Rune modules, the user ordered the cutover: bootstrap the Rune version as the canonical `main` branch and retire the temporary `UniDTK-rune` worktree. Previously `main` (`2c4ed04`) still held the retired WebView2/Tauri tree while all active development ran on `rune-transition` (`c00097d`) in a separate worktree carrying duplicate Cargo `target/` caches (~39.8 GB combined).
+
+### 178.2 Root cause
+
+Two practical hazards blocked a naive branch flip: (1) the old `main` checkout carried 17 uncommitted hardening edits from 2026-11-11 (IPC request size cap and pre-spawn inflight guard, constant-time WS token comparison, zip-slip bounds, Telegram secret redaction, VPN TLS verification flag, CLI `.env` scoping) not present on `rune-transition`; and (2) required gitignored build runtimes (`opt/onnxruntime/onnxruntime.dll`, `opt/singbox/unidtk-xray-core.exe`, `opt/singbox/wintun.dll`, and the custom minimal `opt/singbox/sing-box.exe`) lived only inside the `UniDTK-rune` worktree while the main checkout still held obsolete `opt/libmpv/` and `toolchain/dist/`.
+
+### 178.3 Architecture decision
+
+Preserved the 17 uncommitted pre-Rune hardening edits cleanly on a local-only branch `archive/main-hardening-wip` (`bb9bb0a`) without polluting `main`. Copied and SHA-256-verified the required native runtime binaries from `UniDTK-rune/opt/` into the canonical checkout, fast-forwarded `main` to `rune-transition` (`2c4ed04..c00097d`, +124 commits, zero history rewrite), removed the `UniDTK-rune` worktree and `rune-transition` branch (local and remote), and cleaned stale caches and local scratch directories (`r[repo.flat-root]`, freeing ~38.8 GB before the fresh rebuild). Archived the completed Rune migration plan from `docs/dev/plan-rune-host.md` to `docs/history/plan-rune-host.md` (`r[docs.one-place]`), updated all code and book links, removed retired Tauri/WebView2/CDP/`libmpv` instructions from `AGENTS.md` and `README.md`, and verified a clean from-scratch release build and install through the single canonical command (`r[install.one-build-command]`, `r[install.program-files-read-only]`).
+
+### 178.4 Changed files
+
+[plan-rune-host](history/plan-rune-host.md) (moved from `docs/dev/plan-rune-host.md`), [SUMMARY](SUMMARY.md), [history index](history/README.md), [status](status.md), [AGENTS](../AGENTS.md), [README](../README.md), [install reference](reference/install.md), [IPC reference](reference/ipc.md), [shell reference](reference/shell.md), [Rune migration audit](dev/rune-migration-audit.md), [doctor guide](udtk/ch11-doctor-the-diagnostic-loop.md), [Rune upstream notes](../core/rune/UPSTREAM.md), [desktop lib](../core/desktop/lib.rs), [desktop protocol](../core/desktop/protocol.rs), and [this journal](sessions.md).
+
+### 178.5 Verification and metrics
+
+Clean from-scratch `udtk build -j 3` from the single `main` checkout completed `Finished release profile in 14m 45s` -> `build OK` -> `build to install to start to verify OK` with `[]` errors (15m 27s total). Full checkout `udtk doctor` passed (`ALL CHECKS PASSED`, exit 0); `udtk doc --check` passed (`book: ok`). Workspace tests (`cargo test --release --workspace --no-fail-fast -j 1 -- --test-threads=1`) passed **750 passed, 0 failed, 6 ignored** (36m 48s cold test compile + run). Live installed build in `C:\Program Files\UniDTK` (verified both immediately after install and after a full OS reboot): `udtk doctor -ping` **2–3 ms** (post-reboot **6 ms**), `udtk doctor --host` **6 ms** (`attached + ready`, scale 1.5), `udtk logs --level ERROR` **`[]`**, `udtk logs --source frontend --limit 30` **`[]`**. Idle live memory after install: `unidtk` **13.6 MB** Private Commit / **36.7 MB** WS, `unidtk-desktop` **54.3 MB** / **68.5 MB**. Visual sanity audit via `udtk shot`: `unidtk_178_main_cutover.png` (1920×1080 `wgpu-readback` — Nothing Classic clock, micrographics, folders, MP3 card, Telegram dock with unread badges, Glyph Bar, menu button all crisp and intact).
