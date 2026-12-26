@@ -28,6 +28,12 @@ pub struct Snapshot {
     pub cpu_frame_ms: VecDeque<f64>,
     pub last_frame: Option<Instant>,
     pub region: Vec<[i32; 4]>,
+    /// Scale (`rt.input_scale()`) and viewport (`rt.window_viewport()`) the committed
+    /// `widget_rects` were laid out and rendered at. `publish_region` uses `render_scale` rather
+    /// than a live HWND DPI query so `SetWindowRgn` can never clip a frame rendered at an older
+    /// scale (`r[shell.window-region]`).
+    pub render_scale: f32,
+    pub render_viewport: (f32, f32),
     /// Each `widget:` and `hit:` element's rect, with how far its shadows reach past it.
     pub widget_rects: Vec<([f32; 4], [f32; 4])>,
     /// How many times the window region was set (`SetWindowRgn`), and the gaps between drawn
@@ -114,6 +120,12 @@ impl Inspector {
             && !self.stopping.load(Ordering::Acquire)
             && snapshot.committed > 0
             && !snapshot.region.is_empty())
+    }
+
+    /// Coordinate scale matching the committed element tree and window region (`r[shell.window-region]`).
+    pub(crate) fn effective_scale(&self, hwnd: isize) -> f64 {
+        let render_scale = self.snapshot.lock().ok().map_or(0.0, |s| s.render_scale);
+        crate::host::region_scale(render_scale, crate::desktop_host::window_scale(hwnd))
     }
 
     /// A tool read the tree in the last ten seconds: the host keeps it current on every commit.
@@ -396,7 +408,7 @@ impl Inspector {
             }
             "hit" => {
                 let [x, y] = coordinates(args)?;
-                let scale = crate::desktop_host::window_scale(hwnd);
+                let scale = self.effective_scale(hwnd);
                 Ok(crate::desktop_host::takes_point(hwnd, (x * scale).round() as i32, (y * scale).round() as i32))
             }
             "click" => self.click(hwnd, args),
@@ -425,7 +437,7 @@ impl Inspector {
             } else {
                 // The marker lies inside the menu button; refuse a measurement if that
                 // particular point is covered, even when some other part of the desk is seen.
-                let scale = crate::desktop_host::window_scale(hwnd);
+                let scale = state.inspector.effective_scale(hwnd);
                 let hit = crate::desktop_host::takes_point(hwnd, ((state.canvas.0 - 31.0) as f64 * scale).round() as i32, (23.0 * scale).round() as i32);
                 if hit["in_region"] != true || hit["on_screen_is_host"] != true {
                     Err("the probe marker is covered; show the desktop first or pass --force".to_string())
@@ -481,7 +493,7 @@ impl Inspector {
         let _input = self.input.try_lock().map_err(|_| "another input operation is in progress")?;
         let (point, from, forced) = self.input_point(hwnd, args)?;
         let delta = [args["dx"].as_f64().ok_or("drag needs dx")?, args["dy"].as_f64().ok_or("drag needs dy")?];
-        let scale = crate::desktop_host::window_scale(hwnd);
+        let scale = self.effective_scale(hwnd);
         let to = (from.0 + (delta[0] * scale).round() as i32, from.1 + (delta[1] * scale).round() as i32);
         let before = self.input_count.load(Ordering::Acquire);
         let before_tree = self.tree_seq.load(Ordering::Acquire);
@@ -508,7 +520,7 @@ impl Inspector {
                  rect[1].as_f64().ok_or("invalid target rect")? + rect[3].as_f64().ok_or("invalid target rect")? / 2.0]
             } else { coordinates(args)? }
         };
-        let scale = crate::desktop_host::window_scale(hwnd);
+        let scale = self.effective_scale(hwnd);
         let (x, y) = ((point[0] * scale).round() as i32, (point[1] * scale).round() as i32);
         let hit = crate::desktop_host::takes_point(hwnd, x, y);
         if hit["in_region"] != true { return Err("point is outside the host's interactive region".into()); }
@@ -531,6 +543,7 @@ impl Inspector {
             "since_last_frame_ms": snapshot.last_frame.map(|at| at.elapsed().as_millis() as u64),
             "encode_ms": quantiles(snapshot.encode_ms), "update_ms": quantiles(snapshot.update_ms),
             "frame_gap_ms": quantiles(snapshot.frame_gaps_ms), "region_sets": snapshot.region_sets,
+            "render_scale": (snapshot.render_scale > 0.0).then_some(snapshot.render_scale),
             "region": snapshot.region, "region_set_ms": quantiles(snapshot.region_set_ms), "region_ms": quantiles(snapshot.region_ms),
             "cpu_frame_ms": quantiles(snapshot.cpu_frame_ms),
             "surface": stats.map(|s| json!({

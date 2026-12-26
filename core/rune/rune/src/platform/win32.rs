@@ -49,6 +49,19 @@ pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     Some(h.hwnd.get() as HWND)
 }
 
+/// Live scale factor from Win32 `GetDpiForWindow`. Unlike `winit::Window::scale_factor()`,
+/// this stays accurate for `WS_CHILD` windows, which Windows never sends `WM_DPICHANGED` to.
+pub(crate) fn live_scale(window: &winit::window::Window) -> f32 {
+    if let Some(hwnd) = hwnd(window) {
+        // SAFETY: `GetDpiForWindow` tolerates any live HWND owned by this process and returns 0 on failure.
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        if dpi > 0 {
+            return dpi as f32 / 96.0;
+        }
+    }
+    window.scale_factor() as f32
+}
+
 /// Drops the paint the system still owes `window`, which the loop just painted itself.
 pub(crate) fn drop_paint(window: &winit::window::Window) {
     use windows_sys::Win32::Graphics::Gdi::{RDW_NOINTERNALPAINT, RedrawWindow};

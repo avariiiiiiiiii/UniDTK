@@ -176,7 +176,7 @@ pub fn section<S: MenuHost>(state: &S, look: &Look) -> El {
             };
             icons = icons.child(
                 col().key(format!("hit:folder-icon:{key}")).label(label).size(36.0, 36.0).radius(10.0).items_center().justify_center()
-                    .border(1.0, if key == chosen { look.accent } else { look.elev.alpha(0.14) })
+                    .border(1.0, if key == chosen { look.accent_ink } else { look.elev.alpha(0.14) })
                     .fill(if key == chosen { look.elev.alpha(0.14) } else { Color::TRANSPARENT })
                     .child(icon)
                     .on_press_tx(move |state: &mut S, _tx: &mut Tx| state.menu().new_folder_icon = key),

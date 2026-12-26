@@ -95,11 +95,11 @@ impl Widget for Clock {
             let (dash, right_h) = Dash::of(v);
             let to = dash.face_frame();
             let at = v.fly(Placement { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, Placement { x: to.x, y: to.y, w: to.w, h: to.h });
-            let (cal_now, cal_theme, cal_ink, cal_w) = (v.now, v.theme, v.ink, dash.right);
+            let (cal_now, cal_theme, cal_ink, cal_accent, cal_w) = (v.now, v.theme, v.ink, v.accent_ink(), dash.right);
             let calendar = rune::memo(
                 format!("clock-cal:{}", v.id),
                 (cal_now.year, cal_now.month, cal_now.day, v.theme_rev, cal_ink, cal_w.to_bits()),
-                || dashboard::calendar(cal_now, cal_theme, cal_ink, cal_w).0,
+                || dashboard::calendar(cal_now, cal_theme, cal_ink, cal_accent, cal_w).0,
             );
             // The calendar and the badge sit in the box; the clip reveals them.
             out = out.child(

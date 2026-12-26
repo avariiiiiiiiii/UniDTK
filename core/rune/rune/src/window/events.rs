@@ -180,6 +180,9 @@ impl<S: 'static> Host<S> {
                 self.inject_focus_lost();
                 self.shell(event_loop);
             }
+            WakeEvent::SyncViewport(_) => {
+                self.sync_viewport(event_loop);
+            }
             WakeEvent::Capture(_, reply) => {
                 let res = self.capture_offscreen();
                 if res.is_ok() {
@@ -235,6 +238,34 @@ impl<S: 'static> Host<S> {
         self.rt.blur_on_focus_lost();
         self.rt.physical_observation(crate::PhysicalInput::Modifiers(crate::Mods::default()));
         self.request_input_step();
+    }
+
+    fn sync_viewport(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(l), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return };
+        let size = l.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = live_window_scale(&l.window);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let resized = l.resize_surface(gpu, size);
+        let viewport = (size.width as f32 / scale, size.height as f32 / scale);
+        let origin_moved = sync_screen_origin(&mut self.rt, &l.window);
+        let changed = resized
+            || (viewport.0 - self.rt.window_viewport().0).abs() > 0.01
+            || (viewport.1 - self.rt.window_viewport().1).abs() > 0.01
+            || (scale - self.rt.window_scale()).abs() > 1e-4;
+        if changed {
+            self.rt.set_viewport(viewport, scale);
+            sync_chrome(&mut self.rt, l, self.chrome, self.titlebar);
+        }
+        if changed || origin_moved {
+            self.rt.invalidate();
+            self.request_input_step();
+            self.shell(event_loop);
+        }
     }
 
     fn capture_offscreen(&mut self) -> Result<super::handle::PendingCapture, String> {
@@ -426,7 +457,7 @@ impl<S: 'static> Host<S> {
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         let (Some(l), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return };
         let rt = &mut self.rt;
-        let scale = l.window.scale_factor() as f32;
+        let scale = live_window_scale(&l.window);
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         // A finger presses through `WindowEvent::Touch`; the mouse events a system makes up
         // from it (Windows promotes touches) would press a second time.

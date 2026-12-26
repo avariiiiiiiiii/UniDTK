@@ -524,6 +524,41 @@ fn a_wheel_line_from_the_kernel_parses() {
 }
 
 #[test]
+fn display_changed_line_from_the_kernel_parses() {
+    use crate::supervisor::{read_control_stream, ControlSink, StartHandshake};
+
+    #[derive(Default)]
+    struct DisplayEvents(usize);
+
+    impl ControlSink for DisplayEvents {
+        fn on_start(&mut self, _: StartHandshake) {}
+        fn on_taskbar_created(&mut self) {}
+        fn on_show(&mut self) {}
+        fn on_stop(&mut self, _: &str) {}
+        fn on_display_changed(&mut self) {
+            self.0 += 1;
+        }
+    }
+
+    let input = concat!(r#"{"cmd":"display_changed"}"#, "\n");
+    let mut sink = DisplayEvents::default();
+    read_control_stream(std::io::Cursor::new(input), &mut sink).unwrap();
+    assert_eq!(sink.0, 1);
+}
+
+#[test]
+fn region_scale_prefers_committed_render_scale_over_diverged_window_dpi() {
+    // Regression guard: if Windows DPI moved to 1.5x while the last committed Rune frame
+    // was rendered at 1.0x, SetWindowRgn must stay in 1.0x space instead of clipping widgets.
+    assert_eq!(crate::host::region_scale(1.0, 1.5), 1.0);
+    assert_eq!(crate::host::region_scale(1.5, 1.0), 1.5);
+    // Before the first commit (render_scale == 0.0), fall back to live window_scale.
+    assert_eq!(crate::host::region_scale(0.0, 1.5), 1.5);
+    assert_eq!(crate::host::region_scale(f32::NAN, 1.25), 1.25);
+    assert_eq!(crate::host::region_scale(0.0, 0.0), 1.0);
+}
+
+#[test]
 fn desktop_discovery_budget_and_progman_fallback_gate() {
     assert_eq!(crate::host::DISCOVERY_ATTEMPTS, 120);
     assert_eq!(crate::host::DISCOVERY_INTERVAL, std::time::Duration::from_millis(250));

@@ -496,7 +496,7 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
                             el().w(((w - 24.0).max(0.0) * progress).max(0.0))
                                 .h(4.0)
                                 .radius(2.0)
-                                .fill(v.theme.accent),
+                                .fill(v.accent_ink()),
                         ),
                 )
                 .child(

@@ -7,7 +7,7 @@ use std::time::Instant;
 use rune::el::{col, el, row, spacer, text, El};
 use rune::{Color, Family, Key, TextEdit, TextStyle, Tx};
 use unidtk_shell::surface::{Clip, Pose as MorphPose};
-use unidtk_shell::theme::Theme;
+use unidtk_shell::theme::{contrast_ratio, readable_on, Theme};
 use unidtk_shell::widget::{Placement, View};
 
 use crate::model::{
@@ -96,12 +96,13 @@ pub(crate) fn strip(v: &View<'_>, model: &Rc<RefCell<Model>>) -> El {
         shown += 1;
     }
     if shown == 0 {
+        let accent = v.accent_ink();
         bar = bar.child(
             el().size(avatar, avatar)
                 .radius(avatar / 2.0)
                 .items_center()
                 .justify_center()
-                .fill(v.theme.accent.alpha(0.22))
+                .fill(accent.alpha(0.22))
                 .child(text("TG").font(TextStyle::new(15.0, 700.0).family(family(v.theme))).color(v.ink))
                 .on_press_tx(v.on::<Telegram>(|_t, act| act.open())),
         );
@@ -431,6 +432,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         .py(6.0)
         .gap(3.0)
         .flex_wrap();
+    let accent = v.accent_ink();
     for (title, tab, unread) in model.ordered_tabs() {
         let active = model.active_tab == tab;
         let tab_key = match tab {
@@ -449,14 +451,14 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                 .py(3.0)
                 .radius(7.0)
                 .max_w(140.0)
-                .fill(if active { v.theme.accent.alpha(0.22) } else { ink.alpha(0.05) })
-                .hover_fill(if active { v.theme.accent.alpha(0.28) } else { ink.alpha(0.10) })
+                .fill(if active { accent.alpha(0.20) } else { ink.alpha(0.05) })
+                .hover_fill(if active { accent.alpha(0.26) } else { ink.alpha(0.10) })
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .on_drawn_layout_tx(track_layout(v, tab_key.clone()))
                 .child(
                     text(label)
                         .font(TextStyle::new(10.5, if active { 600.0 } else { 500.0 }).family(body))
-                        .color(if active { v.theme.accent } else { ink.alpha(0.74) })
+                        .color(if active { accent } else { ink.alpha(0.74) })
                         .single_line()
                         .truncate(),
                 )
@@ -596,13 +598,14 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
         chat.preview.clone()
     };
 
+    let accent = v.accent_ink();
     let mut av = el().size(40.0, 40.0).child(avatar_el(v, chat, 40.0, false, saved));
     if !saved && chat.kind == "private" && chat.status.as_deref() == Some("online") {
         av = av.child(
             el().absolute(29.0, 29.0)
                 .size(10.0, 10.0)
                 .radius(5.0)
-                .fill(v.theme.accent)
+                .fill(accent)
                 .border(1.5, v.theme.surface)
                 .border_layout(),
         );
@@ -663,8 +666,8 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
         );
     }
 
-    let bg = if selected { v.theme.accent.alpha(0.15) } else { Color::TRANSPARENT };
-    let hover = if selected { v.theme.accent.alpha(0.19) } else { ink.alpha(0.06) };
+    let bg = if selected { accent.alpha(0.15) } else { Color::TRANSPARENT };
+    let hover = if selected { accent.alpha(0.19) } else { ink.alpha(0.06) };
     el().w_full().h(58.0).px(5.0).py(1.5).child(
         row()
             .key(format!("telegram-chat:{}", chat.id))
@@ -770,7 +773,7 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
                 .fill(v.theme.surface.alpha(0.95))
                 .border(1.0, ink.alpha(0.18))
                 .border_layout()
-                .hover_fill(v.theme.accent.alpha(0.22))
+                .hover_fill(v.accent_ink().alpha(0.22))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .label("К последним сообщениям")
                 .child(text("↓").font(TextStyle::new(15.0, 600.0).family(body)).color(ink))
@@ -858,7 +861,7 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
             meta = meta.child(
                 text(subtitle)
                     .font(TextStyle::new(11.0, if accent_sub { 500.0 } else { 400.0 }).family(body))
-                    .color(if accent_sub { v.theme.accent } else { ink.alpha(0.56) })
+                    .color(if accent_sub { v.accent_ink() } else { ink.alpha(0.56) })
                     .single_line()
                     .truncate(),
             );
@@ -985,10 +988,10 @@ fn empty_thread(v: &View<'_>, body: Family, ink: Color) -> El {
             el().px(14.0)
                 .py(7.0)
                 .radius(9.0)
-                .fill(v.theme.accent.alpha(0.16))
-                .hover_fill(v.theme.accent.alpha(0.24))
+                .fill(v.accent_ink().alpha(0.16))
+                .hover_fill(v.accent_ink().alpha(0.24))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-                .child(text("★ Открыть Избранное").font(TextStyle::new(12.0, 500.0).family(body)).color(v.theme.accent).single_line())
+                .child(text("★ Открыть Избранное").font(TextStyle::new(12.0, 500.0).family(body)).color(v.accent_ink()).single_line())
                 .on_press_tx(v.on::<Telegram>(|t, act| t.open_saved_messages(act))),
         )
 }
@@ -1058,7 +1061,7 @@ fn topic_row(v: &View<'_>, topic: &ForumTopic, body: Family, ink: Color) -> El {
         .items_center()
         .hover_fill(ink.alpha(0.07))
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-        .child(text(glyph).font(TextStyle::new(15.0, 600.0).family(body)).color(v.theme.accent))
+        .child(text(glyph).font(TextStyle::new(15.0, 600.0).family(body)).color(v.accent_ink()))
         .child(
             col().grow(1.0).min_w(0.0).gap(1.0)
                 .child(text(topic.name.clone()).font(TextStyle::new(13.0, 600.0).family(body)).color(ink).single_line().truncate())
@@ -1140,7 +1143,7 @@ fn pin_bar(v: &View<'_>, pinned: &Message, body: Family) -> El {
     } else { model::flatten_line_breaks(&pinned.text) };
     let id = pinned.id.clone();
     text(format!("Закреплено · {preview}")).key("telegram-pin-bar")
-        .font(TextStyle::new(11.0, 500.0).family(body)).color(v.theme.accent)
+        .font(TextStyle::new(11.0, 500.0).family(body)).color(v.accent_ink())
         .single_line().truncate().label("Перейти к закреплённому сообщению")
         .on_press_tx(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)))
 }
@@ -1272,11 +1275,12 @@ fn thread_view(
                     scope.row(row, item.row_key(), msg.id.clone(), unread_id(msg, last_read))
                 } else { row };
                 if group.iter().any(|msg| first.as_deref() == Some(&msg.id)) {
+                    let accent = view.accent_ink();
                     col().w_full().instant_changes()
                         .child(el().key("telegram-first-unread").w_full().py(4.0).items_center()
-                            .justify_center().fill(view.theme.accent.alpha(0.10))
+                            .justify_center().fill(accent.alpha(0.10))
                             .child(text("Непрочитанные сообщения").font(TextStyle::new(11.0, 600.0)
-                                .family(body)).color(view.theme.accent)))
+                                .family(body)).color(accent)))
                         .child(row)
                 } else { row }
             },
@@ -1316,8 +1320,9 @@ fn album_row(v: &View<'_>, messages: &[Message], can_export: bool,
     revealed: &std::collections::HashSet<String>, scope: &crate::reads::ReadScope,
     last_read: Option<u64>, is_read: bool, body: Family, ink: Color) -> El {
     let outgoing = messages.first().is_some_and(|m| m.outgoing);
+    let accent = v.accent_ink();
     let mut grid = col().max_w(348.0).padding(4.0).radius(12.0).gap(3.0)
-        .fill(if outgoing { v.theme.accent.alpha(0.16) } else { ink.alpha(0.07) });
+        .fill(if outgoing { accent.alpha(0.16) } else { ink.alpha(0.07) });
     let mut line = row().gap(3.0);
     for (idx, msg) in messages.iter().enumerate() {
         let tile = media_tile(v, msg, 166.0, body, ink);
@@ -1401,10 +1406,11 @@ fn message_row(
     body: Family,
     ink: Color,
 ) -> El {
+    let accent = v.accent_ink();
     let base_fill = if highlighted {
-        v.theme.accent.alpha(0.28)
+        accent.alpha(0.24)
     } else if message.outgoing {
-        v.theme.accent.alpha(0.16)
+        accent.alpha(0.14)
     } else {
         ink.alpha(0.075)
     };
@@ -1416,7 +1422,7 @@ fn message_row(
         .gap(4.0)
         .fill(base_fill);
     if highlighted {
-        bubble = bubble.border(1.0, v.theme.accent.alpha(0.75)).border_layout();
+        bubble = bubble.border(1.0, accent.alpha(0.75)).border_layout();
     }
 
     if show_sender && !message.outgoing && !message.from.is_empty() {
@@ -1427,7 +1433,7 @@ fn message_row(
         bubble = bubble.child(
             text(sender_line)
                 .font(TextStyle::new(11.0, 600.0).family(body))
-                .color(v.theme.accent)
+                .color(accent)
                 .single_line()
                 .truncate(),
         );
@@ -1437,7 +1443,7 @@ fn message_row(
         bubble = bubble.child(
             text(format!("↪ Переслано от {fwd}"))
                 .font(TextStyle::new(10.5, 500.0).family(body))
-                .color(v.theme.accent.alpha(0.85))
+                .color(accent.alpha(0.85))
                 .single_line()
                 .truncate(),
         );
@@ -1457,10 +1463,10 @@ fn message_row(
                 .radius(4.0)
                 .gap(1.0)
                 .fill(ink.alpha(0.05))
-                .border_sides([0.0, 0.0, 0.0, 2.0], v.theme.accent.alpha(0.75))
+                .border_sides([0.0, 0.0, 0.0, 2.0], accent.alpha(0.75))
                 .hover_fill(ink.alpha(0.10))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-                .child(text(sender.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(v.theme.accent).single_line().truncate())
+                .child(text(sender.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(accent).single_line().truncate())
                 .child(text(quote.to_string()).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.68)).single_line().truncate())
                 .on_press_tx(v.on::<Telegram>(move |t, act| t.jump_to_message(jump_id.clone(), act))),
         );
@@ -1514,12 +1520,13 @@ fn message_row(
 }
 
 fn message_text(v: &View<'_>, message: &Message, reveal_spoilers: bool, can_export: bool, body: Family, ink: Color) -> El {
+        let accent = v.accent_ink();
         let mut bubble = col().max_w(366.0).gap(4.0);
         let formatted = rich::format(
             &message.text,
             message.entities.as_deref(),
             ink,
-            v.theme.accent,
+            accent,
             TextStyle::new(13.0, 400.0).family(body),
             reveal_spoilers,
         );
@@ -1545,7 +1552,7 @@ fn message_text(v: &View<'_>, message: &Message, reveal_spoilers: bool, can_expo
             bubble = bubble.child(
                 text("Показать спойлер")
                     .font(TextStyle::new(10.5, 500.0).family(body))
-                    .color(v.theme.accent.alpha(0.85))
+                    .color(accent.alpha(0.85))
                     .single_line()
                     .on_press_tx(v.on::<Telegram>(move |t, act| {
                         let mut m = t.model.borrow_mut();
@@ -1644,8 +1651,8 @@ fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: 
                 .radius(if kind == "video_note" || kind == "voice" { 17.0 } else { 9.0 })
                 .items_center()
                 .justify_center()
-                .fill(v.theme.accent.alpha(0.22))
-                .child(text(badge_glyph).font(TextStyle::new(if badge_glyph == "GIF" { 10.0 } else { 14.0 }, 700.0).family(body)).color(v.theme.accent)),
+                .fill(v.accent_ink().alpha(0.20))
+                .child(text(badge_glyph).font(TextStyle::new(if badge_glyph == "GIF" { 10.0 } else { 14.0 }, 700.0).family(body)).color(v.accent_ink())),
         )
         .child(
             col().grow(1.0).min_w(0.0).gap(1.0)
@@ -1704,7 +1711,7 @@ fn message_footer(v: &View<'_>, msg: &Message, is_read: bool, body: Family, ink:
         let (tick, color) = match msg.sending_state.as_deref() {
             Some("pending") => ("◷", ink.alpha(0.5)),
             Some("failed") => ("!", v.theme.status_error),
-            _ if is_read => ("✓✓", v.theme.accent),
+            _ if is_read => ("✓✓", v.accent_ink()),
             _ => ("✓", ink.alpha(0.58)),
         };
         foot = foot.child(text(tick).font(TextStyle::new(10.0, 600.0).family(body)).color(color).single_line());
@@ -1724,15 +1731,16 @@ fn reaction_chip(v: &View<'_>, message_id: &str, reaction: &Reaction, body: Fami
     if let Some(img) = image {
         chip = chip.child(el().size(15.0, 15.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fit));
     }
+    let accent = v.accent_ink();
     chip.py(2.0)
         .radius(8.0)
-        .fill(if reaction.chosen { v.theme.accent.alpha(0.24) } else { ink.alpha(0.08) })
-        .hover_fill(if reaction.chosen { v.theme.accent.alpha(0.32) } else { ink.alpha(0.14) })
+        .fill(if reaction.chosen { accent.alpha(0.20) } else { ink.alpha(0.08) })
+        .hover_fill(if reaction.chosen { accent.alpha(0.28) } else { ink.alpha(0.14) })
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(
             text(label)
                 .font(TextStyle::new(10.5, 500.0).family(body))
-                .color(if reaction.chosen { v.theme.accent } else { ink.alpha(0.78) })
+                .color(if reaction.chosen { accent } else { ink.alpha(0.78) })
                 .single_line(),
         )
         .on_press_tx(v.on::<Telegram>(move |t, act| t.toggle_reaction(mid.clone(), item.clone(), act)))
@@ -1919,6 +1927,7 @@ fn composer_chip(
     on_clear: impl Fn(&mut unidtk_shell::Host, &mut Tx) + 'static,
 ) -> El {
     let flat = model::flatten_line_breaks(value);
+    let accent = v.accent_ink();
     row()
         .w_full()
         .gap(6.0)
@@ -1926,11 +1935,11 @@ fn composer_chip(
         .px(8.0)
         .py(4.0)
         .radius(8.0)
-        .fill(v.theme.accent.alpha(0.10))
-        .border_sides([0.0, 0.0, 0.0, 2.0], v.theme.accent)
+        .fill(accent.alpha(0.10))
+        .border_sides([0.0, 0.0, 0.0, 2.0], accent)
         .child(
             col().grow(1.0).min_w(0.0).gap(1.0)
-                .child(text(label.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(v.theme.accent).single_line())
+                .child(text(label.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(accent).single_line())
                 .child(text(flat).font(TextStyle::new(11.0, 400.0).family(body)).color(ink.alpha(0.72)).single_line().truncate()),
         )
         .child(text("×").font(TextStyle::new(14.0, 500.0).family(body)).color(ink.alpha(0.6)))
@@ -1938,6 +1947,7 @@ fn composer_chip(
 }
 
 fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
+    let pop_accent = v.theme.accent_ink_on(v.theme.surface);
     let mut box_el = col()
         .key("telegram-accounts-popover")
         .instant_changes()
@@ -1955,7 +1965,7 @@ fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPos
         let sub = acc.username.as_deref().map(|u| format!("@{u}")).or_else(|| acc.phone.clone()).unwrap_or_default();
         box_el = box_el.child(
             row().w_full().h(40.0).px(8.0).gap(8.0).radius(8.0).items_center()
-                .fill(if active { v.theme.accent.alpha(0.14) } else { Color::TRANSPARENT })
+                .fill(if active { pop_accent.alpha(0.14) } else { Color::TRANSPARENT })
                 .hover_fill(ink.alpha(0.09))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(
@@ -1963,7 +1973,7 @@ fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPos
                         .child(text(acc.name.clone()).font(TextStyle::new(12.5, 600.0).family(body)).color(ink).single_line().truncate())
                         .child(text(sub).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.55)).single_line().truncate()),
                 )
-                .child(text(if active { "✓" } else { "" }).font(TextStyle::new(12.0, 700.0).family(body)).color(v.theme.accent))
+                .child(text(if active { "✓" } else { "" }).font(TextStyle::new(12.0, 700.0).family(body)).color(pop_accent))
                 .on_press_tx(v.on::<Telegram>(move |t, act| {
                     if !active {
                         t.switch_account(id.clone(), act);
@@ -1976,7 +1986,7 @@ fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPos
     let mut add = menu_item(
         v,
         "+ Добавить аккаунт",
-        v.theme.accent,
+        pop_accent,
         ink,
         v.on::<Telegram>(|t, act| t.add_account(act)),
     );
@@ -2057,6 +2067,7 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame:
     let all_delete = rights.may(id, "can_be_deleted_for_all_users");
     let retry = message.outgoing && message.can_retry && message.sending_state.as_deref() == Some("failed");
     let checking = rights.checking;
+    let pop_accent = v.theme.accent_ink_on(v.theme.surface);
     let menu_frame = frame;
     let mut reactions = row().gap(4.0).px(4.0).py(4.0);
     for emoji in QUICK_REACTIONS {
@@ -2065,7 +2076,7 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame:
         let em = emoji.to_string();
         reactions = reactions.child(
             el().size(30.0, 30.0).radius(8.0).items_center().justify_center()
-                .fill(if chosen { v.theme.accent.alpha(0.22) } else { Color::TRANSPARENT })
+                .fill(if chosen { pop_accent.alpha(0.20) } else { Color::TRANSPARENT })
                 .hover_fill(ink.alpha(0.11)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text(emoji).font(TextStyle::new(15.5, 400.0).family(body)))
                 .on_press_tx(v.on::<Telegram>(move |t, act| t.react_emoji(id_c.clone(), em.clone(), chosen, act))),
@@ -2088,7 +2099,7 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame:
         .child(rule_h(ink));
     if retry {
         let id = id.to_owned();
-        menu = menu.child(menu_item(v, "Повторить отправку", v.theme.accent, ink,
+        menu = menu.child(menu_item(v, "Повторить отправку", pop_accent, ink,
             v.on::<Telegram>(move |t, act| t.retry_failed(id.clone(), act))).key("telegram-message-retry"));
     }
     if reply {
@@ -2238,6 +2249,13 @@ fn confirm_dialog(v: &View<'_>, confirm: &ConfirmAction, frame: Placement, pose:
         ),
     };
     let action_color = if matches!(confirm, ConfirmAction::Forward { .. }) { v.theme.accent } else { v.theme.status_error };
+    let action_fg = readable_on(action_color, v.theme.on_accent);
+    let mut confirm_btn = action_pill(ok_label, action_color, action_fg, body, v.on::<Telegram>(|t, act| {
+        t.execute_confirm(act);
+    }));
+    if contrast_ratio(v.theme.surface, action_color) < 1.35 {
+        confirm_btn = confirm_btn.border(1.0, ink.alpha(0.18)).border_layout();
+    }
     let card = col().instant_changes().w(frame.w).h(frame.h).padding(14.0).gap(10.0).radius(12.0)
         .fill(v.theme.surface.alpha(0.99))
         .border(1.0, ink.alpha(0.16)).border_layout()
@@ -2246,9 +2264,7 @@ fn confirm_dialog(v: &View<'_>, confirm: &ConfirmAction, frame: Placement, pose:
         .child(
             row().w_full().gap(8.0).justify_end()
                 .child(action_pill("Отмена", ink.alpha(0.09), ink, body, v.on::<Telegram>(|t, act| t.dismiss_confirm(act))))
-                .child(action_pill(ok_label, action_color, v.theme.on_accent, body, v.on::<Telegram>(|t, act| {
-                    t.execute_confirm(act);
-                }))),
+                .child(confirm_btn),
         );
     v.swallow(
         el().key("telegram-confirm").absolute(0.0, 0.0)
@@ -2419,13 +2435,14 @@ fn settings_view(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, i
         .child(labeled_input(v, "API Hash", &widget.cfg_api_hash, |t| &mut t.cfg_api_hash, api_hash_hint, body, ink))
         .child(labeled_input(v, "Путь к tdjson.dll", &widget.cfg_tdjson, |t| &mut t.cfg_tdjson, "авто", body, ink));
 
+    let accent = v.accent_ink();
     let mut proxy_row = row().gap(5.0).flex_wrap();
     for kind in ProxyKind::ALL {
         let active = model.proxy_kind == kind;
         proxy_row = proxy_row.child(action_pill(
             kind.label(),
-            if active { v.theme.accent.alpha(0.24) } else { ink.alpha(0.07) },
-            if active { v.theme.accent } else { ink.alpha(0.8) },
+            if active { accent.alpha(0.20) } else { ink.alpha(0.07) },
+            if active { accent } else { ink.alpha(0.8) },
             body,
             v.on::<Telegram>(move |t, act| {
                 t.model.borrow_mut().proxy_kind = kind;
@@ -2446,9 +2463,13 @@ fn settings_view(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, i
         );
     }
 
+    let mut save_btn = action_pill("Сохранить", v.theme.accent, v.theme.on_accent, body, v.on::<Telegram>(|t, act| t.save_settings(act)));
+    if contrast_ratio(v.theme.surface_wash(v.tint), v.theme.accent) < 1.35 {
+        save_btn = save_btn.border(1.0, ink.alpha(0.18)).border_layout();
+    }
     pane = pane.child(
         row().gap(8.0).flex_wrap()
-            .child(action_pill("Сохранить", v.theme.accent, v.theme.on_accent, body, v.on::<Telegram>(|t, act| t.save_settings(act))))
+            .child(save_btn)
             .child(action_pill("Перезапустить клиент", ink.alpha(0.09), ink, body, v.on::<Telegram>(|t, act| t.restart_client(act))))
             .child(action_pill("Выйти из аккаунта", v.theme.status_error.alpha(0.16), v.theme.status_error, body, v.on::<Telegram>(|t, act| {
                 let confirm = ConfirmAction::Logout;
@@ -2573,19 +2594,20 @@ fn icon_btn(
     on_press: impl Fn(&mut unidtk_shell::Host, &mut Tx) + 'static,
 ) -> El {
     let wide = glyph.chars().count() > 1;
+    let accent = v.accent_ink();
     let mut b = el()
         .h(28.0)
         .radius(8.0)
         .items_center()
         .justify_center()
         .label(label.to_string())
-        .fill(if active { v.theme.accent.alpha(0.20) } else { Color::TRANSPARENT })
-        .hover_fill(if active { v.theme.accent.alpha(0.26) } else { v.ink.alpha(0.10) })
+        .fill(if active { accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .hover_fill(if active { accent.alpha(0.24) } else { v.ink.alpha(0.10) })
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(
             text(glyph.to_string())
                 .font(TextStyle::new(if wide { 11.0 } else { 15.0 }, 500.0).family(family(v.theme)))
-                .color(if active { v.theme.accent } else { v.ink.alpha(0.84) })
+                .color(if active { accent } else { v.ink.alpha(0.84) })
                 .single_line(),
         )
         .on_press_tx(on_press);

@@ -139,9 +139,9 @@ pub struct Host {
     /// Synthetic widget fixture: no live poll loop runs, so local morphs settle at once.
     pub(crate) fixture_mode: bool,
     /// The blurred wallpaper a flat card wears under its glass (`wallpaper.rs`), what it was
-    /// made from, and whether a worker is making it.
+    /// made from (source, blur, primary display size, scale), and whether a worker is making it.
     pub(crate) backdrop: Pixels,
-    pub(crate) backdrop_for: Option<(crate::wallpaper::Source, u32)>,
+    pub(crate) backdrop_for: Option<(crate::wallpaper::Source, u32, (i32, i32), u32)>,
     backdrop_making: bool,
 }
 
@@ -696,13 +696,13 @@ impl Host {
             return;
         }
         let source = crate::wallpaper::current();
-        let key = (source.clone(), theme.blur.to_bits());
+        let (w, h) = crate::desktop_host::primary_size();
+        let key = (source.clone(), theme.blur.to_bits(), (w, h), self.scale.to_bits());
         if self.backdrop_for.as_ref() == Some(&key) {
             return;
         }
         let Some(ui) = self.ui.get().cloned() else { return };
         self.backdrop_making = true;
-        let (w, h) = crate::desktop_host::primary_size();
         let sigma = theme.blur * self.scale;
         let _ = std::thread::Builder::new().name("wallpaper-blur".into()).spawn(move || {
             let made = crate::wallpaper::make(&source, (w.max(1) as u32, h.max(1) as u32), sigma);
@@ -1337,6 +1337,119 @@ impl Host {
         }
     }
 
+    /// Updates logical canvas and DPI scale in place without resetting mounted widgets or their
+    /// state (`r[desk.relayout-not-reset]`). Returns true when canvas or scale actually changed.
+    pub(crate) fn apply_display_metrics(&mut self, physical_size: (i32, i32), scale: f32, tx: &mut Tx) -> bool {
+        if physical_size.0 <= 0 || physical_size.1 <= 0 || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let canvas = (physical_size.0 as f32 / scale, physical_size.1 as f32 / scale);
+        let canvas_changed = (canvas.0 - self.canvas.0).abs() > 0.01
+            || (canvas.1 - self.canvas.1).abs() > 0.01;
+        let scale_changed = (scale - self.scale).abs() > 1e-4;
+        if !canvas_changed && !scale_changed {
+            return false;
+        }
+        self.canvas = canvas;
+        self.scale = scale;
+        if scale_changed {
+            self.grain_made_for = None;
+            self.svgs.borrow_mut().clear();
+        }
+        self.resync_open_surfaces();
+        self.refresh_grain();
+        self.refresh_backdrop();
+        tx.instant();
+        true
+    }
+
+    /// Realigns open or folding surfaces and the side menu to the updated canvas without dropping
+    /// live widgets or their state (`r[desk.relayout-not-reset]`, `r[motion.widget-integrity]`).
+    fn resync_open_surfaces(&mut self) {
+        let updates: Vec<(usize, Placement, Placement)> = self
+            .morphs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, morph)| {
+                if !morph.is_overlay() {
+                    let (tile, frame) = self.tile_and_frame(&morph.id)?;
+                    return Some((idx, frame, tile));
+                }
+                let size = (morph.frame.w, morph.frame.h);
+                if let Some(tile) = self.tile_for(&morph.id) {
+                    let frame = Self::overlay_frame(tile, size, self.canvas);
+                    Some((idx, frame, tile))
+                } else if self.is_overlay_only(&morph.id) {
+                    let frame = Self::canvas_overlay_frame(size, self.canvas);
+                    let origin = Placement {
+                        x: frame.x + frame.w * 0.2,
+                        y: frame.y + frame.h * 0.2,
+                        w: (frame.w * 0.6).max(64.0),
+                        h: (frame.h * 0.6).max(64.0),
+                    };
+                    Some((idx, frame, origin))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (idx, frame, tile) in updates {
+            if let Some(morph) = self.morphs.get_mut(idx) {
+                morph.sync_frame(frame, tile);
+            }
+        }
+        if let Some(panel) = self.menu.panel_morph.as_mut() {
+            let (frame, opener) = crate::menu::panel_geometry(self.canvas);
+            panel.sync_frame(frame, opener);
+        }
+    }
+
+    /// Syncs the attached desktop child HWND, logical canvas, DPI scale, and Rune swapchain
+    /// viewport to the current primary display (`r[desk.relayout-not-reset]`, `r[shell.window-region]`).
+    pub(crate) fn sync_display_geometry(&mut self, tx: &mut Tx) -> bool {
+        let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
+        if hwnd == 0 || !crate::desktop_host::window_is_attached(hwnd) {
+            return false;
+        }
+        let ((phys_w, phys_h), bounds_changed) = match crate::desktop_host::sync_window_bounds(hwnd) {
+            Ok(res) => res,
+            Err(err) => {
+                crate::desktop_host::note(&format!("display sync bounds skipped: {err}"));
+                return false;
+            }
+        };
+        let win_scale = crate::desktop_host::window_scale(hwnd) as f32;
+        let scale = if win_scale.is_finite() && win_scale > 0.0 {
+            win_scale
+        } else {
+            crate::desktop_host::primary_scale() as f32
+        };
+        let metrics_changed = self.apply_display_metrics((phys_w, phys_h), scale, tx);
+        let render_mismatch = self
+            .inspector
+            .snapshot
+            .lock()
+            .ok()
+            .is_some_and(|s| {
+                (s.render_scale > 0.0 && (s.render_scale - scale).abs() > 1e-4)
+                    || (s.render_viewport.0 > 0.0
+                        && ((s.render_viewport.0 - self.canvas.0).abs() > 0.5
+                            || (s.render_viewport.1 - self.canvas.1).abs() > 0.5))
+            });
+        if bounds_changed || metrics_changed || render_mismatch {
+            crate::desktop_host::note(&format!(
+                "display sync: phys={phys_w}x{phys_h} canvas={:.1}x{:.1} scale={:.3} (bounds={bounds_changed} metrics={metrics_changed} render_mismatch={render_mismatch})",
+                self.canvas.0, self.canvas.1, self.scale
+            ));
+            if let Some(window) = self.inspector.window.lock().ok().and_then(|g| g.clone()) {
+                window.sync_viewport();
+                window.recheck_occlusion();
+            }
+            return true;
+        }
+        false
+    }
+
     /// The window went off screen or came back (`App::on_visibility`). Off screen, no widget
     /// is woken for its timers and `audio-bands` is unsubscribed; back, the schedule runs at
     /// once so each catches up.
@@ -1347,6 +1460,7 @@ impl Host {
             outbox.set_subscription("audio-bands", shown && !self.probe_forced);
         }
         if shown {
+            self.sync_display_geometry(tx);
             tx.wake_at(tx.clock());
         } else if !self.probe_forced {
             // An unforced probe must never keep a covered desk awake. It is not resumed automatically.
@@ -1920,7 +2034,7 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     let theme = state.theme();
     // `.menu-container :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }`,
     // for every control the host draws, instead of Rune's 3 px system ring.
-    cx.focus_ring(2.0, 2.0, theme.accent);
+    cx.focus_ring(2.0, 2.0, theme.panel_accent_ink());
     let look = Look::panel(&theme);
     let arranging = state.arrange.is_some();
     // Every child of the desk is keyed: Rune knows an unkeyed one by its place, and a child
@@ -2087,7 +2201,7 @@ fn arrange_bar(state: &Host, theme: &Theme) -> Option<El> {
             let key = *key;
             let on = session.folder_icon == key;
             col().key(format!("hit:arrange-icon:{key}")).label(*label).size(32.0, 32.0).radius(9.0).items_center().justify_center()
-                .border(1.0, if on { look.accent } else { look.elev.alpha(0.12) })
+                .border(1.0, if on { look.accent_ink } else { look.elev.alpha(0.12) })
                 .hover(look.elev.alpha(0.08))
                 .child(svg_icon(state, crate::menu_desk::folder_icon(key), 18.0, look.fg.alpha(if on { 1.0 } else { 0.7 })))
                 .on_press_tx(move |state: &mut Host, _tx: &mut Tx| {
@@ -2877,6 +2991,8 @@ mod redraw_tests {
                 colour: [0, 0, 0],
             },
             8.0f32.to_bits(),
+            (1920, 1080),
+            1.5f32.to_bits(),
         ));
         assert!(host.theme().blur <= 0.0);
         host.refresh_backdrop();
@@ -2968,5 +3084,107 @@ mod redraw_tests {
         let down = rune::KeyEvent { key: rune::Key::Down, mods: Default::default() };
         assert!(on_key(&mut host, &down, &mut tx));
         assert_eq!(keys.lock().unwrap().as_slice(), &[rune::Key::Down]);
+    }
+
+    #[test]
+    fn apply_display_metrics_relayouts_without_resetting_widgets_or_state() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        struct CountingWidget {
+            counter: Arc<AtomicUsize>,
+        }
+        impl Widget for CountingWidget {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> {
+                Some(el().size(80.0, 80.0))
+            }
+            fn surface(&self, _: &crate::widget::View<'_>) -> Option<crate::widget::Surface> {
+                Some(crate::widget::Surface { size: SurfaceSize::Box(320.0, 240.0), nest: None })
+            }
+        }
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        static TEST_TY: WidgetType = WidgetType {
+            id: "clock",
+            events: &[],
+            make: |_: &Init<'_>| {
+                let c = Arc::new(AtomicUsize::new(COUNTER.fetch_add(1, Ordering::Relaxed) + 1));
+                Box::new(CountingWidget { counter: c })
+            },
+            settings: None,
+            overlay_only: false,
+        };
+        static TYPES: &[&WidgetType] = &[&TEST_TY];
+
+        let layout = Layout::from_event(&json!({
+            "rev": 1,
+            "config": {
+                "theme": { "id": "sea-glass", "schemaVersion": 5 },
+                "positions": {
+                    "clock": { "anchor": "tr", "ax": 100.0, "ay": 0.0, "w": 200.0, "h": 180.0, "x": 0.0, "y": 0.0 }
+                }
+            }
+        })).unwrap();
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(layout),
+            (1024.0, 768.0),
+            1.0,
+            Default::default(),
+            TYPES,
+        );
+        let _ = host.sync_widgets();
+        let gen_before = host.widgets.get("clock").unwrap().gen;
+        let counter_before = host.widget::<CountingWidget>("clock").unwrap().counter.load(Ordering::Relaxed);
+        let mut tx = Tx::default();
+        crate::menu::toggle(&mut host, &mut tx);
+        let desk_before = host.desk().unwrap();
+        let tile_before = host.card_tiles(&desk_before)[0];
+        // On 1024-wide canvas (desk_area width = 968, left = 28): tr ax=100, w=200 => x = 28 + 968 - 100 - 200 = 696
+        assert!((tile_before.x - 696.0).abs() < 0.5, "unexpected 1024 tile_before: {tile_before:?}");
+
+        // Reject degenerate dimensions / scales without corrupting state.
+        assert!(!host.apply_display_metrics((0, 0), 1.5, &mut tx));
+        assert!(!host.apply_display_metrics((1920, 1080), 0.0, &mut tx));
+        assert!(!host.apply_display_metrics((1920, 1080), f32::NAN, &mut tx));
+        assert_eq!(host.canvas, (1024.0, 768.0));
+        assert_eq!(host.scale, 1.0);
+
+        // Transition from 1024x768 @ 1.0 to 1920x1080 @ 1.5 -> logical canvas 1280x720.
+        assert!(host.apply_display_metrics((1920, 1080), 1.5, &mut tx));
+        assert_eq!(host.canvas, (1280.0, 720.0));
+        assert_eq!(host.scale, 1.5);
+        // Repeating the same metrics is a strict no-op.
+        assert!(!host.apply_display_metrics((1920, 1080), 1.5, &mut tx));
+
+        // r[desk.relayout-not-reset]: widget identity and state survive intact, while corner-anchored placement updates.
+        assert_eq!(host.widgets.get("clock").unwrap().gen, gen_before);
+        assert_eq!(host.widget::<CountingWidget>("clock").unwrap().counter.load(Ordering::Relaxed), counter_before);
+        let desk_after = host.desk().unwrap();
+        let tile_after = host.card_tiles(&desk_after)[0];
+        // On 1280-wide canvas (desk_area width = 1224, left = 28): tr ax=100, w=200 => x = 28 + 1224 - 100 - 200 = 952
+        assert!((tile_after.x - 952.0).abs() < 0.5, "unexpected 1280 tile_after: {tile_after:?}");
+        // Open side menu realigns to the new right edge of 1280x720.
+        let panel = host.menu.panel_morph.as_ref().unwrap();
+        let (expected_frame, expected_opener) = crate::menu::panel_geometry((1280.0, 720.0));
+        assert_eq!(panel.frame, expected_frame);
+        assert_eq!(panel.tile, expected_opener);
+    }
+
+    #[test]
+    fn apply_display_metrics_handles_dpi_only_change_with_same_physical_size() {
+        static EMPTY_TYPES: &[&WidgetType] = &[];
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::from_event(&json!({ "rev": 1, "config": { "theme": { "id": "sea-glass", "schemaVersion": 5 } } })).unwrap()),
+            (1920.0, 1080.0),
+            1.0,
+            Default::default(),
+            EMPTY_TYPES,
+        );
+        let grain_before = host.grain_made_for;
+        let mut tx = Tx::default();
+        assert!(host.apply_display_metrics((1920, 1080), 1.5, &mut tx));
+        assert_eq!(host.canvas, (1280.0, 720.0));
+        assert_eq!(host.scale, 1.5);
+        assert_ne!(host.grain_made_for, grain_before, "grain texture must regenerate when DPI scale changes");
     }
 }

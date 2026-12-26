@@ -435,9 +435,66 @@ pub fn system_scale() -> f64 {
     if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
 }
 
+/// Live effective DPI scale of the primary monitor (`GetDpiForMonitor`), falling back to
+/// [`system_scale`]. Unlike `GetDpiForSystem` alone, this reflects per-monitor scaling changes
+/// applied without signing out.
+pub fn primary_scale() -> f64 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            return f64::from(dpi_x) / 96.0;
+        }
+    }
+    system_scale()
+}
+
 pub fn window_scale(hwnd: isize) -> f64 {
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(hwnd as _)) };
-    if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 }
+    if dpi == 0 { primary_scale() } else { dpi as f64 / 96.0 }
+}
+
+/// Keeps an attached desktop child aligned with the primary display's current physical bounds
+/// without disturbing z-order (`r[desk.relayout-not-reset]`). Returns `((w, h), changed)`.
+pub fn sync_window_bounds(hwnd: isize) -> Result<((i32, i32), bool), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, SWP_NOZORDER};
+    if hwnd == 0 || !window_is_attached(hwnd) {
+        return Err("desktop child is not attached".into());
+    }
+    let window = HWND(hwnd as _);
+    unsafe {
+        let parent = GetParent(window).map_err(|e| format!("GetParent: {e}"))?;
+        let mut host_rect = RECT::default();
+        GetWindowRect(parent, &mut host_rect).map_err(|e| format!("desktop rectangle: {e}"))?;
+        let primary = primary_rect();
+        let target_x = primary.left - host_rect.left;
+        let target_y = primary.top - host_rect.top;
+        let target_w = primary.right - primary.left;
+        let target_h = primary.bottom - primary.top;
+        if target_w <= 0 || target_h <= 0 {
+            return Err(format!("invalid primary display size {target_w}x{target_h}"));
+        }
+        let mut current = RECT::default();
+        let same = GetWindowRect(window, &mut current).is_ok()
+            && current.left == primary.left
+            && current.top == primary.top
+            && (current.right - current.left) == target_w
+            && (current.bottom - current.top) == target_h;
+        if !same {
+            SetWindowPos(
+                window,
+                HWND::default(),
+                target_x,
+                target_y,
+                target_w,
+                target_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .map_err(|e| format!("SetWindowPos: {e}"))?;
+        }
+        Ok(((target_w, target_h), !same))
+    }
 }
 
 /// HWND values can survive in our snapshot after Explorer destroys its children,

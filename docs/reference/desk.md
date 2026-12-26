@@ -52,7 +52,7 @@ Without an explicit binding, `legacyPositionField` may name an older per-instanc
 
 r[theme.contrast]
 
-A theme declares `onAccentRgb`, the color of text on the accent. `readableOn(surfaceHex, preferredRgb)` keeps it while the contrast is at least 4.5:1 (WCAG AA) and otherwise picks the better of white and near-black, so a user's accent can never make text unreadable.
+A theme declares `onAccentRgb`, the color of text on the accent. `Theme::normalize` applies `readable_on(accent, on_accent)` (`>= 4.5:1` WCAG AA, else the higher-contrast of white and near-black `#101014`) so solid accent buttons, badges, and avatars stay readable for any user-chosen accent. Foreground accent text, icons, borders, and tinted pills painted directly over a card or panel surface use `Theme::accent_ink_on(surface)` (`View::accent_ink()` / `Look::accent_ink`), which keeps the accent exact when contrast is at least `4.5:1`, shifts OKLCH lightness preserving hue when needed, and falls back to readable surface ink for near-achromatic low-contrast accents.
 
 r[theme.per-theme-colors]
 

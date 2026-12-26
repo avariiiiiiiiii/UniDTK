@@ -86,6 +86,19 @@ pub(crate) mod titlebar;
 pub use event_loop::run;
 pub(crate) use event_loop::run_windows;
 
+/// Live OS scale factor for `window`: queries Win32 `GetDpiForWindow` on Windows so
+/// reparented `WS_CHILD` windows stay accurate even without `WM_DPICHANGED`.
+pub(super) fn live_window_scale(window: &winit::window::Window) -> f32 {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::win32::live_scale(window)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.scale_factor() as f32
+    }
+}
+
 pub(crate) enum WakeEvent {
     DisplayTick(usize),
     App(usize), Live(usize), Window(usize, WindowRequest), Focus(usize),
@@ -117,6 +130,8 @@ pub(crate) enum WakeEvent {
     InjectKey(usize, handle::InjectedKey),
     /// Lossless focus loss release for forwarded keys.
     InjectFocusLost(usize),
+    /// Re-reads physical size and live OS DPI scale for the window (`WindowHandle::sync_viewport`).
+    SyncViewport(usize),
     /// Offscreen RGBA capture request answered asynchronously off the UI thread.
     Capture(usize, std::sync::mpsc::SyncSender<Result<handle::PendingCapture, String>>),
     /// The GPU allocator's report of the window's device (`WindowHandle::gpu_memory`).
@@ -328,7 +343,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
                 | WakeEvent::Position(i, _) | WakeEvent::Level(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
                 | WakeEvent::A11y(i) | WakeEvent::Covered(i, _) | WakeEvent::IgnoreCover(i, _) | WakeEvent::InjectKey(i, _)
-                | WakeEvent::InjectFocusLost(i) | WakeEvent::Capture(i, _) | WakeEvent::GpuMemory(i, _) => *i,
+                | WakeEvent::InjectFocusLost(i) | WakeEvent::SyncViewport(i) | WakeEvent::Capture(i, _) | WakeEvent::GpuMemory(i, _) => *i,
             WakeEvent::Reopen => {
                 self.reopen(event_loop);
                 self.cleanup(event_loop);

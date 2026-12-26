@@ -230,6 +230,13 @@ impl WindowHandle {
         self.send(WakeEvent::InjectFocusLost);
     }
 
+    /// Re-reads the native window's current physical size and live OS DPI scale on the UI thread,
+    /// resizing the GPU swapchain and runtime viewport when either changed (for example after a
+    /// display mode or DPI change on a `WS_CHILD` desktop window).
+    pub fn sync_viewport(&self) {
+        self.send(WakeEvent::SyncViewport);
+    }
+
     /// Renders this window into an isolated offscreen target (even while desktop-covered) and returns
     /// straight-alpha RGBA8 `(width, height, pixels)`. GPU polling and pixel conversion run off the UI thread.
     pub fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {

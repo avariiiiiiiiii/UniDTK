@@ -307,6 +307,12 @@ impl<'a> View<'a> {
         View { frame, ..*self }
     }
 
+    /// The theme's accent adapted in OKLCH to stay >= 4.5:1 (WCAG AA) over this widget's own
+    /// card surface (`r[theme.contrast]`), for foreground accent text, icons and tinted pills.
+    pub fn accent_ink(&self) -> Color {
+        self.theme.accent_ink_on(self.theme.surface_wash(self.tint))
+    }
+
     /// A rectangle between `tile` (closed) and `surface` (open) at the morph's progress: a
     /// part that flies from the tile into the surface (`r[motion.shared-flight]`).
     pub fn fly(&self, tile: Placement, surface: Placement) -> Placement {

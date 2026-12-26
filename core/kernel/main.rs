@@ -389,6 +389,7 @@ pub fn trigger_display_change() {
         if DISPLAY_CHANGE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
             return;
         }
+        host_supervisor::notify_display_changed();
         unidtk_api::emit("display-changed", serde_json::Value::Null);
     });
 }

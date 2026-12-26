@@ -331,10 +331,15 @@ impl Morph {
         }
     }
 
-    /// Keeps a popup morph's target and origin aligned if the canvas or trigger moved.
+    /// Keeps a popup or overlay morph's target and origin aligned if the canvas or trigger moved.
     pub fn sync_frame(&mut self, frame: Placement, tile: Placement) {
         self.frame = frame;
         self.tile = tile;
+        if let Some(overlay) = &mut self.overlay {
+            overlay.resize.from = frame;
+            overlay.resize.to = frame;
+            overlay.resize.duration = 0.0;
+        }
     }
 
     /// An independent popup from a tile-local zone translated to canvas coordinates.
@@ -769,5 +774,19 @@ mod tests {
         let list = place(0.0, 150.0, 256.0, 470.0);
         let projected = project_origin(tab, list);
         assert_eq!(projected, place(12.0, 150.0, 70.0, 26.0));
+    }
+
+    #[test]
+    fn sync_frame_updates_overlay_resize_target() {
+        let now = Instant::now();
+        let old_frame = place(32.0, 74.0, 960.0, 620.0);
+        let old_origin = place(224.0, 198.0, 576.0, 372.0);
+        let mut morph = Morph::open_overlay("explorer", &motion(), old_frame, old_origin, 16.0, 24.0, now);
+        let new_frame = place(160.0, 50.0, 960.0, 620.0);
+        let new_origin = place(352.0, 174.0, 576.0, 372.0);
+        morph.sync_frame(new_frame, new_origin);
+        assert_eq!(morph.frame, new_frame);
+        assert_eq!(morph.tile, new_origin);
+        assert_eq!(morph.frame_at(now), new_frame);
     }
 }

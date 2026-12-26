@@ -234,6 +234,10 @@ impl Theme {
         if theme.is_light_surface() && theme.bg_elevated == Color::WHITE {
             theme.bg_elevated = theme.fg;
         }
+        // r[theme.contrast]: `on_accent` must keep at least 4.5:1 against `accent`
+        // (or fall back to the better of white and near-black) so any user-chosen
+        // accent keeps solid buttons, badges and avatars readable in every widget.
+        theme.on_accent = readable_on(theme.accent, theme.on_accent);
         if let Some(sizes) = record.get("sizes").and_then(Value::as_object) {
             for (id, size) in sizes {
                 let side = |key: &str| size.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n.clamp(8.0, 2000.0).round() as f32);
@@ -445,6 +449,50 @@ impl Theme {
         }
     }
 
+    /// Accent color adapted for foreground text, icons and tinted active pills over `surface`
+    /// (`r[theme.contrast]`): kept exact when already >= 4.5:1 against `surface`; otherwise
+    /// shifted in OKLCH lightness away from `surface` (preserving hue) until WCAG AA 4.5:1 is
+    /// reached, falling back to readable surface ink for near-achromatic accents (e.g. a white
+    /// accent on a light Sea Glass pastel card).
+    pub fn accent_ink_on(&self, surface: Color) -> Color {
+        if contrast_ratio(surface, self.accent) >= 4.5 {
+            return self.accent;
+        }
+        let (surf_l, _, _) = oklch_of(surface);
+        let (acc_l, acc_c, acc_h) = oklch_of(self.accent);
+        let light_surface = surf_l >= 0.55;
+        if acc_c < 0.025 {
+            return readable_on(surface, ink_for(surface, self.ink_depth));
+        }
+        let target = 4.6_f32;
+        let (mut lo, mut hi) = if light_surface {
+            (0.08_f32, acc_l.min(0.68))
+        } else {
+            (acc_l.max(0.50), 0.96_f32)
+        };
+        let extreme = oklch_in_gamut(if light_surface { lo } else { hi }, acc_c, acc_h, 1.0);
+        if contrast_ratio(surface, extreme) < target {
+            return readable_on(surface, ink_for(surface, self.ink_depth));
+        }
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            let cand = oklch_in_gamut(mid, acc_c, acc_h, 1.0);
+            if contrast_ratio(surface, cand) >= target {
+                if light_surface { lo = mid; } else { hi = mid; }
+            } else if light_surface {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        oklch_in_gamut(if light_surface { lo } else { hi }, acc_c, acc_h, 1.0)
+    }
+
+    /// Accent color adapted to stay >= 4.5:1 on the shell panel / Explorer surface.
+    pub fn panel_accent_ink(&self) -> Color {
+        self.accent_ink_on(self.panel_surface_color())
+    }
+
     /// `resolvePresetSize`: the theme's default size of a widget type.
     pub fn size_of(&self, widget: &str) -> Option<(f32, f32)> {
         self.sizes.get(widget).copied()
@@ -482,6 +530,26 @@ impl Theme {
     pub fn motion(&self) -> crate::motion::Motion {
         crate::motion::Motion::new(crate::motion::Profile::parse(self.motion_profile), self.motion_scale)
     }
+}
+
+/// WCAG 2.1 contrast ratio of two linear-sRGB colors (`contrastRatio`).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let (hi, lo) = {
+        let (x, y) = (luminance(a), luminance(b));
+        if x > y { (x, y) } else { (y, x) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// `readableOn` (`r[theme.contrast]`): keeps `preferred` over `surface` while contrast is at
+/// least 4.5:1 (WCAG AA), otherwise picks the higher-contrast of white and near-black.
+pub fn readable_on(surface: Color, preferred: Color) -> Color {
+    if contrast_ratio(surface, preferred) >= 4.5 {
+        return preferred;
+    }
+    let dark = rune::color::hex("#101014").unwrap_or(Color::BLACK);
+    if contrast_ratio(surface, Color::WHITE) >= contrast_ratio(surface, dark) { Color::WHITE } else { dark }
 }
 
 /// OKLab of a linear sRGB color: lightness, chroma, hue in radians.
@@ -718,5 +786,77 @@ mod tests {
         let dark = Theme::nothing_classic();
         assert!(!dark.is_light_surface());
         assert_eq!(dark.bg_elevated, Color::WHITE);
+    }
+
+    #[test]
+    fn on_accent_and_accent_ink_preserve_wcag_aa_contrast_across_themes() {
+        // r[theme.contrast]: a light user accent in Sea Glass (`#f2f4f7`) with stored
+        // white `onAccentRgb` must resolve to dark `on_accent` (>= 4.5:1) directly in `Theme::normalize`.
+        let light_sg = Theme::normalize(&json!({
+            "id": "sea-glass",
+            "schemaVersion": 5,
+            "accent": "#f2f4f7",
+            "onAccentRgb": "255, 255, 255",
+        }));
+        assert!(
+            contrast_ratio(light_sg.accent, light_sg.on_accent) >= 4.5,
+            "light accent must get readable dark on_accent, got contrast {}",
+            contrast_ratio(light_sg.accent, light_sg.on_accent)
+        );
+        // Default Sea Glass (`#4a5fc1`) and Nothing Classic (`#d71921`, `#f00006`) keep white on_accent.
+        assert_eq!(Theme::sea_glass().on_accent, Color::WHITE);
+        assert_eq!(Theme::nothing_classic().on_accent, Color::WHITE);
+        let vivid_nc = Theme::normalize(&json!({
+            "id": "nothing-dark",
+            "schemaVersion": 5,
+            "accent": "#f00006",
+            "onAccentRgb": "255, 255, 255",
+        }));
+        assert_eq!(vivid_nc.on_accent, Color::WHITE);
+
+        // Foreground accent ink over light Sea Glass pastel card stays >= 4.5:1 even when accent is white.
+        let beige_card = light_sg.surface_wash(color("#eecb95"));
+        let sg_ink = light_sg.accent_ink_on(beige_card);
+        assert!(
+            contrast_ratio(beige_card, sg_ink) >= 4.5,
+            "white accent on pastel card must adapt to >= 4.5:1, got {}",
+            contrast_ratio(beige_card, sg_ink)
+        );
+
+        // Chromatic pastel accent on light surface keeps its hue while darkening to >= 4.5:1.
+        let pastel_sg = Theme::normalize(&json!({
+            "id": "sea-glass",
+            "schemaVersion": 5,
+            "accent": "#a9c2f5",
+        }));
+        let pastel_ink = pastel_sg.accent_ink_on(beige_card);
+        assert!(contrast_ratio(beige_card, pastel_ink) >= 4.5);
+        let (_, _, h_orig) = oklch_of(pastel_sg.accent);
+        let (_, c_ink, h_ink) = oklch_of(pastel_ink);
+        assert!(c_ink >= 0.04, "chromatic pastel accent should keep chromaticity, got C={c_ink}");
+        assert!((h_orig - h_ink).abs() < 0.25, "hue drifted: {h_orig} vs {h_ink}");
+
+        // Default Sea Glass accent (`#4a5fc1`) stays exact on `#f2f4f7` surface and reaches >= 4.5:1 on tinted panel.
+        let default_sg = Theme::sea_glass();
+        assert_eq!(default_sg.accent_ink_on(default_sg.surface), default_sg.accent);
+        let light_panel = default_sg.panel_surface_color();
+        assert!(contrast_ratio(light_panel, default_sg.accent_ink_on(light_panel)) >= 4.5);
+
+        // Dark accent on dark Nothing Classic card flips to readable light ink.
+        let dark_accent_nc = Theme::normalize(&json!({
+            "id": "nothing-dark",
+            "schemaVersion": 5,
+            "accent": "#101014",
+        }));
+        let dark_card = dark_accent_nc.surface_wash(dark_accent_nc.tint("telegram", "social", "magenta"));
+        assert!(contrast_ratio(dark_card, dark_accent_nc.accent_ink_on(dark_card)) >= 4.5);
+
+        // Nothing Classic red on dark surface stays red and reaches >= 4.5:1.
+        let nc = Theme::nothing_classic();
+        let dark_card = nc.surface_wash(nc.tint("telegram", "social", "magenta"));
+        let nc_ink = nc.accent_ink_on(dark_card);
+        assert!(contrast_ratio(dark_card, nc_ink) >= 4.5);
+        let (_, c_nc, _) = oklch_of(nc_ink);
+        assert!(c_nc >= 0.12, "Nothing Classic accent ink must stay vividly red, got C={c_nc}");
     }
 }

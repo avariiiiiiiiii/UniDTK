@@ -630,7 +630,7 @@ pub fn variant_dropdown_menu<S: MenuHost>(state: &S, theme: &Theme, _canvas: (f3
                     .truncate(),
             );
         if selected {
-            item = item.child(el().size(13.0, 13.0).shape(controls::glyph(&check_glyph, look.accent, 2.2)));
+            item = item.child(el().size(13.0, 13.0).shape(controls::glyph(&check_glyph, look.accent_ink, 2.2)));
         }
         rows = rows.child(item.on_press_tx(move |state: &mut S, tx: &mut Tx| {
             menu::close_variant_menu(state, tx);
@@ -759,7 +759,7 @@ fn theme_card<S: MenuHost>(state: &S, look: &Look, preset: &Value, active: &Valu
             let input_bg = if preview.is_light_surface() { Color::WHITE.alpha(0.85) } else { preview.scrim.alpha(0.55) };
             let edit_id = id.clone();
             el().w_full().px(4.0).py(1.0).radius(6.0)
-                .border(1.0, look.accent).border_layout().fill(input_bg)
+                .border(1.0, look.accent_ink).border_layout().fill(input_bg)
                 .on_press(|_: &mut S| {})
                 .child(
                     controls::text_field(edit, look.font(12.0, 600.0), fg)
@@ -791,7 +791,7 @@ fn theme_card<S: MenuHost>(state: &S, look: &Look, preset: &Value, active: &Valu
         .gap(6.0)
         .radius(14.0)
         .fill(surface)
-        .border(2.0, if checked { look.accent } else { Color::TRANSPARENT })
+        .border(2.0, if checked { look.accent_ink } else { Color::TRANSPARENT })
         .border_layout()
         .child(swatch)
         .child(el().grow(1.0))
@@ -1084,7 +1084,7 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
             if checked {
                 swatch = swatch
                     .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: look.surface, inset: false })
-                    .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 4.0, color: look.accent, inset: false });
+                    .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 4.0, color: look.accent_ink, inset: false });
             }
             accents = accents.child(swatch.on_press_tx(move |state: &mut S, tx: &mut Tx| set_field(state, "accent", json!(hex), tx)));
         }

@@ -39,7 +39,7 @@ pub fn calendar_metrics(time: ClockTime, theme: &Theme) -> (usize, f32, f32) {
 }
 
 /// The dashboard's month: `.dash-calendar` as `renderClockDashboard` fills it.
-pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, f32) {
+pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, accent_ink: Color, width: f32) -> (El, f32) {
     const PAD: f32 = 12.0;
     const GAP: f32 = 4.0;
     const NAMES: [&str; 7] = ["В", "П", "В", "С", "Ч", "П", "С"];
@@ -74,7 +74,7 @@ pub fn calendar(time: ClockTime, theme: &Theme, ink: Color, width: f32) -> (El, 
         rows = rows.child(row().gap(GAP).children(cells.by_ref().take(7)));
     }
     // `toLocaleString('default', { month: 'long' })`, upper-cased as `.cal-header` shows it.
-    let header = text(time.month_name().to_uppercase()).font(style(theme.font_display, 11.2, 400.0)).color(theme.accent).align(Align::Center);
+    let header = text(time.month_name().to_uppercase()).font(style(theme.font_display, 11.2, 400.0)).color(accent_ink).align(Align::Center);
     let out = col()
         .w(width)
         .h(height)

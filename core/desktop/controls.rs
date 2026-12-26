@@ -7,7 +7,8 @@ use rune::el::{col, el, row, text, El};
 use rune::{Color, Family, LineCap, Shape, TextStyle, Tx};
 
 use crate::motion::{Motion, Token, STANDARD};
-use crate::theme::Theme;
+pub use crate::theme::readable_on;
+use crate::theme::{contrast_ratio, Theme};
 
 /// The tokens the menu panel paints with: `--fg-rgb` (panel ink), `--bg-elev-rgb`,
 /// `--bg-surface-rgb`, `--theme-accent`, `--on-accent-rgb` made readable on the accent,
@@ -18,6 +19,8 @@ pub struct Look {
     pub elev: Color,
     pub surface: Color,
     pub accent: Color,
+    /// Accent adapted in OKLCH to stay >= 4.5:1 against `surface` (`r[theme.contrast]`).
+    pub accent_ink: Color,
     pub on_accent: Color,
     pub well: Color,
     pub scrim: Color,
@@ -32,34 +35,16 @@ pub struct Look {
     pub busy: std::rc::Rc<std::collections::HashSet<String>>,
 }
 
-/// WCAG contrast of two colours (`contrastRatio`).
-fn contrast(a: Color, b: Color) -> f32 {
-    let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    let (hi, lo) = {
-        let (x, y) = (luminance(a), luminance(b));
-        if x > y { (x, y) } else { (y, x) }
-    };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-/// `readableOn`: the theme's text colour on a surface while it stays readable (4.5 : 1),
-/// otherwise the better of white and near-black.
-pub fn readable_on(surface: Color, preferred: Color) -> Color {
-    if contrast(surface, preferred) >= 4.5 {
-        return preferred;
-    }
-    let dark = rune::color::hex("#101014").unwrap_or(Color::BLACK);
-    if contrast(surface, Color::WHITE) >= contrast(surface, dark) { Color::WHITE } else { dark }
-}
-
 impl Look {
     pub fn panel(theme: &Theme) -> Look {
         let light = theme.is_light_surface();
+        let surface = theme.panel_surface_color();
         Look {
             fg: theme.panel_ink(),
             elev: theme.bg_elevated,
-            surface: theme.panel_surface_color(),
+            surface,
             accent: theme.accent,
+            accent_ink: theme.accent_ink_on(surface),
             on_accent: readable_on(theme.accent, theme.on_accent),
             well: if light { Color::WHITE } else { theme.scrim },
             scrim: theme.scrim,
@@ -136,7 +121,7 @@ pub fn select_trigger<S: 'static>(
         .justify_between()
         .fill(look.elev.alpha(if open { 0.14 } else { 0.07 }))
         .hover_fill(look.elev.alpha(0.14))
-        .border(1.0, if open { look.accent } else { look.elev.alpha(0.16) })
+        .border(1.0, if open { look.accent_ink } else { look.elev.alpha(0.16) })
         .border_layout()
         .hover_motion(look.hover_anim(), look.hover_anim())
         .child(text(value_label.to_string()).font(look.font(12.5, 500.0)).color(look.fg).single_line().truncate())
@@ -176,9 +161,14 @@ pub fn small_button<S: 'static>(look: &Look, key: String, label: &str, kind: But
 
 fn sized_button<S: 'static>(look: &Look, key: String, label: &str, kind: ButtonKind, (min_h, px, py, size): (f32, f32, f32, f32), on_press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let brighter = |c: Color| Color { r: (c.r * 1.08).min(1.0), g: (c.g * 1.08).min(1.0), b: (c.b * 1.08).min(1.0), a: c.a };
+    let primary_border = if contrast_ratio(look.surface, look.accent) < 1.35 {
+        look.fg.alpha(0.22)
+    } else {
+        look.accent
+    };
     let (fill, border, ink, hover) = match kind {
         ButtonKind::Normal => (look.elev.alpha(0.07), look.elev.alpha(0.16), look.fg, look.elev.alpha(0.14)),
-        ButtonKind::Primary => (look.accent, look.accent, look.on_accent, brighter(look.accent)),
+        ButtonKind::Primary => (look.accent, primary_border, look.on_accent, brighter(look.accent)),
         ButtonKind::Quiet => (look.elev.alpha(0.0), Color::TRANSPARENT, look.fg.alpha(0.78), look.elev.alpha(0.14)),
     };
     // `.menu-btn:disabled { opacity: 0.5 }` while its action runs (`runOnce`).
@@ -220,7 +210,7 @@ pub fn pills<S: 'static>(look: &Look, key: &str, options: &[(&str, &str)], check
         group = group.child(
             row().key(format!("{key}:{value}")).min_h(28.0).px(12.0).py(4.0).radius(999.0)
                 .fill(if on { look.elev.alpha(0.18) } else { Color::TRANSPARENT })
-                .border(1.0, if on { look.accent } else { look.elev.alpha(0.16) }).border_layout()
+                .border(1.0, if on { look.accent_ink } else { look.elev.alpha(0.16) }).border_layout()
                 .items_center()
                 .child(text(label.to_string()).font(look.font(12.0, 400.0)).color(if on { look.fg } else { look.fg.alpha(0.85) }).single_line())
                 .on_press_tx(move |state: &mut S, tx: &mut Tx| choose(state, &value, tx)),
@@ -290,12 +280,12 @@ pub fn slider<S: 'static>(
         true
     };
     el().key(key).w_full().h(20.0).radius(10.0)
-        .focusable(true).focus_ring(2.0, 2.0, look.accent).on_key(keyed)
+        .focusable(true).focus_ring(2.0, 2.0, look.accent_ink).on_key(keyed)
         .child(el().absolute(0.0, 8.0).w_full().h(4.0).radius(2.0).fill(look.fg.alpha(0.18)))
         .child(
             row().absolute(0.0, 0.0).w_full().h(20.0)
-                .child(el().grow(fraction).h(4.0).mt(8.0).radius(2.0).fill(look.accent))
-                .child(el().size(THUMB, THUMB).mt(2.0).radius(THUMB / 2.0).fill(look.accent))
+                .child(el().grow(fraction).h(4.0).mt(8.0).radius(2.0).fill(look.accent_ink))
+                .child(el().size(THUMB, THUMB).mt(2.0).radius(THUMB / 2.0).fill(look.accent_ink))
                 .child(el().grow(1.0 - fraction)),
         )
         .on_drag(move |state: &mut S, drag: &mut rune::el::Drag, tx: &mut Tx| {
@@ -341,7 +331,7 @@ pub fn tabs<S: 'static>(look: &Look, tabs: &[(&str, &str)], selected: &str, choo
         let (keys_choose, ids) = (choose.clone(), ids.clone());
         bar = bar.child(
             col().key(format!("hit:tab:{id}")).grow(1.0).min_h(32.0).radius(9.0)
-                .focusable(true).focus_ring(2.0, 2.0, look.accent)
+                .focusable(true).focus_ring(2.0, 2.0, look.accent_ink)
                 .on_key(move |state: &mut S, event: &rune::KeyEvent, tx: &mut Tx| {
                     let step = match event.key {
                         rune::Key::Left => ids.len() - 1,

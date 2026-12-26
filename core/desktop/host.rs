@@ -68,6 +68,11 @@ fn layout_link(
                     }
                 }
             }),
+            Delivery::DisplayChanged => ui.update_if(|state, tx| {
+                let changed = state.sync_display_geometry(tx);
+                state.refresh_backdrop();
+                changed
+            }),
             // Drawn again only when a widget asked (`r[shell.redraw-on-change]`).
             Delivery::Event { event, payload, snapshot } => ui.update_if(move |state, tx| state.deliver_event(&event, &payload, snapshot, tx)),
         }
@@ -78,7 +83,7 @@ fn layout_link(
         }
     };
     let ask_again = ask.clone();
-    let mut subscriptions = vec!["desk-layout-changed"];
+    let mut subscriptions = vec!["desk-layout-changed", "display-changed"];
     for event in widgets.iter().flat_map(|ty| ty.events.iter()) {
         if !subscriptions.contains(event) {
             subscriptions.push(event);
@@ -101,6 +106,9 @@ fn layout_link(
                 if let Some(layout) = Layout::from_event(&payload) {
                     deliver(Delivery::Layout(layout));
                 }
+            }
+            Inbound::Event { event, .. } if event == "display-changed" => {
+                deliver(Delivery::DisplayChanged);
             }
             Inbound::Event { event, .. } if event == "audio-bands" && !inbound_inspector.window_shown.load(Ordering::Acquire) => {
                 // Visual-only 30 Hz spectrum stream: drop on the WS thread before `update_if`,
@@ -126,6 +134,7 @@ fn layout_link(
 
 enum Delivery {
     Layout(Layout),
+    DisplayChanged,
     Event { event: String, payload: serde_json::Value, snapshot: bool },
 }
 
@@ -154,16 +163,18 @@ fn spawn_attach_worker(
                 Ok(parent) => {
                     let attached_ws = ws_slot.clone();
                     let (done, outcome) = std::sync::mpsc::channel();
-                    ui.update(move |state, _| {
+                    ui.update(move |state, tx| {
                         let result = if state.inspector.stopping.load(Ordering::Acquire) {
                             Err("desktop stopping".into())
                         } else {
                             crate::desktop_host::attach_to(hwnd, parent).map(|()| {
                                 state.inspector.hwnd.store(hwnd, Ordering::Release);
+                                state.sync_display_geometry(tx);
                                 if let Err(error) = publish_region(&state.inspector) {
                                     state.inspector.fail(error);
                                 }
                                 if let Some(w) = state.inspector.window.lock().ok().and_then(|g| g.clone()) {
+                                    w.sync_viewport();
                                     w.recheck_occlusion();
                                 }
                                 sync_registration(&state.inspector, &attached_ws);
@@ -228,7 +239,7 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     let (width, height) = crate::desktop_host::primary_size();
     let state_inspector = inspector.clone();
     let ws_slot: Arc<Mutex<Option<WsClientHandle>>> = Arc::new(Mutex::new(None));
-    let scale = crate::desktop_host::system_scale() as f32;
+    let scale = crate::desktop_host::primary_scale() as f32;
     let canvas = (width as f32 / scale, height as f32 / scale);
     let mut spec = AppSpec::new("UniDTK desktop", (canvas.0, canvas.1), || unreachable!("init is supplied"), view);
     spec.fonts = FONTS;
@@ -341,6 +352,14 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
                 }
             }
 
+            fn on_display_changed(&mut self) {
+                self.ui.update_if(|state, tx| {
+                    let changed = state.sync_display_geometry(tx);
+                    state.refresh_backdrop();
+                    changed
+                });
+            }
+
             fn on_show(&mut self) {
                 let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
                 if hwnd != 0 && !crate::desktop_host::window_is_attached(hwnd) {
@@ -405,7 +424,7 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
                 }
                 let hwnd = self.inspector.hwnd.load(Ordering::Acquire);
                 let scale = if hwnd != 0 {
-                    crate::desktop_host::window_scale(hwnd) as f32
+                    self.inspector.effective_scale(hwnd) as f32
                 } else {
                     let s = crate::scale();
                     if s > 0.0 && s.is_finite() { s } else { 1.0 }
@@ -575,6 +594,20 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     Ok(())
 }
 
+/// Picks the scale used to convert Rune's committed logical rectangles into Win32 client
+/// pixels for `SetWindowRgn` (`r[shell.window-region]`). Always prefers the committed frame's
+/// `render_scale` so the region clip stays locked to the painted swapchain even if live OS DPI
+/// moved ahead before the next viewport sync.
+pub(crate) fn region_scale(render_scale: f32, window_scale: f64) -> f64 {
+    if render_scale.is_finite() && render_scale > 0.0 {
+        f64::from(render_scale)
+    } else if window_scale.is_finite() && window_scale > 0.0 {
+        window_scale
+    } else {
+        1.0
+    }
+}
+
 /// A window region passes clicks across process boundaries; HTTRANSPARENT alone
 /// only walks windows on the same thread. The region also clips what the window shows, so
 /// each rect keeps the reach given with it (its shadow's, `ElementInfo::shadow_extent`).
@@ -625,6 +658,8 @@ fn sync_tree_snapshot(
     }
     let drawn_seq = {
         let mut snapshot = inspector.snapshot.lock().unwrap();
+        snapshot.render_scale = rt.input_scale();
+        snapshot.render_viewport = rt.window_viewport();
         // ElementInfo.parent indexes runtime nodes, not this filtered list.
         // `card:` is first in `HIT_KEYS`: a card's body adds only its shadow's reach.
         snapshot.widget_rects = rt.keyed_regions(&HIT_KEYS).into_iter().map(|(rect, extent, body)| {
@@ -652,12 +687,12 @@ fn sync_tree_snapshot(
 fn publish_region(inspector: &Inspector) -> Result<(), String> {
     let hwnd = inspector.hwnd.load(Ordering::Acquire);
     if hwnd == 0 { return Ok(()); }
-    let (rects, previous) = {
+    let (rects, previous, render_scale) = {
         let snapshot = inspector.snapshot.lock().map_err(|e| e.to_string())?;
-        (snapshot.widget_rects.clone(), snapshot.region.clone())
+        (snapshot.widget_rects.clone(), snapshot.region.clone(), snapshot.render_scale)
     };
     if rects.is_empty() && previous.is_empty() { return Ok(()); }
-    let region = hit_region(&rects, crate::desktop_host::window_scale(hwnd));
+    let region = hit_region(&rects, region_scale(render_scale, crate::desktop_host::window_scale(hwnd)));
     if previous == region { return Ok(()); }
     let started = Instant::now();
     crate::desktop_host::set_hit_region(hwnd, &region)?;

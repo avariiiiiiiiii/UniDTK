@@ -15,6 +15,7 @@ pub enum ControlCommand {
         ws_token: Option<String>,
     },
     TaskbarCreated,
+    DisplayChanged,
     Show,
     Stop,
     InjectKey {
@@ -67,6 +68,7 @@ pub struct StartHandshake {
 pub trait ControlSink {
     fn on_start(&mut self, handshake: StartHandshake);
     fn on_taskbar_created(&mut self);
+    fn on_display_changed(&mut self) {}
     fn on_show(&mut self);
     fn on_stop(&mut self, reason: &str);
     fn on_inject_key(&mut self, _cmd: ControlCommand) {}
@@ -113,6 +115,7 @@ pub fn read_control_stream<R: BufRead, S: ControlSink>(
                         ws_token,
                     }),
                     Ok(ControlCommand::TaskbarCreated) => sink.on_taskbar_created(),
+                    Ok(ControlCommand::DisplayChanged) => sink.on_display_changed(),
                     Ok(ControlCommand::Show) => sink.on_show(),
                     Ok(cmd @ ControlCommand::InjectKey { .. }) => sink.on_inject_key(cmd),
                     Ok(ControlCommand::FocusLost { generation, input_generation }) => sink.on_focus_lost(generation, input_generation),

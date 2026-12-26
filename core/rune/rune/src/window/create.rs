@@ -170,7 +170,7 @@ impl<S: 'static> Host<S> {
         // Metal's PostMultiplied mode only makes CAMetalLayer non-opaque; Core Animation
         // still composites premultiplied pixels. Other backends follow wgpu's straight-alpha contract.
         let alpha = alpha_pass(gpu, self.options.transparent, &config, target_format);
-        let scale = window.scale_factor() as f32;
+        let scale = live_window_scale(&window);
         self.rt.set_system_dark(crate::platform::preferences::window_dark(&window, self.args.theme.as_deref()));
         self.rt.set_viewport((phys.width as f32 / scale, phys.height as f32 / scale), scale);
         if (self.shown || launcher) && !built {
@@ -262,7 +262,7 @@ impl<S: 'static> Host<S> {
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut w.native.pacing { pacing.update_display(&w.window); }
             let size = w.window.inner_size();
-            let scale = w.window.scale_factor() as f32;
+            let scale = live_window_scale(&w.window);
             if size.width > 0 && size.height > 0 {
                 w.resize_surface(gpu, size);
                 self.rt.set_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);

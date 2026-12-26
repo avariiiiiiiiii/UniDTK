@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::el::{col, el, row, text, Align, El};
 use rune::{Color, Family, Key, ScrollSpec, SurfaceFit, TextStyle};
 use unidtk_shell::surface::{Clip, Pose as MorphPose};
-use unidtk_shell::theme::Theme;
+use unidtk_shell::theme::{contrast_ratio, Theme};
 use unidtk_shell::widget::{Placement, View};
 
 use crate::icons;
@@ -155,7 +155,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
                     icons::folder_icon_for(&tab.title, &tab.path)
                 },
                 14.0,
-                if active { theme.accent } else { ink.alpha(0.65) },
+                if active { theme.panel_accent_ink() } else { ink.alpha(0.65) },
             ))
             .child(
                 text(tab.title.clone())
@@ -203,7 +203,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
         .justify_center()
         .hover(theme.status_error.alpha(0.2))
         .focusable(true)
-        .focus_ring(2.0, 2.0, theme.accent)
+        .focus_ring(2.0, 2.0, theme.panel_accent_ink())
         .child(v.svg(icons::CLOSE, 14.0, ink.alpha(0.8)))
         .on_press_tx(v.on::<Explorer>(|e, act| e.close_overlay(act)));
 
@@ -230,6 +230,7 @@ fn tool_btn(
 ) -> El {
     let theme = v.theme;
     let ink = v.ink;
+    let accent = theme.panel_accent_ink();
     let mut btn = col()
         .key(key)
         .label(label)
@@ -237,16 +238,16 @@ fn tool_btn(
         .radius(8.0)
         .items_center()
         .justify_center()
-        .fill(if active { theme.accent.alpha(0.18) } else { Color::TRANSPARENT })
-        .border(1.0, if active { theme.accent.alpha(0.45) } else { Color::TRANSPARENT })
+        .fill(if active { accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(1.0, if active { accent.alpha(0.45) } else { Color::TRANSPARENT })
         .border_layout()
         .opacity(if enabled { 1.0 } else { 0.38 })
-        .child(v.svg(svg, 15.0, if active { theme.accent } else { ink.alpha(0.85) }));
+        .child(v.svg(svg, 15.0, if active { accent } else { ink.alpha(0.85) }));
     if enabled {
         btn = btn
             .hover(theme.bg_elevated.alpha(0.1))
             .focusable(true)
-            .focus_ring(2.0, 2.0, theme.accent)
+            .focus_ring(2.0, 2.0, accent)
             .on_press_tx(v.on::<Explorer>(on_press));
     }
     btn
@@ -296,7 +297,7 @@ fn render_toolbar(widget: &Explorer, v: &View<'_>, m: &Model, w: f32, sep: Color
             .radius(9.0)
             .items_center()
             .fill(theme.bg_elevated.alpha(0.08))
-            .border(1.0, theme.accent.alpha(0.75))
+            .border(1.0, theme.panel_accent_ink().alpha(0.75))
             .border_layout()
             .child(input)
     } else {
@@ -485,6 +486,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
             let active = active_path.eq_ignore_ascii_case(&drive.path);
             let target = drive.path.clone();
             let frac = drive.used_fraction();
+            let accent = theme.panel_accent_ink();
             let mut item = col()
                 .key(format!("hit:exp-drive:{i}"))
                 .w_full()
@@ -492,7 +494,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
                 .py(6.0)
                 .gap(4.0)
                 .radius(8.0)
-                .fill(if active { theme.accent.alpha(0.16) } else { Color::TRANSPARENT })
+                .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
                 .hover(theme.bg_elevated.alpha(0.09))
                 .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
                 .child(
@@ -500,7 +502,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
                         .w_full()
                         .gap(7.0)
                         .items_center()
-                        .child(v.svg(icons::DRIVE, 15.0, if active { theme.accent } else { ink.alpha(0.72) }))
+                        .child(v.svg(icons::DRIVE, 15.0, if active { accent } else { ink.alpha(0.72) }))
                         .child(
                             text(drive.display.clone())
                                 .font(body_style(theme, 11.5, if active { 600.0 } else { 400.0 }))
@@ -512,7 +514,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
                         ),
                 );
             if let Some(used) = frac {
-                let bar_col = if used > 0.9 { theme.status_error } else { theme.accent };
+                let bar_col = if used > 0.9 { theme.status_error } else { accent };
                 item = item.child(
                     el().w_full()
                         .h(3.0)
@@ -551,6 +553,7 @@ fn sidebar_row(
 ) -> El {
     let theme = v.theme;
     let ink = v.ink;
+    let accent = theme.panel_accent_ink();
     row()
         .key(key)
         .w_full()
@@ -560,10 +563,10 @@ fn sidebar_row(
         .gap(8.0)
         .radius(8.0)
         .items_center()
-        .fill(if active { theme.accent.alpha(0.16) } else { Color::TRANSPARENT })
+        .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
         .hover(theme.bg_elevated.alpha(0.09))
         .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
-        .child(v.svg(icon, 15.0, if active { theme.accent } else { ink.alpha(0.72) }))
+        .child(v.svg(icon, 15.0, if active { accent } else { ink.alpha(0.72) }))
         .child(
             text(label)
                 .font(body_style(theme, 11.8, if active { 600.0 } else { 400.0 }))
@@ -839,6 +842,7 @@ fn render_list_row(
     let path_press = item.path.clone();
     let path_ctx = item.path.clone();
 
+    let accent = theme.panel_accent_ink();
     let mut r = row()
         .key(format!("hit:exp-row:{index}"))
         .w(main_w)
@@ -848,13 +852,13 @@ fn render_list_row(
         .gap(12.0)
         .radius(8.0)
         .items_center()
-        .fill(if selected { theme.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .fill(if selected { accent.alpha(0.18) } else { Color::TRANSPARENT })
         .border(
             1.0,
             if focused {
-                theme.accent.alpha(0.55)
+                accent.alpha(0.55)
             } else if selected {
-                theme.accent.alpha(0.28)
+                accent.alpha(0.28)
             } else {
                 Color::TRANSPARENT
             },
@@ -929,6 +933,7 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
     let path_press = item.path.clone();
     let path_ctx = item.path.clone();
 
+    let accent = theme.panel_accent_ink();
     col()
         .key(format!("hit:exp-tile:{index}"))
         .size(cell_w, GRID_ROW_H - 6.0)
@@ -937,13 +942,13 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
         .radius(11.0)
         .items_center()
         .justify_start()
-        .fill(if selected { theme.accent.alpha(0.18) } else { theme.bg_elevated.alpha(0.03) })
+        .fill(if selected { accent.alpha(0.18) } else { theme.bg_elevated.alpha(0.03) })
         .border(
             1.0,
             if focused {
-                theme.accent.alpha(0.6)
+                accent.alpha(0.6)
             } else if selected {
-                theme.accent.alpha(0.32)
+                accent.alpha(0.32)
             } else {
                 theme.bg_elevated.alpha(0.07)
             },
@@ -985,7 +990,7 @@ fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32
     }
     let icon_svg = icons::icon_for_item(item.is_dir, &item.name, &item.path);
     let icon_col = if item.is_dir {
-        theme.accent
+        theme.panel_accent_ink()
     } else if item.is_image() {
         theme.status_info
     } else if item.is_zip() {
@@ -1038,7 +1043,7 @@ fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_
                         .border_layout()
                         .hover(theme.bg_elevated.alpha(0.11))
                         .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
-                        .child(v.svg(icon, 20.0, theme.accent))
+                        .child(v.svg(icon, 20.0, theme.panel_accent_ink()))
                         .child(
                             text(place.name.clone())
                                 .font(body_style(theme, 12.5, 500.0))
@@ -1089,8 +1094,9 @@ fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
     let theme = v.theme;
     let ink = v.ink;
     let target = drive.path.clone();
+    let accent = theme.panel_accent_ink();
     let frac = drive.used_fraction().unwrap_or(0.0);
-    let bar_col = if frac > 0.9 { theme.status_error } else { theme.accent };
+    let bar_col = if frac > 0.9 { theme.status_error } else { accent };
     let cap_text = match (drive.free_space, drive.total_space) {
         (Some(free), Some(total)) => format!("{} свободно из {}", format_bytes(free), format_bytes(total)),
         _ => drive.path.clone(),
@@ -1113,7 +1119,7 @@ fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
                 .w_full()
                 .gap(10.0)
                 .items_center()
-                .child(v.svg(icons::DRIVE, 22.0, theme.accent))
+                .child(v.svg(icons::DRIVE, 22.0, accent))
                 .child(
                     col()
                         .grow(1.0)
@@ -1247,7 +1253,7 @@ fn render_search_row(v: &View<'_>, hit: &SearchHit, index: usize, main_w: f32) -
         .items_center()
         .hover(theme.bg_elevated.alpha(0.09))
         .on_press_tx(v.on::<Explorer>(move |e, act| e.open_search_hit(&open_path, is_dir, act)))
-        .child(v.svg(icons::icon_for_item(hit.is_dir, &hit.name, &hit.path), 18.0, if hit.is_dir { theme.accent } else { ink.alpha(0.76) }))
+        .child(v.svg(icons::icon_for_item(hit.is_dir, &hit.name, &hit.path), 18.0, if hit.is_dir { theme.panel_accent_ink() } else { ink.alpha(0.76) }))
         .child(
             col()
                 .grow(1.0)
@@ -1393,7 +1399,7 @@ fn preview_icon_box(v: &View<'_>, item: &FileItem) -> El {
         .items_center()
         .justify_center()
         .fill(v.theme.bg_elevated.alpha(0.05))
-        .child(v.svg(icons::icon_for_item(item.is_dir, &item.name, &item.path), 42.0, if item.is_dir { v.theme.accent } else { v.ink.alpha(0.75) }))
+        .child(v.svg(icons::icon_for_item(item.is_dir, &item.name, &item.path), 42.0, if item.is_dir { v.theme.panel_accent_ink() } else { v.ink.alpha(0.75) }))
 }
 
 fn hash_box(
@@ -1473,16 +1479,22 @@ fn pill_btn(
 ) -> El {
     let theme = v.theme;
     let ink = v.ink;
+    let accent = theme.panel_accent_ink();
+    let primary_border = if contrast_ratio(theme.panel_surface_color(), theme.accent) < 1.35 {
+        theme.bg_elevated.alpha(0.22)
+    } else {
+        theme.accent
+    };
     el().key(key)
         .px(12.0)
         .py(6.0)
         .radius(8.0)
         .fill(if primary { theme.accent } else { theme.bg_elevated.alpha(0.08) })
-        .border(1.0, if primary { theme.accent } else { theme.bg_elevated.alpha(0.14) })
+        .border(1.0, if primary { primary_border } else { theme.bg_elevated.alpha(0.14) })
         .border_layout()
         .hover(if primary { theme.accent.alpha(0.88) } else { theme.bg_elevated.alpha(0.14) })
         .focusable(true)
-        .focus_ring(2.0, 2.0, theme.accent)
+        .focus_ring(2.0, 2.0, accent)
         .on_press_tx(v.on::<Explorer>(on_press))
         .child(
             text(label.to_string())

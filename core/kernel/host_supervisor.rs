@@ -54,6 +54,7 @@ pub enum ControlMessage {
         ws_token: Option<String>,
     },
     TaskbarCreated,
+    DisplayChanged,
     Show,
     Stop,
     InjectKey {
@@ -764,6 +765,12 @@ pub fn notify_taskbar_created() {
     }
 }
 
+pub fn notify_display_changed() {
+    if let Err(err) = send_control(&ControlMessage::DisplayChanged) {
+        crate::log_line(format!("host_supervisor: DisplayChanged relay skipped: {err}"));
+    }
+}
+
 pub fn stop_host(wait: bool) {
     stop_internal(wait, false);
 }
@@ -991,6 +998,12 @@ mod tests {
     fn a_wheel_is_one_line_the_host_can_read() {
         let line = encode_control(&ControlMessage::Wheel { generation: 2, x: -40, y: 612, delta: -120, touchpad: true }).unwrap();
         assert_eq!(line, r#"{"cmd":"wheel","generation":2,"x":-40,"y":612,"delta":-120,"touchpad":true}"#);
+    }
+
+    #[test]
+    fn display_changed_is_one_line_the_host_can_read() {
+        let line = encode_control(&ControlMessage::DisplayChanged).unwrap();
+        assert_eq!(line, r#"{"cmd":"display_changed"}"#);
     }
 
     #[test]
