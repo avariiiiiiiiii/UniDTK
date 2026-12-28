@@ -7,7 +7,8 @@ publish = false
 description = "Per-frame GPU uploads through reused staging memory, shared by Rune's renderers."
 
 [dependencies]
-wgpu = { version = "30", default-features = false, features = ["std"] }
+rune-core = { workspace = true }
+rune-gpu = { workspace = true }
 
 [lints]
 workspace = true

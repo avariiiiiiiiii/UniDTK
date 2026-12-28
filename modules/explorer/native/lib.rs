@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 use rune::el::El;
 use rune::{Key, KeyEvent, PointerEvent, TextEdit};
 use serde_json::{json, Value};
-use unidtk_shell::widget::{Act, Init, LocalTime, Placement, View, Widget, WidgetType};
+use unidtk_shell::widget::{Act, FilePickRequest, Init, LocalTime, Placement, View, Widget, WidgetType};
 
 use model::{
     join_child, next_free_name, normalize_input_path, parent_path, sort_items, tab_title,
-    unique_copy_name, ContextMenu, CtxAction, DriveInfo, FileItem, Model, PreviewData, SearchHit,
-    SortColumn, Tab, ThumbState, UserPlace, ViewMode, MY_PC,
+    unique_copy_name, ContextMenu, CtxAction, DriveInfo, FileItem, Model, PickerMode, PreviewData,
+    SearchHit, SortColumn, Tab, ThumbState, UserPlace, ViewMode, MY_PC,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -98,9 +98,30 @@ impl Default for Explorer {
 
 impl Explorer {
     fn open_for_path(&mut self, raw_path: &str, act: &mut Act<'_>) {
-        let target = normalize_input_path(raw_path);
-        let size = (1120.0, 680.0);
-        if !self.is_open {
+        self.open_for_path_inner(raw_path, true, (1120.0, 680.0), act);
+    }
+
+    fn open_for_path_inner(
+        &mut self,
+        raw_path: &str,
+        clear_picker: bool,
+        size: (f32, f32),
+        act: &mut Act<'_>,
+    ) {
+        let mut target = normalize_input_path(raw_path);
+        {
+            let mut m = self.model.borrow_mut();
+            if clear_picker && m.picker.take().is_some() {
+                m.bump();
+            }
+            if target != MY_PC && std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                m.pending_reveal_file = Some(target.clone());
+                target = parent_path(&target);
+            } else {
+                m.pending_reveal_file = None;
+            }
+        }
+        if !self.is_open || !clear_picker {
             self.is_open = true;
             act.open_canvas_overlay(size);
         }
@@ -119,7 +140,35 @@ impl Explorer {
         act.redraw();
     }
 
+    pub(crate) fn confirm_picker(&mut self, chosen: Option<String>, act: &mut Act<'_>) {
+        let pick_id = {
+            let mut m = self.model.borrow_mut();
+            let Some(picker) = m.picker.take() else { return };
+            m.bump();
+            picker.id
+        };
+        self.clear_transient();
+        self.is_open = false;
+        act.complete_file_pick(pick_id, chosen);
+        act.redraw();
+    }
+
+    pub(crate) fn confirm_current_pick(&mut self, act: &mut Act<'_>) {
+        let candidate = self.model.borrow().picker_candidate();
+        if let Some(path) = candidate {
+            self.confirm_picker(Some(path), act);
+        }
+    }
+
+    pub(crate) fn cancel_current_pick(&mut self, act: &mut Act<'_>) {
+        self.confirm_picker(None, act);
+    }
+
     pub(crate) fn close_overlay(&mut self, act: &mut Act<'_>) {
+        if self.model.borrow().picker.is_some() {
+            self.cancel_current_pick(act);
+            return;
+        }
         self.clear_transient();
         self.is_open = false;
         act.close();
@@ -450,16 +499,31 @@ impl Explorer {
 
         act.call_within::<Explorer>("scan_directory", json!({ "path": path }), IO_TIMEOUT, move |e, res, act| {
             let mut schedule_thumbs = false;
+            let mut revealed: Option<(usize, String, ViewMode)> = None;
             {
                 let mut m = e.model.borrow_mut();
                 let sort_col = m.sort_col;
                 let sort_asc = m.sort_asc;
+                let view_mode = m.view_mode;
+                let pending_reveal = m.pending_reveal_file.clone();
+                let mut matched_reveal: Option<(usize, String)> = None;
                 if let Some(tab) = m.tabs.iter_mut().find(|t| t.id == tab_id && t.nav_gen == nav_gen) {
                     tab.loading = false;
                     match res {
                         Ok(Value::Array(arr)) => {
                             let mut items: Vec<FileItem> = arr.iter().filter_map(FileItem::from_json).collect();
                             sort_items(&mut items, sort_col, sort_asc);
+                            if let Some(ref reveal) = pending_reveal {
+                                if parent_path(reveal).eq_ignore_ascii_case(&tab.path) {
+                                    if let Some((idx, item)) = items
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, item)| item.path.eq_ignore_ascii_case(reveal))
+                                    {
+                                        matched_reveal = Some((idx, item.path.clone()));
+                                    }
+                                }
+                            }
                             tab.items = items;
                             tab.error = None;
                             schedule_thumbs = true;
@@ -473,8 +537,33 @@ impl Explorer {
                             tab.error = Some(err);
                         }
                     }
+                    if let Some((idx, found_path)) = matched_reveal {
+                        m.pending_reveal_file = None;
+                        m.selected.clear();
+                        m.selected.insert(found_path.clone());
+                        m.focus_path = Some(found_path.clone());
+                        m.anchor_path = Some(found_path.clone());
+                        revealed = Some((idx, found_path, view_mode));
+                    } else if m
+                        .pending_reveal_file
+                        .as_deref()
+                        .is_some_and(|r| parent_path(r).eq_ignore_ascii_case(&path))
+                    {
+                        m.pending_reveal_file = None;
+                    }
                     m.bump();
                 }
+            }
+            if let Some((idx, found_path, mode)) = revealed {
+                let (vp_w, vp_h) = e.last_viewport.get();
+                let row_y = match mode {
+                    ViewMode::List => idx as f32 * view::LIST_ROW_H,
+                    ViewMode::Grid => (idx / view::grid_columns(vp_w)) as f32 * view::GRID_ROW_H,
+                };
+                let target_y = (row_y - vp_h * 0.35).max(0.0);
+                e.list_offset.set((target_y, e.list_offset.get().1));
+                act.tx.scroll_to_y("explorer-list-scroll", target_y);
+                e.load_preview_for(&found_path, act);
             }
             if schedule_thumbs {
                 e.pump_visible_thumbs(act);
@@ -709,6 +798,8 @@ impl Explorer {
     }
 
     pub(crate) fn click_item(&mut self, path: &str, ctrl: bool, shift: bool, act: &mut Act<'_>) {
+        let in_picker = self.model.borrow().picker.is_some();
+        let (ctrl, shift) = if in_picker { (false, false) } else { (ctrl, shift) };
         let now = Instant::now();
         let double_click = {
             let m = self.model.borrow();
@@ -768,17 +859,23 @@ impl Explorer {
     }
 
     pub(crate) fn open_item(&mut self, path: &str, act: &mut Act<'_>) {
-        let is_dir = {
+        let (is_dir, picker_folder) = {
             let m = self.model.borrow();
-            m.tab()
+            let is_dir = m
+                .tab()
                 .items
                 .iter()
                 .find(|i| i.path == path)
                 .map(|i| i.is_dir)
-                .unwrap_or(false)
+                .unwrap_or(false);
+            (is_dir, m.picker.as_ref().map(|p| p.folder))
         };
         if is_dir {
             self.navigate(path.to_string(), act);
+        } else if let Some(folder_mode) = picker_folder {
+            if !folder_mode {
+                self.confirm_picker(Some(path.to_string()), act);
+            }
         } else {
             let p = path.to_string();
             act.call::<Explorer>("open_path_default", json!({ "path": p }), |_, res, act| {
@@ -924,12 +1021,9 @@ impl Explorer {
         if is_dir {
             self.navigate(path.to_string(), act);
         } else {
+            self.model.borrow_mut().pending_reveal_file = Some(path.to_string());
             let parent = parent_path(path);
             self.navigate(parent, act);
-            let mut m = self.model.borrow_mut();
-            m.selected.insert(path.to_string());
-            m.focus_path = Some(path.to_string());
-            m.bump();
         }
     }
 
@@ -1403,11 +1497,47 @@ impl Widget for Explorer {
 
     fn overlay_closed(&mut self, act: &mut Act<'_>) {
         self.is_open = false;
-        let had_index = self.model.borrow_mut().search_indexed_root.take().is_some();
+        let had_index = {
+            let mut m = self.model.borrow_mut();
+            m.picker = None;
+            m.pending_reveal_file = None;
+            m.search_indexed_root.take().is_some()
+        };
         if had_index {
             act.send("clear_search_index", json!({}));
         }
         self.clear_transient();
+    }
+
+    fn can_pick_files(&self) -> bool {
+        true
+    }
+
+    fn start_file_pick(&mut self, request: FilePickRequest, act: &mut Act<'_>) -> bool {
+        {
+            let mut m = self.model.borrow_mut();
+            m.picker = Some(PickerMode {
+                id: request.id,
+                folder: request.folder,
+                title: request.title,
+            });
+            m.selected.clear();
+            m.focus_path = None;
+            m.anchor_path = None;
+            m.bump();
+        }
+        let target = request.initial_dir.as_deref().unwrap_or("");
+        self.open_for_path_inner(target, false, (1040.0, 640.0), act);
+        true
+    }
+
+    fn cancel_file_pick(&mut self, request_id: u64, _act: &mut Act<'_>) {
+        let mut m = self.model.borrow_mut();
+        if m.picker.as_ref().is_some_and(|p| p.id == request_id) {
+            m.picker = None;
+            m.bump();
+        }
+        self.is_open = false;
     }
 
     fn outside(&mut self, act: &mut Act<'_>) -> bool {
@@ -1560,9 +1690,16 @@ impl Widget for Explorer {
                 true
             }
             Key::Enter => {
-                let focus = self.model.borrow().focus_path.clone();
+                let (focus, folder_picker) = {
+                    let m = self.model.borrow();
+                    (m.focus_path.clone(), m.picker.as_ref().is_some_and(|p| p.folder))
+                };
                 if let Some(p) = focus {
                     self.open_item(&p, act);
+                    return true;
+                }
+                if folder_picker {
+                    self.confirm_current_pick(act);
                     return true;
                 }
                 false

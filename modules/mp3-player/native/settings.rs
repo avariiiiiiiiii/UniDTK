@@ -364,7 +364,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                 .hover_motion(hover_anim, hover_anim);
         }
         if !player.settings.mode_switching {
-            pill = pill.on_press_tx(v.on::<Player>(move |p, act| p.select_mode(mode, act)));
+            pill = pill.on_press(v.on::<Player>(move |p, act| p.select_mode(mode, act)));
         }
         mode_bar = mode_bar.child(pill);
     }
@@ -404,7 +404,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                 .color(if graph_open { v.ink } else { v.ink.alpha(0.65) })
                 .single_line(),
         )
-        .on_press_tx(v.on::<Player>(|p, act| {
+        .on_press(v.on::<Player>(|p, act| {
             if p.graph.open {
                 p.graph.close_view();
                 act.resize_overlay(POPUP_SIZE);
@@ -452,7 +452,7 @@ pub fn view(player: &Player, v: &View<'_>) -> El {
                 .hover(if jelly { Color::WHITE.alpha(0.75) } else { theme.bg_elevated.alpha(0.14) })
                 .press_scale(0.98)
                 .hover_motion(hover_anim, hover_anim)
-                .on_press_tx(v.on::<Player>(|p, act| {
+                .on_press(v.on::<Player>(|p, act| {
                     p.settings.trigger_action(act);
                     act.redraw();
                 }));

@@ -1,0 +1,42 @@
+[package]
+name = "rune-text-raster"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Glyph atlas, Windfoil outline storage and filling, SVG icon rasterization, platform glyph rasterizers, and RasterState for Rune."
+
+[features]
+default = ["aat", "autohint", "icons", "png", "svg", "tt-hinting"]
+aat = ["rune-font/aat"]
+autohint = ["rune-font/autohint"]
+tt-hinting = ["rune-font/tt-hinting"]
+icons = []
+png = ["rune-image/png"]
+svg = ["icons", "rune-image/svg", "rune-svg/svg"]
+web-browser = ["icons", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-types/web-browser"]
+web-color-icons = ["web-browser", "rune-svg/svg"]
+test-hooks = ["icons"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-font = { workspace = true }
+rune-image = { workspace = true, features = ["runtime"] }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-shape = { workspace = true }
+rune-svg = { workspace = true }
+rune-text-fonts = { workspace = true }
+rune-text-types = { workspace = true, features = ["full-raster"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

@@ -11,8 +11,6 @@ mod hwid;
 mod ru_routing;
 mod settings;
 mod subscription;
-/// Verified native profiles and trusted helper hand-off.
-pub mod xray_core;
 use settings::{store, SettingsStore, Snapshot, VpnSettings};
 use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 
@@ -285,6 +283,12 @@ pub struct VpnServer {
     pub path: String,
     #[serde(rename = "serviceName")]
     pub service_name: String,
+    /// Optional custom Host header / authority for `ws` or `xhttp` transports when it differs from SNI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport_host: String,
+    /// Optional `xhttp` transport mode (`auto`, `packet-up`, `stream-up`, `stream-one`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub xhttp_mode: String,
     /// `<subscription id>/<tag>`: what connect, the check and the panel name it by.
     #[serde(default)]
     pub key: String,
@@ -298,9 +302,17 @@ pub struct VpnServer {
     pub tls_insecure: bool,
     #[serde(default)]
     pub tls_alpn: Option<Vec<String>>,
-    /// Raw outbound graph only, stored in the private cache, never ServerView.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xray: Option<serde_json::Value>,
+    /// Enables native sing-box TLS ClientHello fragmentation (`tls.fragment = true`),
+    /// translated from Xray `finalmask` / `freedom` fragment profiles.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_fragment: bool,
+    /// Enables native sing-box TLS record fragmentation (`tls.record_fragment = true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_record_fragment: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A server as the list commands show it: no id, password or key. Served on the
@@ -389,7 +401,6 @@ struct RuntimeInner {
     connected: bool,
     /// The revision used to start the live tunnel. Meaningful while connected.
     connected_revision: u64,
-    connected_native: bool,
     connecting: bool,
     last_error: Option<String>,
     /// Entries of the last subscription this module could not use.
@@ -456,7 +467,6 @@ impl RuntimeInner {
             // Two subscriptions can use the same tag for different servers.
             if self.connected
                 && self.connected_revision == snapshot.revision
-                && self.connected_native == server.xray.is_some()
                 && self.selected_tag.as_deref() == Some(server.key.as_str())
             {
                 unidtk_api::log(format!("vpn: connect to '{}' ignored: already connected to it", server.tag));
@@ -569,11 +579,14 @@ fn parse_vless_line(line: &str) -> Option<VpnServer> {
         flow: params.get("flow").cloned().unwrap_or_default(),
         path: params.get("path").cloned().unwrap_or_else(|| "/".into()),
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
+        transport_host: params.get("host").cloned().unwrap_or_default(),
+        xhttp_mode: params.get("mode").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
         tls_insecure: parse_tls_insecure(&params),
         tls_alpn: None,
-        xray: None,
+        tls_fragment: false,
+        tls_record_fragment: false,
     })
 }
 
@@ -613,11 +626,14 @@ fn parse_trojan_line(line: &str) -> Option<VpnServer> {
         flow: String::new(),
         path: params.get("path").cloned().unwrap_or_else(|| "/".into()),
         service_name: params.get("serviceName").cloned().unwrap_or_default(),
+        transport_host: params.get("host").cloned().unwrap_or_default(),
+        xhttp_mode: params.get("mode").cloned().unwrap_or_default(),
         key: String::new(),
         group: String::new(),
         tls_insecure: parse_tls_insecure(&params),
         tls_alpn: None,
-        xray: None,
+        tls_fragment: false,
+        tls_record_fragment: false,
     })
 }
 
@@ -1006,7 +1022,6 @@ fn resolve_dials(servers: &[VpnServer]) -> std::collections::HashMap<String, Res
 }
 
 fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_json::Value {
-    assert!(server.xray.is_none(), "native Xray profiles cannot be flattened");
     let mut outbound = if server.protocol == "trojan" {
         json!({
             "type": "trojan",
@@ -1043,7 +1058,9 @@ fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_js
             "reality": {
                 "enabled": true,
                 "public_key": server.pbk,
-                "short_id": server.sid
+                "short_id": server.sid,
+                // Xray 26 servers require the post-quantum X25519MLKEM768 key share in REALITY.
+                "support_x25519mlkem768": true
             }
         });
     } else if server.security == "tls" {
@@ -1062,12 +1079,27 @@ fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_js
         }
     }
 
+    if outbound.get("tls").is_some() {
+        if server.tls_fragment {
+            outbound["tls"]["fragment"] = json!(true);
+            outbound["tls"]["fragment_fallback_delay"] = json!("500ms");
+        }
+        if server.tls_record_fragment {
+            outbound["tls"]["record_fragment"] = json!(true);
+        }
+    }
+
     match server.network.as_str() {
         "ws" => {
+            let ws_host = if server.transport_host.is_empty() {
+                name
+            } else {
+                server.transport_host.as_str()
+            };
             outbound["transport"] = json!({
                 "type": "ws",
                 "path": server.path,
-                "headers": { "Host": name }
+                "headers": { "Host": ws_host }
             });
         }
         "grpc" => {
@@ -1077,11 +1109,18 @@ fn build_singbox_outbound(server: &VpnServer, tag: &str, dial: &str) -> serde_js
             });
         }
         "xhttp" | "splithttp" => {
-            outbound["transport"] = json!({
+            let mut transport = json!({
                 "type": "xhttp",
                 "path": server.path,
                 "x_padding_bytes": "100-1000"
             });
+            if !server.transport_host.is_empty() {
+                transport["host"] = json!(server.transport_host);
+            }
+            if !server.xhttp_mode.is_empty() {
+                transport["mode"] = json!(server.xhttp_mode);
+            }
+            outbound["transport"] = transport;
         }
         _ => {}
     }
@@ -1640,14 +1679,14 @@ fn process_state(_pid: u32) -> ProcessState {
     ProcessState::Unknown
 }
 
-/// True if any running process has the bundled VPN core's executable name.
+/// True if any running VPN core (including a lingering legacy pre-upgrade core) is present.
 /// Used on `bring_up` to skip the ~5-6 s elevated stop task on a clean cold boot.
 fn any_vpn_core_running() -> bool {
-    vpn_core_running(None)
+    vpn_core_running(true)
 }
 
 #[cfg(windows)]
-fn vpn_core_running(want_native: Option<bool>) -> bool {
+fn vpn_core_running(include_legacy: bool) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1658,7 +1697,7 @@ fn vpn_core_running(want_native: Option<bool>) -> bool {
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             // Err towards cleanup, but never adopt an unknown process.
-            return want_native.is_none();
+            return include_legacy;
         };
         let mut entry = PROCESSENTRY32W::default();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -1667,8 +1706,8 @@ fn vpn_core_running(want_native: Option<bool>) -> bool {
         while ok {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if (want_native != Some(true) && name.eq_ignore_ascii_case(target))
-                || (want_native != Some(false) && name.eq_ignore_ascii_case(unidtk_api::paths::XRAY_CORE_EXE_NAME))
+            if name.eq_ignore_ascii_case(target)
+                || (include_legacy && name.eq_ignore_ascii_case("unidtk-xray-core.exe"))
             {
                 found_match = true;
                 break;
@@ -1681,7 +1720,7 @@ fn vpn_core_running(want_native: Option<bool>) -> bool {
 }
 
 #[cfg(not(windows))]
-fn vpn_core_running(_want_native: Option<bool>) -> bool {
+fn vpn_core_running(_include_legacy: bool) -> bool {
     false
 }
 
@@ -2140,26 +2179,14 @@ fn port_is_open(port: u16) -> bool {
     .is_ok()
 }
 
-fn ensure_binaries_present(need_singbox: bool, need_xray: bool) -> Result<(), String> {
-    if need_singbox {
-        let singbox = singbox_exe();
-        if !singbox.exists() {
-            return Err(format!(
-                "{} not found at {} (bundled build missing?)",
-                unidtk_api::paths::VPN_CORE_EXE_NAME,
-                singbox.display()
-            ));
-        }
-    }
-    if need_xray {
-        let xray = unidtk_api::paths::xray_exe();
-        if !xray.exists() {
-            return Err(format!(
-                "{} not found at {} (bundled build missing?)",
-                unidtk_api::paths::XRAY_CORE_EXE_NAME,
-                xray.display()
-            ));
-        }
+fn ensure_binaries_present() -> Result<(), String> {
+    let singbox = singbox_exe();
+    if !singbox.exists() {
+        return Err(format!(
+            "{} not found at {} (bundled build missing?)",
+            unidtk_api::paths::VPN_CORE_EXE_NAME,
+            singbox.display()
+        ));
     }
     let helper = vpn_helper_exe();
     if !helper.exists() {
@@ -2323,20 +2350,21 @@ fn try_adopt_running_core(
         }
         return None;
     }
-    // A provider can reuse a tag after changing transports. A matching key
-    // alone must not adopt a sing-box session in place of a native graph.
+    // A provider can reuse a tag after changing transports, or a pre-upgrade boot plan may still
+    // sit on disk. Verify the written sing-box outbound matches `server` before adopting.
     let config = singbox_config_path();
     let matches_plan = std::fs::symlink_metadata(&config)
         .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
-        && std::fs::read(&config).ok()
+        && std::fs::read(&config)
+            .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|p| xray_core::matches_boot_plan(server, &p));
+            .is_some_and(|p| matches_singbox_boot_plan(server, &p));
     if !matches_plan {
-        unidtk_api::log("vpn: adopt skipped (missing or mismatched engine plan)");
+        unidtk_api::log("vpn: adopt skipped (missing or mismatched sing-box plan)");
         return None;
     }
-    if !vpn_core_running(Some(server.xray.is_some())) {
-        unidtk_api::log("vpn: adopt skipped (requested VPN engine not running)");
+    if !vpn_core_running(false) {
+        unidtk_api::log("vpn: adopt skipped (sing-box not running)");
         return None;
     }
     match active_happ_tun_present() {
@@ -2372,7 +2400,7 @@ fn try_adopt_running_core(
             break;
         }
         let now = Instant::now();
-        if !vpn_core_running(Some(server.xray.is_some())) {
+        if !vpn_core_running(false) {
             unidtk_api::log(format!(
                 "vpn: adopt skipped (pre-boot sing-box exited after {}ms)",
                 wait_started.elapsed().as_millis()
@@ -2447,6 +2475,33 @@ fn try_adopt_running_core(
     }
 }
 
+fn matches_singbox_boot_plan(server: &VpnServer, cfg: &serde_json::Value) -> bool {
+    if cfg.get("engine").is_some() {
+        return false;
+    }
+    let Some(outbound) = cfg.get("outbounds").and_then(|v| v.as_array()).and_then(|a| a.first()) else {
+        return false;
+    };
+    let expected_proto = if server.protocol == "trojan" { "trojan" } else { "vless" };
+    if outbound.get("type").and_then(|v| v.as_str()) != Some(expected_proto)
+        || outbound.get("server_port").and_then(|v| v.as_u64()) != Some(server.port as u64)
+    {
+        return false;
+    }
+    let tls_frag = outbound.pointer("/tls/fragment").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tls_rec_frag = outbound.pointer("/tls/record_fragment").and_then(|v| v.as_bool()).unwrap_or(false);
+    if tls_frag != server.tls_fragment || tls_rec_frag != server.tls_record_fragment {
+        return false;
+    }
+    let expected_transport = match server.network.as_str() {
+        "ws" => Some("ws"),
+        "grpc" => Some("grpc"),
+        "xhttp" | "splithttp" => Some("xhttp"),
+        _ => None,
+    };
+    outbound.pointer("/transport/type").and_then(|v| v.as_str()) == expected_transport
+}
+
 /// Bring the tunnel up for `server`. Runs entirely WITHOUT holding the runtime
 /// mutex — the long port/TUN waits and HTTP probe (tens of seconds worst case)
 /// must not block `status()`/`select_server()` polling on the same lock.
@@ -2456,13 +2511,9 @@ fn bring_up(
     deadline: Instant,
     allow_adopt: bool,
 ) -> Result<BringUpResult, String> {
-    ensure_binaries_present(server.xray.is_none(), server.xray.is_some())?;
-    let engine_name = if server.xray.is_some() { "Xray" } else { "sing-box" };
-    let engine_exe = if server.xray.is_some() {
-        unidtk_api::paths::xray_exe()
-    } else {
-        singbox_exe()
-    };
+    ensure_binaries_present()?;
+    let engine_name = "sing-box";
+    let engine_exe = singbox_exe();
     let superseded = || CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch;
     // A core this bring-up started is stopped again before it reports anything: the
     // disconnect that superseded it may have run its own stop before the start.
@@ -2473,8 +2524,8 @@ fn bring_up(
         message.to_string()
     };
     unidtk_api::log(format!(
-        "vpn: bring_up tag={} engine={} allow_adopt={allow_adopt}",
-        server.tag, engine_name
+        "vpn: bring_up tag={} engine={} tls_fragment={} allow_adopt={allow_adopt}",
+        server.tag, engine_name, server.tls_fragment
     ));
     unidtk_api::log(format!(
         "vpn: core log singbox={} exe={}",
@@ -2489,15 +2540,8 @@ fn bring_up(
     }
 
     // Start dial resolution and baseline direct-IP lookup here so both overlap
-    // preflight/stop/Happ checks (`#538`); IPv4 literals fast-path without spawning
-    // a thread. Both engines require a pre-resolved IPv4 literal: Xray's TUN
-    // `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]` otherwise blocks its own
-    // bootstrap hostname lookup on Windows.
+    // stop/Happ checks (`#538`); IPv4 literals fast-path without spawning a thread.
     let dial_lookup = begin_dial_resolution(&server.host);
-    if let Some(profile) = &server.xray {
-        // Validate the actual engine before stopping a prior tunnel.
-        xray_core::preflight(profile)?;
-    }
     // Baseline reading — whatever this machine's exit IP is right now (ISP or
     // a still-live previous tunnel). Compared against the "post-connect"
     // reading after the probe; result feeds `ip_unverified` (informational).
@@ -2572,11 +2616,7 @@ fn bring_up(
     let (tun, tun_literal) = pick_tun_address(&occupied);
     unidtk_api::log(format!("vpn: tun address {tun} ({} held ranges)", occupied.len()));
 
-    let singbox_cfg = if let Some(profile) = &server.xray {
-        xray_core::plan(profile, &tun, &dial)
-    } else {
-        build_singbox_config(server, &dial, &tun)
-    };
+    let singbox_cfg = build_singbox_config(server, &dial, &tun);
     std::fs::write(
         singbox_config_path(),
         serde_json::to_string_pretty(&singbox_cfg).unwrap_or_default(),
@@ -2730,9 +2770,7 @@ fn bring_up(
         unidtk_api::log("vpn: wallpaper TUN interface never became connected");
         let has_new_log = log_singbox_delta("singbox", &log_path, log_offset, 40);
         spawn_network_snapshot("singbox-failed");
-        let schema_err = if server.xray.is_some() {
-            None
-        } else if spawned_exited_early || has_new_log {
+        let schema_err = if spawned_exited_early || has_new_log {
             let err = validate_singbox_config(&singbox_config_path()).err();
             if let Some(ref e) = err {
                 unidtk_api::log(format!("vpn: config validation failed: {e}"));
@@ -2918,7 +2956,6 @@ fn build_multi_ping_config(
     let mut rules = Vec::new();
 
     for (i, server) in servers.iter().enumerate() {
-        if server.xray.is_some() { continue; }
         let port = start_port + i as u16;
         let in_tag = format!("in_{i}");
         let out_tag = format!("out_{i}");
@@ -3105,80 +3142,70 @@ pub fn ping_all(
     if servers.is_empty() {
         return Err(no_servers);
     }
-    ensure_binaries_present(
-        servers.iter().any(|s| s.xray.is_none()),
-        servers.iter().any(|s| s.xray.is_some()),
-    )?;
+    ensure_binaries_present()?;
     unidtk_api::log(format!("vpn: ping_all start (via proxy GET), {} servers", servers.len()));
 
     let base_port = find_free_port_range(servers.len());
     let dials = resolve_dials(&servers);
-    let _xray_probes = xray_core::start_probes(&servers, base_port, &dials)?;
-    let guard = if servers.iter().any(|server| server.xray.is_none()) {
-        let cfg = build_multi_ping_config(&servers, base_port, &dials);
-        let cfg_path = ping_dir().join(format!("singbox_ping_{base_port}.json"));
-        if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
-            return Err(format!("write multi ping config failed: {e}"));
-        }
+    let cfg = build_multi_ping_config(&servers, base_port, &dials);
+    let cfg_path = ping_dir().join(format!("singbox_ping_{base_port}.json"));
+    if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
+        return Err(format!("write multi ping config failed: {e}"));
+    }
 
-        let child = match Command::new(singbox_exe())
-            .args(["run", "-c"])
-            .arg(&cfg_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(child) => {
-                dies_with_kernel(&child);
-                child
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&cfg_path);
-                return Err(format!("spawn sing-box for ping failed: {e}"));
-            }
-        };
-
-        // RAII: the temp process and its config must die even if a probe panics.
-        struct PingChildGuard {
-            child: Option<std::process::Child>,
-            cfg_path: std::path::PathBuf,
+    let child = match Command::new(singbox_exe())
+        .args(["run", "-c"])
+        .arg(&cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => {
+            dies_with_kernel(&child);
+            child
         }
-        impl Drop for PingChildGuard {
-            fn drop(&mut self) {
-                if let Some(child) = self.child.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                let _ = std::fs::remove_file(&self.cfg_path);
-            }
+        Err(e) => {
+            let _ = std::fs::remove_file(&cfg_path);
+            return Err(format!("spawn sing-box for ping failed: {e}"));
         }
-        let mut guard = PingChildGuard {
-            child: Some(child),
-            cfg_path: cfg_path.clone(),
-        };
-
-        // Wait briefly for inbounds to initialize; bail immediately if sing-box exits
-        // (e.g., rejected config) and run `check` only on that error path.
-        for _ in 0..60 {
-            if let Some(child) = guard.child.as_mut() {
-                if let Ok(Some(_)) = child.try_wait() {
-                    validate_singbox_config(&cfg_path)?;
-                    return Err("sing-box exited before binding ping inbounds".into());
-                }
-            }
-            let any_open = servers.iter().enumerate().any(|(i, s)| s.xray.is_none() && port_is_open(base_port + i as u16));
-            if any_open {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        Some(guard)
-    } else {
-        None
     };
+
+    // RAII: the temp process and its config must die even if a probe panics.
+    struct PingChildGuard {
+        child: Option<std::process::Child>,
+        cfg_path: std::path::PathBuf,
+    }
+    impl Drop for PingChildGuard {
+        fn drop(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_file(&self.cfg_path);
+        }
+    }
+    let mut guard = PingChildGuard {
+        child: Some(child),
+        cfg_path: cfg_path.clone(),
+    };
+
+    // Wait briefly for inbounds to initialize; bail immediately if sing-box exits
+    // (e.g., rejected config) and run `check` only on that error path.
+    for _ in 0..60 {
+        if let Some(child) = guard.child.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                validate_singbox_config(&cfg_path)?;
+                return Err("sing-box exited before binding ping inbounds".into());
+            }
+        }
+        let any_open = (0..servers.len()).any(|i| port_is_open(base_port + i as u16));
+        if any_open {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let results: Mutex<Vec<Option<VpnPingResult>>> = Mutex::new(vec![None; servers.len()]);
 
@@ -3759,7 +3786,6 @@ fn connect_internal(
         Ok(outcome) => {
             inner.connected = true;
             inner.connected_revision = snapshot.revision;
-            inner.connected_native = server.xray.is_some();
             CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
             inner.selected_tag = Some(server.key.clone());
             inner.proxy_latency_ms = outcome.latency_ms;
@@ -4167,15 +4193,6 @@ pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
         },
     },
     unidtk_api::manifest::ModuleDependency {
-        id: "vpn:xray",
-        description: "Xray TUN and native subscription engine",
-        severity: unidtk_api::manifest::DependencySeverity::Mandatory,
-        kind: unidtk_api::manifest::DependencyKind::Executable {
-            file_name: unidtk_api::paths::XRAY_CORE_EXE_NAME,
-            probe_args: Some(&["version"]),
-        },
-    },
-    unidtk_api::manifest::ModuleDependency {
         id: "vpn:helper",
         description: "Elevated native GUI-subsystem helper bridge",
         severity: unidtk_api::manifest::DependencySeverity::Mandatory,
@@ -4495,12 +4512,20 @@ mod subscription_tests {
     }
 
     #[test]
-    fn resolve_dials_covers_native_xray_servers_too() {
-        let mut s = server("ip-xray");
+    fn resolve_dials_fast_paths_ipv4_literals_and_singbox_boot_plan_rejects_legacy_xray() {
+        let mut s = server("ip-frag");
         s.host = "31.77.122.6".into();
-        s.xray = Some(serde_json::json!({"outbounds":[]}));
-        let dials = super::resolve_dials(&[s]);
+        s.tls_fragment = true;
+        let dials = super::resolve_dials(&[s.clone()]);
         assert_eq!(dials.get("31.77.122.6").and_then(|r| r.as_ref().ok()).map(String::as_str), Some("31.77.122.6"));
+
+        let legacy_plan = serde_json::json!({"engine": "unidtk-xray-v2", "outbounds": []});
+        assert!(!super::matches_singbox_boot_plan(&s, &legacy_plan));
+
+        let valid_cfg = super::build_singbox_config(&s, "31.77.122.6", "172.19.0.1/30");
+        assert!(super::matches_singbox_boot_plan(&s, &valid_cfg));
+        assert_eq!(valid_cfg["outbounds"][0]["tls"]["fragment"], true);
+        assert_eq!(valid_cfg["outbounds"][0]["tls"]["fragment_fallback_delay"], "500ms");
     }
 
     #[test]

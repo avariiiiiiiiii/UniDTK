@@ -38,6 +38,8 @@
       Abort
   uni_pre_clean:
   Delete "$INSTDIR\sing-box.exe"
+  Delete "$INSTDIR\unidtk-xray-core.exe"
+  Delete "$INSTDIR\LICENSE.xray"
   Delete "$INSTDIR\DirectML.dll"
   Delete "$INSTDIR\libmpv-2.dll"
   Delete "$INSTDIR\ciadpi.exe"

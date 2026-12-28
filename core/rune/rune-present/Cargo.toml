@@ -1,0 +1,21 @@
+[package]
+name = "rune-present"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-GPU, zero-windowing frame-timing, pose-telemetry, and pacing state machines for Rune."
+
+[features]
+default = []
+
+[dependencies]
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

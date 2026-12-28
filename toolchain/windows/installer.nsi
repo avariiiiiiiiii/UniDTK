@@ -4,7 +4,7 @@
 ; Task Scheduler registration to `udtk.exe` via `hooks.nsh`.
 
 Unicode true
-SetCompressor zlib
+SetCompressor /SOLID lzma
 RequestExecutionLevel admin
 
 !ifndef REPO_ROOT
@@ -62,8 +62,6 @@ Section "Install"
   File "${REPO_ROOT}\target\release\vpn-helper.exe"
   File "/oname=unidtk-vpn-core.exe" "${REPO_ROOT}\opt\singbox\sing-box.exe"
   File "${REPO_ROOT}\opt\singbox\wintun.dll"
-  File "${REPO_ROOT}\opt\singbox\unidtk-xray-core.exe"
-  File "${REPO_ROOT}\opt\singbox\LICENSE.xray"
   File "${REPO_ROOT}\opt\onnxruntime\onnxruntime.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\tdjson.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\libcrypto-3-x64.dll"
@@ -74,10 +72,6 @@ Section "Install"
   ; Task Scheduler XML templates.
   SetOutPath "$INSTDIR\scheduler-tasks"
   File "${REPO_ROOT}\scheduler-tasks\*.xml"
-
-  ; Bundled fonts.
-  SetOutPath "$INSTDIR\fonts"
-  File /r "${REPO_ROOT}\assets\fonts\*.*"
 
   ; Module metadata/icons for all native widgets.
   SetOutPath "$INSTDIR\modules\clock"

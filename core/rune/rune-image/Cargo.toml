@@ -1,0 +1,54 @@
+[package]
+name = "rune-image"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
+
+[features]
+default = ["animated", "bmp", "gif", "icc", "ico", "jpeg", "png", "runtime", "svg", "svg-raster", "webp"]
+runtime = []
+animated = ["runtime"]
+json = ["runtime", "rune-vector/json"]
+lottie = ["runtime", "json"]
+web-browser = ["runtime"]
+pdf-preview = ["runtime"]
+png = ["runtime", "dep:rune-codecs"]
+jpeg = ["runtime", "dep:rune-jpeg"]
+jpeg-encode = []
+gif = ["runtime", "dep:rune-codecs"]
+webp = ["runtime", "dep:rune-webp"]
+bmp = ["runtime"]
+ico = ["runtime", "png"]
+icc = []
+svg = ["runtime", "dep:rune-svg", "rune-svg/svg"]
+svg-raster = ["svg", "png", "jpeg", "gif", "webp"]
+svg-text = ["svg", "rune-svg/text"]
+native-svg = ["svg"]
+native-svg-text = ["svg-text"]
+avif = ["runtime"]
+jxl = ["runtime", "icc"]
+exr = ["runtime"]
+heif = ["runtime"]
+test-hooks = ["runtime"]
+
+[dependencies]
+procwatch = { workspace = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false }
+rune-jpeg = { workspace = true, default-features = false, optional = true }
+rune-svg = { workspace = true, optional = true }
+rune-vector = { workspace = true }
+rune-webp = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

@@ -235,6 +235,11 @@ pub fn split_placeholders(entries: Vec<VpnServer>) -> (Vec<VpnServer>, Vec<Strin
     (servers, comments)
 }
 
+/// Converts a single Xray JSON profile (fresh or legacy cached) into a native sing-box `VpnServer`.
+pub(crate) fn convert_xray_profile(profile: &serde_json::Value) -> Option<VpnServer> {
+    xray::convert(profile)
+}
+
 /// Decode the same body formats regardless of HTTP Content-Type.
 fn parse_body(raw: &str) -> Result<(Vec<VpnServer>, usize), String> {
     let decoded = decode_subscription(raw)?;

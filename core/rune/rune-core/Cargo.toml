@@ -1,0 +1,26 @@
+[package]
+name = "rune-core"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
+
+[features]
+default = []
+json = []
+jspi = []
+
+[dependencies]
+rune-alloc = { workspace = true }
+rune-motion = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

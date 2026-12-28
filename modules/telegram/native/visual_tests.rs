@@ -65,6 +65,7 @@ fn opening(host: &Host, _: &mut Cx<Host>) -> El {
 }
 
 fn runtime(host: Host, view: fn(&Host, &mut Cx<Host>) -> El) -> Runtime<Host> {
+    rune::ensure_headless_hooks();
     let mut rt = Runtime::new(host, view, CANVAS, Env::new(true, 1.25));
     advance(&mut rt);
     rt
@@ -541,6 +542,7 @@ fn capture_synthetic_widget() {
                 tree.to_string_lossy().into_owned(),
             ]);
         }
+        rune::ensure_el_hooks();
         let spec = AppSpec::new(
             "UniDTK Telegram synthetic fixture",
             CANVAS,
@@ -563,4 +565,31 @@ fn capture_synthetic_widget() {
                 .any(|e| e["key"] == "telegram-message-menu"));
         }
     }
+}
+
+#[test]
+fn many_folder_tabs_stay_on_one_scrollable_row_without_overlapping_chats() {
+    let mut host = fixture(false, true);
+    {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        let folders: Vec<Value> = (1..=16)
+            .map(|i| json!({ "id": i, "title": format!("Папка {i}"), "unread": i % 3 }))
+            .collect();
+        tg.model.borrow_mut().take_folders(&json!({
+            "folders": folders,
+            "mainChatListPosition": 0
+        }));
+    }
+    let rt = runtime(host, view);
+    let tabs = rect(&rt, "telegram-folder-tabs");
+    let chats = rect(&rt, "telegram-chat-scroll");
+    assert!(
+        tabs[3] <= 38.0,
+        "folder strip must stay a single scrollable row, got height {}",
+        tabs[3]
+    );
+    assert!(
+        chats[1] >= tabs[1] + tabs[3] - 0.5,
+        "folder tabs ({tabs:?}) must never overlap chat list ({chats:?})"
+    );
 }

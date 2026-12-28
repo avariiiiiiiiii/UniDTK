@@ -22,7 +22,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use rune::el::{Drag, El, PointerEvent};
-use rune::{BlurCause, Color, Image, KeyEvent, Pixels, TextEdit, Tx};
+use rune::{Color, Image, KeyEvent, Pixels, TextEdit, Tx};
 use serde_json::Value;
 
 pub use crate::arrange::Edge;
@@ -45,6 +45,16 @@ pub struct WidgetType {
     /// True for modules that have no resting desk tile and open solely as a canvas overlay
     /// (for example the file explorer triggered by `explorer-open` / Win+E).
     pub overlay_only: bool,
+}
+
+/// A module-agnostic request for an in-shell file or folder picker overlay
+/// (`r[modules.no-module-to-module]`, `r[kernel.core-invisible]`, `r[shell.one-morph]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePickRequest {
+    pub id: u64,
+    pub folder: bool,
+    pub title: String,
+    pub initial_dir: Option<String>,
 }
 
 /// What a new widget is made from.
@@ -258,6 +268,20 @@ pub trait Widget: Any {
         false
     }
 
+    /// Whether this widget can serve as the shell's in-app file/folder picker overlay
+    /// (`r[modules.no-module-to-module]`, `r[kernel.core-invisible]`).
+    fn can_pick_files(&self) -> bool {
+        false
+    }
+
+    /// Opens this widget in file/folder picker mode for `request`. Returns `true` when accepted.
+    fn start_file_pick(&mut self, _request: FilePickRequest, _act: &mut Act<'_>) -> bool {
+        false
+    }
+
+    /// Cancels an active file/folder pick owned by `request_id` (e.g. Escape / outside click).
+    fn cancel_file_pick(&mut self, _request_id: u64, _act: &mut Act<'_>) {}
+
     /// Optional layout operations committed atomically alongside arrange mode's `"Готово"`
     /// (`desk_apply` with `baseRev`), for widgets that manage their own anchor/scale drafts.
     fn arrange_commit_ops(&self, _area: Placement) -> Option<Vec<Value>> {
@@ -331,14 +355,36 @@ impl<'a> View<'a> {
         (&self.host.grain, self.host.grain_size())
     }
 
+    /// Tiles the shell's grain texture across `area` inside a clipped parent (`r[theme.tokens-only]`),
+    /// optionally scaled by `opacity` (`1.0` uses the texture's own alpha directly).
+    pub fn tile_grain(&self, parent: El, area: (f32, f32), opacity: f32) -> El {
+        if self.theme.glass_grain <= 0.0 || opacity <= 0.0 {
+            return parent;
+        }
+        let (grain, grain_size) = self.grain();
+        if opacity < 1.0 {
+            let layer = crate::card::tile_grain(
+                rune::el().absolute(0.0, 0.0).size(area.0, area.1).opacity(opacity),
+                grain,
+                grain_size,
+                (0.0, 0.0),
+                area,
+            );
+            parent.child(layer)
+        } else {
+            crate::card::tile_grain(parent, grain, grain_size, (0.0, 0.0), area)
+        }
+    }
+
     /// The blurred wallpaper backdrop (`r[shell.backdrop]`) and canvas size, when active.
     pub fn backdrop(&self) -> Option<(&'a Pixels, (f32, f32))> {
         (self.theme.blur > 0.0 && self.host.backdrop_for.is_some()).then_some((&self.host.backdrop, self.host.canvas))
     }
 
-    /// Loads an image file through Rune's off-thread `ImageCache`, or `None` in headless tests.
+    /// Loads an image file through Rune's off-thread `ImageCache`, downscaling rasters to the
+    /// requested logical size and scale without upscaling, or `None` in headless tests.
     pub fn image_file(&self, path: &str, size_pt: f32) -> Option<Image> {
-        self.host.images.as_ref().map(|cache| cache.file(path, size_pt, self.host.scale))
+        self.host.images.as_ref().map(|cache| cache.file_scaled(path, size_pt, self.host.scale))
     }
 
     /// Loads encoded image bytes (PNG/JPEG/WebP/etc.) through Rune's content-hashed `ImageCache`.
@@ -416,11 +462,11 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Binds focus blur of a text field (`El::on_blur`) to this widget.
-    pub fn on_blur<W: Widget>(&self, f: impl Fn(&mut W, BlurCause, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, BlurCause, &mut Tx) + 'static {
+    /// Binds focus loss of a text field (`El::on_focus_lost`) to this widget.
+    pub fn on_focus_lost<W: Widget>(&self, f: impl Fn(&mut W, &mut Act<'_>) + 'static) -> impl Fn(&mut Host, &mut Tx) + 'static {
         let id = self.id.to_string();
-        move |host: &mut Host, cause: BlurCause, tx: &mut Tx| {
-            host.with_widget::<W>(&id, tx, |widget, act| f(widget, cause, act));
+        move |host: &mut Host, tx: &mut Tx| {
+            host.with_widget::<W>(&id, tx, |widget, act| f(widget, act));
         }
     }
 
@@ -457,6 +503,19 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Binds a wheel event (`El::on_wheel`) to this widget; returning `true` consumes the scroll.
+    pub fn on_wheel<W: Widget>(
+        &self,
+        f: impl Fn(&mut W, rune::WheelEvent, &mut Act<'_>) -> bool + 'static,
+    ) -> impl Fn(&mut Host, rune::WheelEvent, &mut Tx) -> bool + 'static {
+        let id = self.id.to_string();
+        move |host: &mut Host, event: rune::WheelEvent, tx: &mut Tx| {
+            let mut handled = false;
+            host.with_widget::<W>(&id, tx, |widget, act| handled = f(widget, event, act));
+            handled
+        }
+    }
+
     /// An element that swallows presses, so a press on a widget's own controls does not reach
     /// the card under them (`stopPropagation`).
     pub fn swallow(&self, element: El) -> El {
@@ -475,9 +534,12 @@ pub struct Act<'t> {
 }
 
 pub(crate) type Reply = Box<dyn FnOnce(&mut dyn Widget, Result<Value, String>, &mut Act<'_>) + Send>;
+pub(crate) type FilePickReply = Box<dyn FnOnce(&mut dyn Widget, Result<Option<String>, String>, &mut Act<'_>) + Send>;
 
 pub(crate) enum Op {
     Call { cmd: String, args: Value, reply: Option<Reply>, timeout: std::time::Duration },
+    PickFile { title: String, folder: bool, reply: FilePickReply },
+    CompleteFilePick { id: u64, chosen: Option<String> },
     Save(Value),
     Toast { text: String, error: bool },
     Log(String),
@@ -531,6 +593,33 @@ impl<'t> Act<'t> {
     /// A kernel command whose answer nobody waits for; a failure is logged.
     pub fn send(&mut self, cmd: &str, args: Value) {
         self.ops.push(Op::Call { cmd: cmd.to_string(), args, reply: None, timeout: crate::ws_client::REPLY_TIMEOUT });
+    }
+
+    /// Picks a local file or folder through the shell's in-app picker widget (falling back to
+    /// the OS dialog only when no picker widget is mounted). Keeps the calling widget's surface
+    /// open behind the picker (`r[shell.one-morph]`, `r[motion.lifo-stack]`).
+    pub fn pick_file<W: Widget>(
+        &mut self,
+        title: impl Into<String>,
+        folder: bool,
+        then: impl FnOnce(&mut W, Result<Option<String>, String>, &mut Act<'_>) + Send + 'static,
+    ) {
+        let reply: FilePickReply = Box::new(move |widget: &mut dyn Widget, result, act| {
+            let any: &mut dyn Any = widget;
+            if let Some(widget) = any.downcast_mut::<W>() {
+                then(widget, result, act);
+            }
+        });
+        self.ops.push(Op::PickFile {
+            title: title.into(),
+            folder,
+            reply,
+        });
+    }
+
+    /// Completes (with `Some(path)`) or cancels (`None`) an active [`FilePickRequest`].
+    pub fn complete_file_pick(&mut self, id: u64, chosen: Option<String>) {
+        self.ops.push(Op::CompleteFilePick { id, chosen });
     }
 
     /// Merges `fields` into its own record through `desk_apply` (a face, a setting).

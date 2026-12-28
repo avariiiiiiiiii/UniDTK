@@ -371,11 +371,11 @@ fn action(
                 .color(ink)
                 .single_line(),
         )
-        .on_press_tx(v.on::<Telegram>(on_press))
+        .on_press(v.on::<Telegram>(on_press))
 }
 
 fn caption(body: Family, ink: Color, label: impl Into<String>) -> El {
-    text(label)
+    text(label.into())
         .font(TextStyle::new(12.0, 450.0).family(body))
         .color(ink)
         .wrap()

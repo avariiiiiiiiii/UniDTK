@@ -61,7 +61,7 @@ impl Arrange {
             created_folders: Vec::new(),
             side_right,
             folder_form: false,
-            folder_name: rune::TextEdit::new("").max_chars(40),
+            folder_name: rune::TextEdit::new("").with_input_budget(rune::InputBudget::chars(40).user_input_only()),
             folder_icon: "folder",
             add_popover: false,
             popover_morph: None,

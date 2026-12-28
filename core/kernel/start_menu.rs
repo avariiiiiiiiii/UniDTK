@@ -15,6 +15,9 @@ pub struct ShortcutDraft {
     pub target: String,
     pub args: String,
     pub kind: String,
+    /// Optional explicit icon source (`path` or `path,index`) extracted from `.url` / `.lnk`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 /// Pixels of an icon, BGRA top-down with straight alpha, base64.
@@ -70,19 +73,86 @@ fn file_stem(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// `URL=` line of an Internet Shortcut (`.url`, an INI file).
-fn read_url_file(path: &Path) -> Option<String> {
-    let text = std::fs::read(path).ok()?;
-    String::from_utf8_lossy(&text)
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("URL=").map(|u| u.trim().to_string()))
-        .filter(|u| !u.is_empty())
+/// Expands Windows `%VAR%` environment placeholders in icon/shortcut paths.
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                if let Ok(val) = std::env::var(name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
-/// Target path and arguments of a `.lnk`. Must run inside [`with_com`].
+fn format_icon_location(path: &str, index: i32) -> String {
+    let clean = expand_env_vars(path.trim().trim_matches('"').trim());
+    if clean.is_empty() {
+        return String::new();
+    }
+    if index == 0 {
+        clean
+    } else {
+        format!("{clean},{index}")
+    }
+}
+
+/// Parses `URL=`, `IconFile=`, and `IconIndex=` from an Internet Shortcut (`.url`, INI file).
+fn parse_url_text(text: &str) -> Option<(String, String)> {
+    let mut url = None;
+    let mut icon_file = None;
+    let mut icon_index: i32 = 0;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("URL") && !val.is_empty() {
+            url = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("IconFile") && !val.is_empty() {
+            icon_file = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("IconIndex") {
+            if let Ok(idx) = val.parse::<i32>() {
+                icon_index = idx;
+            }
+        }
+    }
+    let url = url?;
+    let icon = icon_file
+        .map(|f| format_icon_location(&f, icon_index))
+        .unwrap_or_default();
+    Some((url, icon))
+}
+
+fn read_url_file(path: &Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    parse_url_text(&String::from_utf8_lossy(&bytes))
+}
+
+/// Target path, arguments, and optional explicit icon location of a `.lnk`. Must run inside [`with_com`].
 /// Advertised installer shortcuts (Office and the like) have no target path;
 /// for those the `.lnk` itself is what Windows launches, so it is kept.
-fn resolve_lnk(path: &Path) -> Result<(String, String), String> {
+fn resolve_lnk(path: &Path) -> Result<(String, String, String), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -97,15 +167,19 @@ fn resolve_lnk(path: &Path) -> Result<(String, String), String> {
         let _ = link.GetPath(&mut target, std::ptr::null_mut(), 0);
         let mut args = vec![0u16; 2048];
         let _ = link.GetArguments(&mut args);
+        let mut icon_buf = vec![0u16; 1024];
+        let mut icon_idx = 0i32;
+        let _ = link.GetIconLocation(&mut icon_buf, &mut icon_idx);
         let utf16 = |buf: &[u16]| {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             String::from_utf16_lossy(&buf[..end])
         };
+        let icon = format_icon_location(&utf16(&icon_buf), icon_idx);
         let target = utf16(&target);
         if target.is_empty() {
-            return Ok((path.display().to_string(), String::new()));
+            return Ok((path.display().to_string(), String::new(), icon));
         }
-        Ok((target, utf16(&args)))
+        Ok((target, utf16(&args), icon))
     }
 }
 
@@ -117,7 +191,13 @@ fn describe_in_com(raw: &str) -> Result<ShortcutDraft, String> {
     }
     let url = if text.starts_with("www.") { format!("https://{text}") } else { text.to_string() };
     if is_url(&url) && !url.starts_with("file:") {
-        return Ok(ShortcutDraft { name: name_from_url(&url), target: url, args: String::new(), kind: "url".into() });
+        return Ok(ShortcutDraft {
+            name: name_from_url(&url),
+            target: url,
+            args: String::new(),
+            kind: "url".into(),
+            icon: String::new(),
+        });
     }
     let path = PathBuf::from(text);
     if !path.exists() {
@@ -125,19 +205,31 @@ fn describe_in_com(raw: &str) -> Result<ShortcutDraft, String> {
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if ext == "lnk" {
-        let (target, args) = resolve_lnk(&path)?;
+        let (target, args, icon) = resolve_lnk(&path)?;
         let kind = if Path::new(&target).is_dir() { "folder" } else { "file" };
-        return Ok(ShortcutDraft { name: file_stem(&path), target, args, kind: kind.into() });
+        return Ok(ShortcutDraft { name: file_stem(&path), target, args, kind: kind.into(), icon });
     }
     if ext == "url" {
-        if let Some(target) = read_url_file(&path) {
-            return Ok(ShortcutDraft { name: file_stem(&path), target, args: String::new(), kind: "url".into() });
+        if let Some((target, icon)) = read_url_file(&path) {
+            return Ok(ShortcutDraft {
+                name: file_stem(&path),
+                target,
+                args: String::new(),
+                kind: "url".into(),
+                icon,
+            });
         }
     }
     let kind = if path.is_dir() { "folder" } else { "file" };
     // A drive root has no stem: keep "C:\" as its name.
     let name = if path.parent().is_none() { text.to_string() } else { file_stem(&path) };
-    Ok(ShortcutDraft { name, target: path.display().to_string(), args: String::new(), kind: kind.into() })
+    Ok(ShortcutDraft {
+        name,
+        target: path.display().to_string(),
+        args: String::new(),
+        kind: kind.into(),
+        icon: String::new(),
+    })
 }
 
 pub fn describe(target: String) -> Result<ShortcutDraft, String> {
@@ -223,7 +315,13 @@ fn packaged_apps() -> Vec<ShortcutDraft> {
                 continue;
             };
             if is_packaged_aumid(&aumid) {
-                apps.push(ShortcutDraft { name, target: format!("{APPS_FOLDER}{aumid}"), args: String::new(), kind: "app".into() });
+                apps.push(ShortcutDraft {
+                    name,
+                    target: format!("{APPS_FOLDER}{aumid}"),
+                    args: String::new(),
+                    kind: "app".into(),
+                    icon: String::new(),
+                });
             }
         }
     }
@@ -318,17 +416,449 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Cache file of one icon: the key covers the target, its last change and the
+/// Cache file of one icon: the key covers the resolved source, its last change and the
 /// size, so an updated program gets a fresh icon.
-fn icon_cache_path(target: &str, size: u32) -> PathBuf {
+fn icon_cache_path(source: &str, size: u32) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    target.to_lowercase().hash(&mut hasher);
+    source.to_lowercase().hash(&mut hasher);
     size.hash(&mut hasher);
-    if let Ok(modified) = std::fs::metadata(target).and_then(|m| m.modified()) {
+    let (file_part, _) = split_icon_location(source);
+    if let Ok(modified) = std::fs::metadata(file_part).and_then(|m| m.modified()) {
         modified.hash(&mut hasher);
     }
     unidtk_api::paths::cache_dir().join("icons").join(format!("{:016x}.bgra", hasher.finish()))
+}
+
+fn favicon_cache_paths(host: &str, size: u32) -> (PathBuf, PathBuf) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "favicon-v1".hash(&mut hasher);
+    host.to_ascii_lowercase().hash(&mut hasher);
+    size.hash(&mut hasher);
+    let dir = unidtk_api::paths::cache_dir().join("icons");
+    let id = format!("fav_{:016x}", hasher.finish());
+    (dir.join(format!("{id}.bgra")), dir.join(format!("{id}.miss")))
+}
+
+/// Splits `"C:\foo\bar.dll,-101"` into `("C:\foo\bar.dll", -101)`. Leaves paths containing commas
+/// intact unless the suffix after the last comma parses as an `i32`.
+fn split_icon_location(raw: &str) -> (&str, i32) {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if let Some((path, idx_str)) = trimmed.rsplit_once(',') {
+        if let Ok(idx) = idx_str.trim().parse::<i32>() {
+            let p = path.trim().trim_matches('"').trim();
+            if !p.is_empty() {
+                return (p, idx);
+            }
+        }
+    }
+    (trimmed, 0)
+}
+
+/// Maps normalized `.url` target (lowercase) -> `IconFile[,IconIndex]` from Start Menu & Desktop,
+/// built once per process so existing `steam://` / `com.epicgames.launcher://` shortcuts resolve
+/// their real icons automatically without re-adding.
+fn url_shortcut_icon_index() -> &'static std::collections::HashMap<String, String> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+        };
+        let mut files = Vec::new();
+        for id in [
+            &FOLDERID_CommonPrograms,
+            &FOLDERID_Programs,
+            &FOLDERID_Desktop,
+            &FOLDERID_PublicDesktop,
+        ] {
+            if let Some(dir) = known_folder(id) {
+                collect_shortcuts(&dir, &mut files);
+            }
+        }
+        let mut map = HashMap::new();
+        for path in files {
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")) {
+                continue;
+            }
+            if let Some((url, icon)) = read_url_file(&path) {
+                if !icon.is_empty() {
+                    map.entry(url.to_ascii_lowercase()).or_insert(icon);
+                }
+            }
+        }
+        map
+    })
+}
+
+fn steam_appid_from_url(url: &str) -> Option<&str> {
+    let lower = url.trim();
+    let rest = lower
+        .strip_prefix("steam://rungameid/")
+        .or_else(|| lower.strip_prefix("steam://run/"))?;
+    let id = rest.split(['/', '?', '#']).next()?.trim();
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then_some(id)
+}
+
+fn read_reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE,
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut bytes = 0u32;
+        let query_ok = RegQueryValueExW(
+            hkey,
+            &HSTRING::from(value),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut bytes),
+        )
+        .is_ok();
+        let mut out = None;
+        if query_ok && bytes >= 2 && (kind == REG_SZ || kind == REG_EXPAND_SZ) {
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                &HSTRING::from(value),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut bytes),
+            )
+            .is_ok()
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                if !s.is_empty() {
+                    out = Some(expand_env_vars(&s));
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+fn resolve_steam_icon(appid: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    for (root, path) in [
+        (HKEY_LOCAL_MACHINE, format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {appid}")),
+        (HKEY_LOCAL_MACHINE, format!(r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {appid}")),
+        (HKEY_CURRENT_USER, format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {appid}")),
+    ] {
+        if let Some(icon) = read_reg_string(root, &path, "DisplayIcon") {
+            let (file, _) = split_icon_location(&icon);
+            if Path::new(file).exists() {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+fn epic_app_token_from_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let idx = lower.find("com.epicgames.launcher://apps/")?;
+    let tail = &url[idx + "com.epicgames.launcher://apps/".len()..];
+    let seg = tail.split(['?', '#', '&']).next()?.trim();
+    if seg.is_empty() {
+        return None;
+    }
+    // Decode `%3A` / `%3a` namespace separators (`ns:item:AppName` -> `AppName`).
+    let decoded = seg.replace("%3A", ":").replace("%3a", ":");
+    let last = decoded.rsplit(':').next().unwrap_or(&decoded).trim();
+    (!last.is_empty()).then(|| last.to_string())
+}
+
+fn resolve_epic_icon(url: &str) -> Option<String> {
+    let token = epic_app_token_from_url(url)?;
+    let manifests = PathBuf::from(std::env::var_os("ProgramData")?)
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
+    let entries = std::fs::read_dir(manifests).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("item")) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let matches_app = [
+            doc["AppName"].as_str(),
+            doc["MainGameAppName"].as_str(),
+            doc["CatalogItemId"].as_str(),
+            doc["DisplayName"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.eq_ignore_ascii_case(&token));
+        if !matches_app {
+            continue;
+        }
+        let Some(install) = doc["InstallLocation"].as_str() else { continue };
+        let Some(exe) = doc["LaunchExecutable"].as_str() else { continue };
+        let full = Path::new(install).join(exe);
+        if full.exists() {
+            return Some(full.display().to_string());
+        }
+    }
+    None
+}
+
+/// Resolves an on-disk icon location for custom-protocol URLs (`steam://`, `com.epicgames.launcher://`,
+/// etc.) using Start Menu / Desktop `.url` files, Steam Uninstall registry, and Epic manifests.
+fn resolve_protocol_icon(target: &str) -> Option<String> {
+    let key = target.trim().to_ascii_lowercase();
+    if let Some(found) = url_shortcut_icon_index().get(&key) {
+        let (file, _) = split_icon_location(found);
+        if Path::new(file).exists() {
+            return Some(found.clone());
+        }
+    }
+    if let Some(appid) = steam_appid_from_url(&key) {
+        if let Some(found) = resolve_steam_icon(appid) {
+            return Some(found);
+        }
+    }
+    if key.starts_with("com.epicgames.launcher://") {
+        if let Some(found) = resolve_epic_icon(target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Extracts a public hostname suitable for HTTPS favicon lookup; rejects localhost, raw IPs,
+/// and single-label intranet names so private hosts are never queried over the internet.
+fn public_favicon_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn fetch_http_bytes(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Networking::WinInet::{
+        HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
+        InternetSetOptionW, HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE,
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_COOKIES, INTERNET_FLAG_RELOAD,
+        INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
+        INTERNET_OPTION_RECEIVE_TIMEOUT,
+    };
+    unsafe {
+        let session = InternetOpenW(w!("UniDTK/1.0"), INTERNET_OPEN_TYPE_PRECONFIG.0, None, None, 0);
+        if session.is_null() {
+            return None;
+        }
+        let timeout_ms: u32 = 3000;
+        let _ = InternetSetOptionW(
+            Some(session),
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            Some(&timeout_ms as *const u32 as *const _),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = InternetSetOptionW(
+            Some(session),
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+            Some(&timeout_ms as *const u32 as *const _),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let handle = InternetOpenUrlW(
+            session,
+            &HSTRING::from(url),
+            None,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES,
+            0,
+        );
+        if handle.is_null() {
+            let _ = InternetCloseHandle(session);
+            return None;
+        }
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let status_ok = HttpQueryInfoW(
+            handle,
+            HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+            Some(&mut status as *mut u32 as *mut _),
+            &mut status_len,
+            None,
+        )
+        .is_ok()
+            && (200..300).contains(&status);
+        let mut out = Vec::new();
+        if status_ok {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let mut read = 0u32;
+                if InternetReadFile(handle, chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut read).is_err()
+                    || read == 0
+                {
+                    break;
+                }
+                if out.len() + read as usize > max_bytes {
+                    out.clear();
+                    break;
+                }
+                out.extend_from_slice(&chunk[..read as usize]);
+            }
+        }
+        let _ = InternetCloseHandle(handle);
+        let _ = InternetCloseHandle(session);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// Decodes a PNG buffer into straight-alpha BGRA pixels.
+fn decode_png_to_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > 512 || info.height > 512 {
+        return None;
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..frame.buffer_size()];
+    let (w, h) = (frame.width, frame.height);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    match frame.color_type {
+        png::ColorType::Rgba => {
+            for px in raw.chunks_exact(4) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in raw.chunks_exact(3) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.chunks_exact(2) {
+                bgra.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                bgra.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+    (bgra.len() == (w * h * 4) as usize).then_some((w, h, bgra))
+}
+
+/// Extracts the largest PNG frame embedded inside a `.ico` buffer, if any.
+fn extract_png_from_ico(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 6 || bytes[0..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count.min(32) {
+        let off = 6 + i * 16;
+        let entry = bytes.get(off..off + 16)?;
+        let w = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let img_off = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let slice = bytes.get(img_off..img_off.checked_add(size)?)?;
+        if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if best.is_none_or(|(bw, _)| w > bw) {
+                best = Some((w, slice));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn decode_favicon_bytes(bytes: &[u8], size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_to_bgra(bytes);
+    }
+    if let Some(png_slice) = extract_png_from_ico(bytes) {
+        if let Some(decoded) = decode_png_to_bgra(png_slice) {
+            return Some(decoded);
+        }
+    }
+    if bytes.len() >= 6 && bytes[0..4] == [0, 0, 1, 0] {
+        let tmp = unidtk_api::paths::cache_dir()
+            .join("icons")
+            .join(format!("tmp_fav_{}_{:?}.ico", std::process::id(), std::thread::current().id()));
+        if let Some(dir) = tmp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let tmp_str = tmp.display().to_string();
+            let extracted = with_com(move || extract_icon(&tmp_str, size)).ok().and_then(Result::ok);
+            let _ = std::fs::remove_file(&tmp);
+            return extracted;
+        }
+    }
+    None
+}
+
+fn fetch_web_favicon(url: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let host = public_favicon_host(url)?;
+    let (cache_path, miss_path) = favicon_cache_paths(&host, size);
+    if let Some(hit) = read_cached(&cache_path) {
+        return Some(hit);
+    }
+    // Negative-cache misses for 24 h so offline or unreachable domains never stall.
+    if let Ok(meta) = std::fs::metadata(&miss_path) {
+        if let Ok(age) = meta.modified().and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock"))) {
+            if age < std::time::Duration::from_secs(24 * 60 * 60) {
+                return None;
+            }
+        }
+    }
+    let candidates = [
+        format!("https://www.google.com/s2/favicons?domain={host}&sz=64"),
+        format!("https://{host}/favicon.ico"),
+    ];
+    for candidate in candidates {
+        if let Some(bytes) = fetch_http_bytes(&candidate, 256 * 1024) {
+            if let Some(decoded) = decode_favicon_bytes(&bytes, size) {
+                let _ = std::fs::remove_file(&miss_path);
+                write_cached(&cache_path, decoded.0, decoded.1, &decoded.2);
+                return Some(decoded);
+            }
+        }
+    }
+    if let Some(dir) = miss_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&miss_path, b"0");
+    None
 }
 
 /// Cache layout: width and height as u32 LE, then the BGRA pixels.
@@ -349,6 +879,84 @@ fn write_cached(path: &Path, w: u32, h: u32, pixels: &[u8]) {
     bytes.extend_from_slice(&h.to_le_bytes());
     bytes.extend_from_slice(pixels);
     let _ = std::fs::write(path, bytes);
+}
+
+/// Extracts an icon at a non-zero resource `index` (e.g. `shell32.dll,4` or `app.exe,-101`)
+/// using `PrivateExtractIconsW` + GDI DIBits.
+fn extract_indexed_icon(path: &str, index: i32, size: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+    };
+    let mut wide = [0u16; 260];
+    let units: Vec<u16> = path.encode_utf16().collect();
+    if units.is_empty() || units.len() >= wide.len() {
+        return Err(format!("indexed icon {path},{index}: path exceeds MAX_PATH"));
+    }
+    wide[..units.len()].copy_from_slice(&units);
+    unsafe {
+        let mut hicon = [HICON::default()];
+        let mut icon_id = [0u32];
+        let count = PrivateExtractIconsW(
+            &wide,
+            index,
+            size as i32,
+            size as i32,
+            Some(&mut hicon),
+            Some(icon_id.as_mut_ptr()),
+            0,
+        );
+        if count == 0 || hicon[0].is_invalid() {
+            return Err(format!("indexed icon {path},{index}: not found"));
+        }
+        let mut info = ICONINFO::default();
+        let ok = GetIconInfo(hicon[0], &mut info).is_ok();
+        let _ = DestroyIcon(hicon[0]);
+        if !ok || info.hbmColor.is_invalid() {
+            if !info.hbmColor.is_invalid() { let _ = DeleteObject(info.hbmColor); }
+            if !info.hbmMask.is_invalid() { let _ = DeleteObject(info.hbmMask); }
+            return Err(format!("indexed icon {path},{index}: no color bitmap"));
+        }
+        let mut bm = BITMAP::default();
+        GetObjectW(info.hbmColor, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let (w, h) = (bm.bmWidth.max(0) as u32, bm.bmHeight.unsigned_abs());
+        let mut header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let lines = GetDIBits(dc, info.hbmColor, 0, h, Some(pixels.as_mut_ptr() as *mut _), &mut header, DIB_RGB_COLORS);
+        let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+        if lines > 0 && !has_alpha && !info.hbmMask.is_invalid() {
+            let mut mask = vec![0u8; (w * h * 4) as usize];
+            if GetDIBits(dc, info.hbmMask, 0, h, Some(mask.as_mut_ptr() as *mut _), &mut header, DIB_RGB_COLORS) > 0 {
+                for (px, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                    px[3] = if m[0] == 0 { 255 } else { 0 };
+                }
+            }
+        }
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(info.hbmColor);
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        if lines == 0 || w == 0 {
+            return Err(format!("indexed icon {path},{index}: no pixels"));
+        }
+        Ok((w, h, pixels))
+    }
 }
 
 /// The icon Explorer draws for `target`. Must run inside [`with_com`].
@@ -407,22 +1015,85 @@ fn extract_icon(target: &str, size: u32) -> Result<(u32, u32, Vec<u8>), String> 
     }
 }
 
-pub fn icon(target: String, size: u32) -> Result<Option<IconPixels>, String> {
-    let on_disk = !is_url(&target) && Path::new(&target).exists();
-    if target.is_empty() || !(on_disk || is_packaged_app(&target)) {
+fn extract_from_source(source: &str, size: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let (file, index) = split_icon_location(source);
+    if index != 0 {
+        if let Ok(hit) = extract_indexed_icon(file, index, size) {
+            return Ok(hit);
+        }
+    }
+    let owned = file.to_string();
+    with_com(move || extract_icon(&owned, size))?
+}
+
+pub fn icon(target: String, icon_hint: Option<String>, size: u32) -> Result<Option<IconPixels>, String> {
+    let size = size.clamp(16, 256);
+    // 1. Explicit icon hint from `.url` (`IconFile=`) or `.lnk` (`GetIconLocation`).
+    if let Some(hint) = icon_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_env_vars(hint);
+        let (file, _) = split_icon_location(&expanded);
+        if !file.is_empty() && Path::new(file).exists() {
+            let cache = icon_cache_path(&expanded, size);
+            let pixels = match read_cached(&cache) {
+                Some(hit) => Some(hit),
+                None => match extract_from_source(&expanded, size) {
+                    Ok(fresh) => {
+                        write_cached(&cache, fresh.0, fresh.1, &fresh.2);
+                        Some(fresh)
+                    }
+                    Err(_) => None,
+                },
+            };
+            if let Some((w, h, bgra)) = pixels {
+                return Ok(Some(IconPixels { width: w, height: h, bgra: base64(&bgra) }));
+            }
+        }
+    }
+
+    if target.is_empty() {
         return Ok(None);
     }
-    let size = size.clamp(16, 256);
-    let cache = icon_cache_path(&target, size);
-    let (w, h, pixels) = match read_cached(&cache) {
-        Some(hit) => hit,
-        None => {
-            let fresh = with_com(move || extract_icon(&target, size))??;
-            write_cached(&cache, fresh.0, fresh.1, &fresh.2);
-            fresh
+
+    // 2. Packaged Store apps (`shell:AppsFolder\...`) and local paths (`.exe`, `.ico`, files, folders).
+    let on_disk = !is_url(&target) && Path::new(&target).exists();
+    if on_disk || is_packaged_app(&target) {
+        let cache = icon_cache_path(&target, size);
+        let (w, h, pixels) = match read_cached(&cache) {
+            Some(hit) => hit,
+            None => {
+                let fresh = extract_from_source(&target, size)?;
+                write_cached(&cache, fresh.0, fresh.1, &fresh.2);
+                fresh
+            }
+        };
+        return Ok(Some(IconPixels { width: w, height: h, bgra: base64(&pixels) }));
+    }
+
+    // 3. Custom-protocol URLs (`steam://`, `com.epicgames.launcher://`, etc.) via `.url` / registry / manifests.
+    if is_url(&target) {
+        if let Some(resolved) = resolve_protocol_icon(&target) {
+            let cache = icon_cache_path(&resolved, size);
+            let pixels = match read_cached(&cache) {
+                Some(hit) => Some(hit),
+                None => match extract_from_source(&resolved, size) {
+                    Ok(fresh) => {
+                        write_cached(&cache, fresh.0, fresh.1, &fresh.2);
+                        Some(fresh)
+                    }
+                    Err(_) => None,
+                },
+            };
+            if let Some((w, h, bgra)) = pixels {
+                return Ok(Some(IconPixels { width: w, height: h, bgra: base64(&bgra) }));
+            }
         }
-    };
-    Ok(Some(IconPixels { width: w, height: h, bgra: base64(&pixels) }))
+        // 4. Public HTTP(S) website favicons, cached locally on disk.
+        if let Some((w, h, bgra)) = fetch_web_favicon(&target, size) {
+            return Ok(Some(IconPixels { width: w, height: h, bgra: base64(&bgra) }));
+        }
+    }
+
+    Ok(None)
 }
 
 // ─── One-time move off copied `.lnk` files ──────────────────────────────────
@@ -469,6 +1140,7 @@ pub fn migrate_copied_shortcuts(db: &crate::unidtk_db::UniDtkDatabase) -> Result
                 item.target = draft.target.clone();
                 item.args = draft.args.clone();
                 item.kind = draft.kind.clone();
+                item.icon = draft.icon.clone();
                 moved.push(copy.clone());
                 changed = true;
             }
@@ -559,5 +1231,36 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(&[0xff, 0xfe, 0xfd, 0x00]), "//79AA==");
+    }
+
+    #[test]
+    fn url_shortcut_parser_keeps_icon_file_and_index() {
+        let ini = "[InternetShortcut]\r\nURL=steam://rungameid/3241660\r\nIconIndex=0\r\nIconFile=C:\\Program Files (x86)\\Steam\\steam\\games\\abc.ico\r\n";
+        let (url, icon) = parse_url_text(ini).unwrap();
+        assert_eq!(url, "steam://rungameid/3241660");
+        assert_eq!(icon, r"C:\Program Files (x86)\Steam\steam\games\abc.ico");
+
+        let ini_idx = "[InternetShortcut]\nurl=https://example.com\niconfile=\"C:\\Icons\\pack.dll\"\niconindex=3\n";
+        let (url2, icon2) = parse_url_text(ini_idx).unwrap();
+        assert_eq!(url2, "https://example.com");
+        assert_eq!(icon2, r"C:\Icons\pack.dll,3");
+        assert_eq!(split_icon_location(&icon2), (r"C:\Icons\pack.dll", 3));
+        assert_eq!(split_icon_location(r"C:\Icons\a,b.ico"), (r"C:\Icons\a,b.ico", 0));
+    }
+
+    #[test]
+    fn protocol_and_favicon_host_extractors_validate_inputs() {
+        assert_eq!(steam_appid_from_url("steam://rungameid/3241660"), Some("3241660"));
+        assert_eq!(steam_appid_from_url("steam://run/730"), Some("730"));
+        assert_eq!(steam_appid_from_url("steam://open/main"), None);
+        assert_eq!(
+            epic_app_token_from_url("com.epicgames.launcher://apps/fn%3A4fe75b%3AFortnite?action=launch"),
+            Some("Fortnite".into())
+        );
+        assert_eq!(public_favicon_host("https://chatgpt.com/c/123"), Some("chatgpt.com".into()));
+        assert_eq!(public_favicon_host("http://127.0.0.1:8080/a"), None);
+        assert_eq!(public_favicon_host("http://localhost:3000"), None);
+        assert_eq!(public_favicon_host("https://intranet/home"), None);
+        assert_eq!(public_favicon_host("steam://rungameid/1"), None);
     }
 }

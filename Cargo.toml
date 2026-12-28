@@ -13,16 +13,48 @@ members = [
   "toolchain",
   "core/api",
   # The native UI engine, copied from Rune (see core/rune/UPSTREAM.md).
-  "core/rune/rune",
-  "core/rune/rune-motion",
-  "core/rune/rune-taffy",
-  "core/rune/rune-staging",
-  "core/rune/rune-fx",
-  "core/rune/rune-light",
-  "core/rune/rune-notify",
-  "core/rune/rune-i18n",
   "core/rune/procwatch",
-  "core/rune/rune-perf",
+  "core/rune/rune",
+  "core/rune/rune-a11y",
+  "core/rune/rune-alloc",
+  "core/rune/rune-codecs",
+  "core/rune/rune-core",
+  "core/rune/rune-deflate",
+  "core/rune/rune-edit",
+  "core/rune/rune-el",
+  "core/rune/rune-font",
+  "core/rune/rune-gpu",
+  "core/rune/rune-host",
+  "core/rune/rune-image",
+  "core/rune/rune-jpeg",
+  "core/rune/rune-json",
+  "core/rune/rune-justify",
+  "core/rune/rune-layout",
+  "core/rune/rune-media-av",
+  "core/rune/rune-media-surface",
+  "core/rune/rune-motion",
+  "core/rune/rune-paint",
+  "core/rune/rune-present",
+  "core/rune/rune-render-core",
+  "core/rune/rune-render-fx",
+  "core/rune/rune-runtime",
+  "core/rune/rune-runtime-a11y",
+  "core/rune/rune-runtime-paint",
+  "core/rune/rune-shape",
+  "core/rune/rune-shell",
+  "core/rune/rune-staging",
+  "core/rune/rune-svg",
+  "core/rune/rune-text",
+  "core/rune/rune-text-fonts",
+  "core/rune/rune-text-raster",
+  "core/rune/rune-text-types",
+  "core/rune/rune-transfer",
+  "core/rune/rune-unicode",
+  "core/rune/rune-vector",
+  "core/rune/rune-webp",
+  "core/rune/rune-win-com",
+  "core/rune/rune-win32",
+  "core/rune/rune-window",
 ]
 
 # Inherited by the Rune crates only: each opts in with `.workspace = true`.
@@ -30,22 +62,88 @@ members = [
 edition = "2024"
 license = "MIT"
 
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["min_const_generics"] }
+procwatch = { path = "core/rune/procwatch" }
+raw-window-handle = "0.6"
+rune-a11y = { path = "core/rune/rune-a11y" }
+rune-alloc = { path = "core/rune/rune-alloc" }
+rune-codecs = { path = "core/rune/rune-codecs" }
+rune-core = { path = "core/rune/rune-core", default-features = false }
+rune-deflate = { path = "core/rune/rune-deflate" }
+rune-edit = { path = "core/rune/rune-edit", default-features = false }
+rune-el = { path = "core/rune/rune-el", default-features = false }
+rune-font = { path = "core/rune/rune-font", default-features = false }
+rune-gpu = { path = "core/rune/rune-gpu", default-features = false }
+rune-host = { path = "core/rune/rune-host", default-features = false }
+rune-image = { path = "core/rune/rune-image", default-features = false }
+rune-jpeg = { path = "core/rune/rune-jpeg" }
+rune-json = { path = "core/rune/rune-json" }
+rune-justify = { path = "core/rune/rune-justify" }
+rune-layout = { path = "core/rune/rune-layout", default-features = false, features = ["block-layout"] }
+rune-media-av = { path = "core/rune/rune-media-av", default-features = false }
+rune-media-surface = { path = "core/rune/rune-media-surface", default-features = false }
+rune-motion = { path = "core/rune/rune-motion" }
+rune-paint = { path = "core/rune/rune-paint" }
+rune-present = { path = "core/rune/rune-present", default-features = false }
+rune-render-core = { path = "core/rune/rune-render-core", default-features = false }
+rune-render-fx = { path = "core/rune/rune-render-fx", default-features = false }
+rune-runtime = { path = "core/rune/rune-runtime", default-features = false }
+rune-runtime-a11y = { path = "core/rune/rune-runtime-a11y", default-features = false }
+rune-runtime-paint = { path = "core/rune/rune-runtime-paint", default-features = false }
+rune-shape = { path = "core/rune/rune-shape" }
+rune-shell = { path = "core/rune/rune-shell", default-features = false }
+rune-staging = { path = "core/rune/rune-staging" }
+rune-svg = { path = "core/rune/rune-svg", default-features = false }
+rune-text = { path = "core/rune/rune-text", default-features = false }
+rune-text-fonts = { path = "core/rune/rune-text-fonts", default-features = false }
+rune-text-raster = { path = "core/rune/rune-text-raster", default-features = false }
+rune-text-types = { path = "core/rune/rune-text-types" }
+rune-transfer = { path = "core/rune/rune-transfer", default-features = false }
+rune-unicode = { path = "core/rune/rune-unicode" }
+rune-vector = { path = "core/rune/rune-vector", default-features = false }
+rune-webp = { path = "core/rune/rune-webp" }
+rune-win-com = { path = "core/rune/rune-win-com" }
+rune-win32 = { path = "core/rune/rune-win32" }
+rune-window = { path = "core/rune/rune-window", default-features = false }
+serde = "1"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-unsafe_code = "allow"
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rune_wasm_split)'] }
 
 [workspace.lints.clippy]
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
+disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+expect_used = "allow"
+let_underscore_must_use = "deny"
 todo = "warn"
-unwrap_used = "warn"
-undocumented_unsafe_blocks = "warn"
-let_underscore_must_use = "warn"
-disallowed_methods = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "allow"
+assertions_on_constants = "allow"
+chunks_exact_to_as_chunks = "allow"
+cloned_ref_to_slice_refs = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
+enum_variant_names = "allow"
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+len_zero = "allow"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+needless_borrows_for_generic_args = "allow"
+needless_range_loop = "allow"
+ptr_arg = "allow"
+result_large_err = "allow"
+single_range_in_vec_init = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+wrong_self_convention = "allow"
 
 # Every module lives behind the `unidtk-api` contract and is an ordinary path
 # dependency of the application package (which makes it a workspace member
@@ -53,12 +151,32 @@ disallowed_methods = "warn"
 # `music`) are now the crate `unidtk-mod-mp3-player`.
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 16
 strip = true
 panic = "unwind"
 incremental = false
+
+# Keep hot rendering, layout, vector, text rasterization, and image decode crates at full speed.
+[profile.release.package.rune-gpu]
+opt-level = 3
+[profile.release.package.rune-render-core]
+opt-level = 3
+[profile.release.package.rune-render-fx]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-text-raster]
+opt-level = 3
+[profile.release.package.rune-image]
+opt-level = 3
+[profile.release.package.rune-layout]
+opt-level = 3
+[profile.release.package.rune-vector]
+opt-level = 3
+[profile.release.package.rune-svg]
+opt-level = 3
 
 [profile.dev]
 opt-level = 0
@@ -66,10 +184,3 @@ debug = 1
 
 [profile.dev.package."*"]
 opt-level = 3
-
-# Vendored wgpu-hal 30.0.1 with two surgical Windows cold-boot patches:
-# 1. `dx12::Instance::expose_adapter` so Rune's `gpu::pick::dxgi` avoids waking
-#    WARP and non-display adapters via `enumerate_adapters`.
-# 2. Lazy `d3dcompiler_47.dll` load in `CompilerFxc` when precompiled DXBC hits.
-[patch.crates-io]
-wgpu-hal = { path = "core/rune/vendor/wgpu-hal" }

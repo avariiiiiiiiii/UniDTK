@@ -148,6 +148,21 @@ pub(crate) fn is_desktop_class(hwnd: HWND) -> bool {
         || matches_utf16(s, "SHELLDLL_DefView")
 }
 
+/// Windows' transient `Win+Space` / taskbar input-language switcher overlay.
+/// It briefly takes foreground during layout switching and must never be treated
+/// as the user switching away to a foreign application.
+#[inline]
+pub(crate) fn is_input_switch_class(hwnd: HWND) -> bool {
+    let mut class_name = [0u16; 64];
+    let len = unsafe { WindowsAndMessaging::GetClassNameW(hwnd, &mut class_name) } as usize;
+    if len == 0 {
+        return false;
+    }
+    let s = &class_name[..len];
+    matches_utf16(s, "Shell_InputSwitchTopLevelWindow")
+        || matches_utf16(s, "Shell_InputSwitchDismissOverlayWindow")
+}
+
 fn get_current_mouse_wparam() -> usize {
     let mut flags = 0usize;
     unsafe {
@@ -217,12 +232,16 @@ fn send_mouse_input(msg: u32, point: POINT, w_param: WPARAM) {
                 if action == NativePointerAction::KeepFocusHostOwnsClick {
                     if !crate::hotkeys::is_win_space_held() {
                         let fg = WindowsAndMessaging::GetForegroundWindow();
-                        if !HWND::is_invalid(&fg) && !is_desktop_class(fg) {
-                            let mut pid = 0u32;
-                            let tid = WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
-                            if pid != std::process::id() && !crate::hotkeys::is_host_pid(pid) && tid != 0 {
-                                let hkl = KeyboardAndMouse::GetKeyboardLayout(tid);
-                                crate::layout::note_foreign_hkl(hkl.0 as isize);
+                        if !HWND::is_invalid(&fg) && !is_input_switch_class(fg) {
+                            if is_desktop_class(fg) {
+                                crate::layout::seed_desktop_baseline(fg);
+                            } else {
+                                let mut pid = 0u32;
+                                let tid = WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+                                if pid != std::process::id() && !crate::hotkeys::is_host_pid(pid) && tid != 0 {
+                                    let hkl = KeyboardAndMouse::GetKeyboardLayout(tid);
+                                    crate::layout::note_foreign_hkl(hkl.0 as isize);
+                                }
                             }
                         }
                     }

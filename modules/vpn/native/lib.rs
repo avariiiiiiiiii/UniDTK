@@ -641,7 +641,7 @@ impl Vpn {
                     vpn.picker_rect.set(rect);
                     act.tx.live_only();
                 }));
-                button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
+                button = button.on_press(v.on(move |vpn: &mut Vpn, act| {
                     if vpn.busy || vpn.connecting() || !vpn.visible || vpn.subscription_revision != revision {
                         return;
                     }
@@ -737,7 +737,7 @@ impl Vpn {
                     .hover(theme.bg_elevated.alpha(0.14))
                     .child(text(label).font(accent(theme, 9.6).tracking(0.96)).color(if busy { ink.alpha(0.6) } else { ink }));
                 if !busy {
-                    button = button.on_press_tx(v.on(move |vpn: &mut Vpn, act| {
+                    button = button.on_press(v.on(move |vpn: &mut Vpn, act| {
                         if no_servers { vpn.refetch(revision, act) } else { vpn.ping_all(revision, act) }
                     }));
                 }
@@ -794,7 +794,7 @@ impl Vpn {
                         .child(badge)
                         .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
                         .enter_delay(if v.motion.reduced { 0.0 } else { row_index as f32 * 0.022 })
-                        .on_press_tx(v.on(move |vpn: &mut Vpn, act| {
+                        .on_press(v.on(move |vpn: &mut Vpn, act| {
                             if vpn.menu_is_current(revision) {
                                 vpn.menu = false;
                                 act.close_popup("vpn-menu");
@@ -849,7 +849,7 @@ fn switch(v: &View<'_>, key: String, on: bool, disabled: bool, press: impl Fn(&m
         .opacity(if disabled { 0.6 } else { 1.0 })
         .child(track);
     if !disabled {
-        toggle = toggle.on_press_tx(v.on(press));
+        toggle = toggle.on_press(v.on(press));
     }
     toggle
 }

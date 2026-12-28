@@ -1,0 +1,36 @@
+[package]
+name = "rune-runtime-a11y"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Platform-free accessibility tree builder, audit rules, semantic actions, browser DOM accessibility mirror, and static HTML/CSS exporter for Rune."
+
+[features]
+default = ["a11y-tree", "accessibility", "text-edit"]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+accessibility = ["a11y-tree", "rune-el/accessibility", "rune-runtime/accessibility"]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+headless = ["static-html-snapshot", "rune-el/headless", "rune-runtime/headless"]
+json = ["rune-core/json", "rune-el/json", "rune-runtime/json"]
+static-html-snapshot = ["rune-el/static-html-snapshot", "rune-runtime/static-html-snapshot"]
+test-helpers = ["a11y-tree", "devtools", "headless", "rune-el/test-helpers", "rune-runtime/test-helpers"]
+text-edit = ["rune-el/text-edit", "rune-runtime/text-edit"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+
+[dependencies]
+procwatch = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-layout = { workspace = true }
+rune-motion = { workspace = true }
+rune-runtime = { workspace = true }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

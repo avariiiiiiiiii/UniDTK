@@ -1,0 +1,44 @@
+[package]
+name = "rune-gpu"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and pure-data WGSL compiler hook table for Rune."
+
+[features]
+default = ["effects-shaders", "uber-shaders"]
+metal-backend = []
+metal-wgsl-compiler = ["wgsl-compiler"]
+effects-shaders = []
+uber-shaders = []
+wgsl-compiler = []
+test-gpu-counters = []
+test-gpu-noop = []
+test-shader-archives = []
+direct-dx12 = []
+direct-vulkan = []
+direct-webgpu = []
+gles = []
+metal-ray-query = []
+webgl = []
+wgpu-metal-fallback = []
+wgpu-webgpu = []
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
+rune-alloc = { workspace = true }
+rune-core = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win-com = { workspace = true }
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

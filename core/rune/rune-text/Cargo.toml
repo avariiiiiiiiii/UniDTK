@@ -1,0 +1,55 @@
+[package]
+name = "rune-text"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
+
+[features]
+default = ["text-full", "embedded-fonts", "icons", "png", "svg", "aat", "autohint", "tt-hinting", "rune-image/default"]
+text-full = ["dep:procwatch", "dep:rune-core", "dep:rune-font", "dep:rune-image", "dep:rune-justify", "dep:rune-motion", "dep:rune-paint", "dep:rune-svg", "dep:rune-text-fonts", "dep:rune-text-raster", "dep:rune-text-types", "dep:rune-unicode", "dep:rune-win32", "rune-image/runtime", "rune-text-types/full-raster"]
+text-system-core = ["dep:rune-core", "dep:rune-win32"]
+lite-api = ["dep:rune-core", "dep:rune-image", "dep:rune-motion", "dep:rune-paint", "dep:rune-shape", "dep:rune-text-types"]
+text-system = ["text-system-core", "lite-api"]
+web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
+embedded-sans = ["text-full", "rune-text-fonts/embedded-sans"]
+embedded-inter = ["embedded-sans"]
+embedded-mono = ["text-full", "rune-text-fonts/embedded-mono"]
+aat = ["text-full", "rune-font?/aat"]
+autohint = ["text-full", "rune-font?/autohint"]
+tt-hinting = ["text-full", "rune-font?/tt-hinting"]
+segmenter-dictionaries = []
+apple-private-apis = []
+png = ["text-full", "rune-image/png", "rune-text-raster/png"]
+icons = ["text-full", "rune-text-raster?/icons"]
+svg = ["text-full", "icons", "rune-image/svg", "rune-svg/svg", "rune-text-raster/svg"]
+woff2 = ["text-full", "rune-text-fonts/woff2"]
+autohint-shaping = ["text-full"]
+test-hooks = ["rune-text-fonts?/test-hooks"]
+
+[dependencies]
+procwatch = { workspace = true, optional = true }
+rune-core = { workspace = true, optional = true }
+rune-font = { workspace = true, optional = true }
+rune-image = { workspace = true, optional = true }
+rune-justify = { workspace = true, optional = true }
+rune-motion = { workspace = true, optional = true }
+rune-paint = { workspace = true, optional = true }
+rune-shape = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
+rune-text-fonts = { workspace = true, optional = true }
+rune-text-raster = { workspace = true, optional = true }
+rune-text-types = { workspace = true, optional = true }
+rune-unicode = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

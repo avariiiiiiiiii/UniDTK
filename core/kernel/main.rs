@@ -342,8 +342,30 @@ pub(crate) fn apply_module_enabled(
     Ok(())
 }
 
-pub(crate) fn open_explorer_at(_app: &KernelHandle, path: Option<String>) {
+pub(crate) fn open_explorer_at(_app: &KernelHandle, db: &UniDtkDatabase, path: Option<String>) {
     let target_path = path.unwrap_or_default();
+    let explorer_disabled = db
+        .get_disabled_modules()
+        .map(|list| list.iter().any(|id| id == "explorer"))
+        .unwrap_or(false);
+    if explorer_disabled {
+        log_line(format!("open_explorer: module disabled, falling back to OS explorer for {target_path}"));
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            if !target_path.is_empty() {
+                if std::path::Path::new(&target_path).is_file() {
+                    let mut arg = std::ffi::OsString::from("/select,");
+                    arg.push(&target_path);
+                    cmd.arg(arg);
+                } else {
+                    cmd.arg(&target_path);
+                }
+            }
+            let _ = cmd.spawn();
+        }
+        return;
+    }
     log_line(format!("open_explorer: path={target_path}"));
     unidtk_api::emit("explorer-open", serde_json::json!(target_path));
 }

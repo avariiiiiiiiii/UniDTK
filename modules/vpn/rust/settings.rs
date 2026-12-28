@@ -209,13 +209,43 @@ impl SettingsStore {
     }
 
     /// One subscription's servers as last fetched; used for stale-while-revalidate startup and transport failures.
+    /// Automatically upgrades pre-migration cached entries that stored an inline `xray` profile into
+    /// native `sing-box` records (`tls_fragment` / `xhttp` / `ws` / `grpc`) so cached profiles keep working
+    /// without a manual refresh.
     pub(super) fn load_servers_cache(&self, id: &str) -> Vec<VpnServer> {
-        self.db
-            .kv_get(&format!("{CACHE_PREFIX}{id}"))
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let Some(bytes) = self.db.kv_get(&format!("{CACHE_PREFIX}{id}")).ok().flatten() else {
+            return Vec::new();
+        };
+        let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
+            return Vec::new();
+        };
+        let mut servers = Vec::with_capacity(rows.len());
+        let mut migrated = false;
+        for row in rows {
+            if let Some(profile) = row.get("xray").filter(|v| !v.is_null()) {
+                migrated = true;
+                if let Some(mut upgraded) = super::subscription::convert_xray_profile(profile) {
+                    if let Some(tag) = row.get("tag").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        upgraded.tag = tag.to_string();
+                    }
+                    if let Some(key) = row.get("key").and_then(|v| v.as_str()) {
+                        upgraded.key = key.to_string();
+                    }
+                    if let Some(group) = row.get("group").and_then(|v| v.as_str()) {
+                        upgraded.group = group.to_string();
+                    }
+                    servers.push(upgraded);
+                }
+            } else if let Ok(server) = serde_json::from_value::<VpnServer>(row) {
+                servers.push(server);
+            } else {
+                migrated = true;
+            }
+        }
+        if migrated {
+            let _ = self.save_servers_cache(id, &servers);
+        }
+        servers
     }
 
     /// Removes the caches of subscriptions that are gone, and the single cache of the

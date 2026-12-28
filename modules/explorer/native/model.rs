@@ -257,6 +257,13 @@ pub enum CtxAction {
     Refresh,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerMode {
+    pub id: u64,
+    pub folder: bool,
+    pub title: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreviewData {
     pub path: String,
@@ -315,6 +322,8 @@ pub struct Model {
     pub search_seq: u64,
     pub busy_label: Option<String>,
     pub last_click: Option<(String, std::time::Instant)>,
+    pub picker: Option<PickerMode>,
+    pub pending_reveal_file: Option<String>,
 }
 
 impl Default for Model {
@@ -351,6 +360,8 @@ impl Default for Model {
             search_seq: 0,
             busy_label: None,
             last_click: None,
+            picker: None,
+            pending_reveal_file: None,
         }
     }
 }
@@ -389,6 +400,45 @@ impl Model {
             .iter()
             .filter_map(|i| i.file_size)
             .sum()
+    }
+
+    /// Resolves the currently pickable file or folder path when `picker` mode is active.
+    pub fn picker_candidate(&self) -> Option<String> {
+        let picker = self.picker.as_ref()?;
+        let tab = self.tab();
+        let single_selected = self
+            .focus_path
+            .as_deref()
+            .filter(|p| self.selected.contains(*p))
+            .or_else(|| {
+                (self.selected.len() == 1)
+                    .then(|| self.selected.iter().next().map(String::as_str))
+                    .flatten()
+            });
+        if picker.folder {
+            if let Some(sel) = single_selected {
+                if tab.items.iter().any(|i| i.path == sel && i.is_dir) {
+                    return Some(sel.to_string());
+                }
+            }
+            if tab.path != MY_PC {
+                return Some(tab.path.clone());
+            }
+            None
+        } else {
+            let sel = single_selected?;
+            if self.search_active {
+                return self
+                    .search_results
+                    .iter()
+                    .find(|h| h.path == sel && !h.is_dir)
+                    .map(|h| h.path.clone());
+            }
+            tab.items
+                .iter()
+                .find(|i| i.path == sel && !i.is_dir)
+                .map(|i| i.path.clone())
+        }
     }
 }
 

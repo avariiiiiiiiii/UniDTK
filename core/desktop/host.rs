@@ -16,9 +16,9 @@ use crate::ws_client::{HostRegistrationInfo, Inbound, LinkConfig, Outbox, WsClie
 /// (`fontDisplay`) and Geist (`fontBody`), converted from the page's WOFF2 because Rune reads
 /// TrueType. Segoe UI, Consolas and Cascadia come from the system.
 const FONTS: &[&[u8]] = &[
-    include_bytes!("../rune/rune/assets/Inter-Regular.ttf"),
-    include_bytes!("../rune/rune/assets/Inter-Medium.ttf"),
-    include_bytes!("../rune/rune/assets/Inter-SemiBold.ttf"),
+    include_bytes!("../rune/rune-text-fonts/assets/Inter-Regular.ttf"),
+    include_bytes!("../rune/rune-text-fonts/assets/Inter-Medium.ttf"),
+    include_bytes!("../rune/rune-text-fonts/assets/Inter-SemiBold.ttf"),
     include_bytes!("../../assets/fonts/Ndot 55/Ndot 55.ttf"),
     include_bytes!("../../assets/fonts/Geist/Geist[wght].ttf"),
 ];
@@ -231,10 +231,11 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     let _instance = crate::desktop_host::acquire_single_instance()?;
     let supervised = std::env::args().any(|arg| arg == "--supervised");
     crate::desktop_host::note(&format!("host: start supervised={supervised}"));
+    rune::ensure_el_hooks();
     // Warm DX12 instance, Intel adapter, D3D12 device, and precompiled DXBC uber
     // pipeline on a background thread immediately so GPU init overlaps with
     // inspector setup, event loop startup, and window creation.
-    rune::warm_gpu_default();
+    rune::warm_gpu(rune::wgpu::Features::empty());
     let inspector = Inspector::new()?;
     let (width, height) = crate::desktop_host::primary_size();
     let state_inspector = inspector.clone();
@@ -253,17 +254,19 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     let app = App::new(spec).init(move || Host::new(state_inspector, (!supervised).then(Layout::empty), canvas, scale, state_ui, widgets))
         .on_visibility(|state: &mut Host, shown, tx| state.set_window_shown(shown, tx))
         .open_inactive()
-        .window_options(WindowOptions {
-            transparent: true, borderless: true, visible: false, skip_taskbar: true,
-            // Safe even if a covered launch never draws. Enable input only once a
-            // successful attach and an actual widget region have both been published.
-            click_through: true, resizable: false,
-            // DirectComposition draws the window; a GDI surface under it leaves a title bar
-            // visible through every clear pixel of the desktop child.
-            no_redirection_bitmap: true,
-            physical_size: Some((width as u32, height as u32)), position: Some((0, 0)),
-            ..Default::default()
-        });
+        .window_options(
+            WindowOptions::default()
+                .transparent(true)
+                .borderless(true)
+                .visible(false)
+                // Safe even if a covered launch never draws. Enable input only once a
+                // successful attach and an actual widget region have both been published.
+                .click_through(true)
+                .resizable(false)
+                .physical_size((width as u32, height as u32))
+                .position((0, 0))
+                .windows(|w| w.skip_taskbar(true)),
+        );
     let handle = app.handle();
     let _ = ui_slot.set(handle.clone());
     if let Ok(mut app_slot) = inspector.app.lock() {
@@ -489,6 +492,7 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     let on_drawn_focus = focused_input.clone();
     let last_commit_drawn_d = last_commit_drawn_c.clone();
     let result = app.on_window(move |window| {
+        window.set_residency_detail(rune::render::residency::ResidencyDetail::LayerPools);
         *on_window.window.lock().unwrap() = Some(window.clone());
         let hwnd = window.with_raw_handle(|raw| match raw.as_raw() {
             raw_window_handle::RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),

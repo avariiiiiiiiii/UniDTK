@@ -36,6 +36,9 @@ pub struct FolderItem {
     #[serde(default)]
     pub args: String,
     pub kind: String, // "url", "file", "folder"
+    /// Optional explicit icon source (`path` or `path,index`) extracted from `.url` / `.lnk`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,6 +399,7 @@ impl UniDtkDatabase {
                             target: spath.to_string_lossy().to_string(),
                             args: String::new(),
                             kind,
+                            icon: String::new(),
                         });
                     }
                 }
@@ -501,6 +505,7 @@ mod tests {
                 target: "https://docs.google.com".to_string(),
                 args: String::new(),
                 kind: "url".to_string(),
+                icon: String::new(),
             }],
         };
 

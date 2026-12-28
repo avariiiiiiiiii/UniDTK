@@ -1,8 +1,5 @@
-pub(crate) mod clock;
-pub(crate) mod encoded;
-pub(crate) mod host_clock;
-#[cfg(feature = "frame-profile")]
-pub(crate) mod live_log;
-pub(crate) mod present_time;
-pub(crate) mod profile;
-pub(crate) mod surface_stats;
+//! Compatibility shim re-exporting [`rune_host::frame`] and mounting retained
+//! host-integrated unit tests.
+
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_host::frame::*;

@@ -1,0 +1,24 @@
+[package]
+name = "rune-layout"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, iterative, SoA retained CSS layout engine for Rune."
+publish = false
+
+[features]
+default = ["css-grid", "block-layout"]
+css-grid = []
+block-layout = []
+size-lean = []
+test-helpers = []
+
+[dependencies]
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

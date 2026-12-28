@@ -172,14 +172,14 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
             .h_full()
             .fill(flash_fill(ZoneFlash::Prev))
             .press(active_press)
-            .on_press_tx(v.on::<Player>(|p, act| p.press_prev(act)));
+            .on_press(v.on::<Player>(|p, act| p.press_prev(act)));
 
         let zone_top = el()
             .key(format!("hit:mp3-library:{}", v.id))
             .label("Библиотека плейлистов")
             .grow(1.0)
             .w_full()
-            .on_press_tx(v.on::<Player>(move |p, act| p.toggle_library(top_zone_rect(tile), act)));
+            .on_press(v.on::<Player>(move |p, act| p.toggle_library(top_zone_rect(tile), act)));
 
         let zone_play = el()
             .key(format!("hit:mp3-play:{}", v.id))
@@ -188,14 +188,14 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
             .w_full()
             .fill(flash_fill(ZoneFlash::Play))
             .press(active_press)
-            .on_press_tx(v.on::<Player>(|p, act| p.press_play(act)));
+            .on_press(v.on::<Player>(|p, act| p.press_play(act)));
 
         let zone_bottom = el()
             .key(format!("hit:mp3-settings:{}", v.id))
             .label("Настройки плеера")
             .grow(1.0)
             .w_full()
-            .on_press_tx(v.on::<Player>(move |p, act| p.toggle_settings(bottom_zone_rect(tile), act)));
+            .on_press(v.on::<Player>(move |p, act| p.toggle_settings(bottom_zone_rect(tile), act)));
 
         let zone_next = el()
             .key(format!("hit:mp3-next:{}", v.id))
@@ -204,7 +204,7 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
             .h_full()
             .fill(flash_fill(ZoneFlash::Next))
             .press(active_press)
-            .on_press_tx(v.on::<Player>(|p, act| p.press_next(act)));
+            .on_press(v.on::<Player>(|p, act| p.press_next(act)));
 
         let middle = col().grow(1.5).h_full().child(zone_top).child(zone_play).child(zone_bottom);
         let zone_clip = if player.chrome == PlayerChrome::Card { theme.radius_card } else { side / 2.0 };

@@ -131,7 +131,7 @@ pub fn select_trigger<S: 'static>(
                 .rotate_motion(turn)
                 .shape(glyph(&chevron, look.fg.alpha(0.7), 2.0)),
         )
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 /// `.menu-note`: 12 px on 1.45 lines, at 75 %.
@@ -177,7 +177,7 @@ fn sized_button<S: 'static>(look: &Look, key: String, label: &str, kind: ButtonK
         .hover_fill(hover).hover_motion(look.hover_anim(), look.hover_anim())
         .items_center().justify_center()
         .child(text(label.to_string()).font(look.font(size, 500.0)).color(ink).single_line());
-    if busy { button.opacity(0.5).disabled(true) } else { button.on_press_tx(on_press) }
+    if busy { button.opacity(0.5).disabled(true) } else { button.on_press(on_press) }
 }
 
 /// The three-line menu glyph, the close cross and the other strokes the menu draws, in a
@@ -196,7 +196,7 @@ pub fn icon_button<S: 'static>(look: &Look, key: String, label: &str, lines: &[(
                 .child(el().absolute(0.0, 0.0).size(size, size).shape(glyph(lines, look.fg.alpha(0.75), 2.0)))
                 .child(el().absolute(0.0, 0.0).size(size, size).shape(glyph(lines, look.fg, 2.0)).group_opacity(0.0, 1.0)),
         )
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 /// `.menu-pills`: a radio group of pills, 28 px high, the checked one on a 18 % well with an
@@ -213,7 +213,7 @@ pub fn pills<S: 'static>(look: &Look, key: &str, options: &[(&str, &str)], check
                 .border(1.0, if on { look.accent_ink } else { look.elev.alpha(0.16) }).border_layout()
                 .items_center()
                 .child(text(label.to_string()).font(look.font(12.0, 400.0)).color(if on { look.fg } else { look.fg.alpha(0.85) }).single_line())
-                .on_press_tx(move |state: &mut S, tx: &mut Tx| choose(state, &value, tx)),
+                .on_press(move |state: &mut S, tx: &mut Tx| choose(state, &value, tx)),
         );
     }
     group
@@ -237,7 +237,7 @@ pub fn switch<S: 'static>(look: &Look, key: String, on: bool, toggle: impl Fn(&m
                 .offset(if on { 16.0 } else { 0.0 }, 0.0)
                 .offset_motion(slide),
         );
-    if busy { switch.opacity(0.5).disabled(true) } else { switch.on_press_tx(toggle) }
+    if busy { switch.opacity(0.5).disabled(true) } else { switch.on_press(toggle) }
 }
 
 /// `<input type="range" class="menu-range">` with `accent-color`: Chromium's slider, a 4 px
@@ -347,7 +347,7 @@ pub fn tabs<S: 'static>(look: &Look, tabs: &[(&str, &str)], selected: &str, choo
                 .hover_group().hover_motion(look.hover_anim(), look.hover_anim())
                 .items_center().justify_center()
                 .child(text(label.to_string()).font(look.font(13.0, 500.0)).color(if on { look.fg } else { look.fg.alpha(0.78) }).group_color(look.fg).single_line())
-                .on_press_tx(move |state: &mut S, tx: &mut Tx| choose(state, &id, tx)),
+                .on_press(move |state: &mut S, tx: &mut Tx| choose(state, &id, tx)),
         );
     }
     bar
@@ -365,5 +365,5 @@ pub fn summary<S: 'static>(look: &Look, key: String, label: &str, open: bool, to
             ),
         )
         .child(text(label.to_string()).font(look.display_font(14.0, 600.0)).color(look.fg.alpha(0.95)).single_line())
-        .on_press_tx(toggle)
+        .on_press(toggle)
 }

@@ -6,7 +6,7 @@ This chapter states where the program lives, where its data lives, how it is bui
 
 r[install.program-files-read-only]
 
-The installed application lives in `C:\Program Files\UniDTK` (the installer runs in `perMachine` mode): `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `LICENSE.xray`, `wintun.dll`, native DLLs, `modules/`, `scheduler-tasks/`, and the book. The directory is read-only to the application. It writes nothing next to itself.
+The installed application lives in `C:\Program Files\UniDTK` (the installer runs in `perMachine` mode): `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-tg-worker.exe`, `unidtk-vpn-core.exe`, `wintun.dll`, native DLLs, `modules/`, `scheduler-tasks/`, and the book. The directory is read-only to the application. It writes nothing next to itself.
 
 r[install.data-in-localappdata]
 
@@ -45,8 +45,6 @@ Every task runs a native binary directly, with its arguments. `powershell.exe`, 
 
 ## Outside binaries
 
-The native VPN path requires the pinned Windows x64 [Xray-core release](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) and its [MPL 2.0 license](../../opt/singbox/LICENSE.xray). On a clean checkout, run [fetch-xray.ps1](../../opt/singbox/fetch-xray.ps1) before the ordinary build. The script checks the archive and executable by SHA-256. The CLI stages the binary, NSIS installs it next to the helper, and runtime validation fails closed on a mismatch. Do not copy a development executable into Program Files or replace a missing engine with a simplified profile.
-
 r[install.embed-or-bundle]
 
-A component with a library API is loaded lazily via `LoadLibraryExW` / `load-dynamic` (ONNX Runtime CPU as `onnxruntime.dll` on first AI DJ inference without `DirectML.dll`; TDLib as `tdjson.dll` inside the lazy on-demand `unidtk-tg-worker.exe` child process so Windows reclaims all TDLib commit on idle unload). Audio playback in `mp3-player` is compiled in pure Rust (`symphonia` + `cpal`, zero external `libmpv-2.dll`). Components without a library API are bundled as separate programs (`unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks that each is present.
+A component with a library API is loaded lazily via `LoadLibraryExW` / `load-dynamic` (ONNX Runtime CPU as `onnxruntime.dll` on first AI DJ inference without `DirectML.dll`; TDLib as `tdjson.dll` inside the lazy on-demand `unidtk-tg-worker.exe` child process so Windows reclaims all TDLib commit on idle unload). Audio playback in `mp3-player` is compiled in pure Rust (`symphonia` + `cpal`, zero external `libmpv-2.dll`). Components without a library API are bundled as separate programs (`unidtk-vpn-core.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks that each is present.

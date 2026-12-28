@@ -1,0 +1,28 @@
+[package]
+name = "rune-a11y"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS, Windows, Linux, and Android accessibility bridges."
+
+[features]
+default = []
+android = []
+linux = []
+macos = []
+windows = ["dep:rune-win32"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-text-types = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

@@ -46,7 +46,7 @@ fn create_folder<S: MenuHost>(state: &mut S) {
     store(state, "folder-create", record, move |state: &mut S, _tx: &mut Tx| {
         let menu = state.menu();
         menu.creating_folder = false;
-        menu.new_folder_name = TextEdit::new("").max_chars(40);
+        menu.new_folder_name = TextEdit::new("").with_input_budget(rune::InputBudget::chars(40).user_input_only());
         state.toasts().show(format!("Папка «{name}» появилась на столе"), false, None);
     });
 }
@@ -107,13 +107,17 @@ pub(crate) fn add_items<S: MenuHost>(state: &mut S, id: &str, drafts: Vec<Value>
     let items = record["items"].as_array_mut().map(std::mem::take).unwrap_or_default();
     let mut items = items;
     for draft in fresh {
-        items.push(json!({
+        let mut entry = json!({
             "id": format!("item_{}", uuid()),
             "name": draft["name"],
             "target": draft["target"],
             "args": draft["args"].as_str().unwrap_or_default(),
             "kind": draft["kind"].as_str().unwrap_or("file"),
-        }));
+        });
+        if let Some(icon) = draft["icon"].as_str().filter(|s| !s.is_empty()) {
+            entry["icon"] = json!(icon);
+        }
+        items.push(entry);
     }
     record["items"] = Value::Array(items);
     store(state, &format!("folder-add:{id}"), record, move |state: &mut S, _tx: &mut Tx| {
@@ -179,7 +183,7 @@ pub fn section<S: MenuHost>(state: &S, look: &Look) -> El {
                     .border(1.0, if key == chosen { look.accent_ink } else { look.elev.alpha(0.14) })
                     .fill(if key == chosen { look.elev.alpha(0.14) } else { Color::TRANSPARENT })
                     .child(icon)
-                    .on_press_tx(move |state: &mut S, _tx: &mut Tx| state.menu().new_folder_icon = key),
+                    .on_press(move |state: &mut S, _tx: &mut Tx| state.menu().new_folder_icon = key),
             );
         }
         section = section.child(
@@ -257,7 +261,7 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
     let first_name = name.clone();
     let name_field = crate::controls::text_field(&shown_name, look.font(13.0, 600.0), look.fg)
         .single_line().key(format!("hit:folder-name:{id}")).label("Название папки")
-        .on_edit(move |state: &mut S| state.menu().folder_names.entry(edit_id.clone()).or_insert_with(|| TextEdit::new(first_name.clone()).max_chars(40)))
+        .on_edit(move |state: &mut S| state.menu().folder_names.entry(edit_id.clone()).or_insert_with(|| TextEdit::new(first_name.clone()).with_input_budget(rune::InputBudget::chars(40).user_input_only())))
         .on_submit(move |state: &mut S, _tx: &mut Tx| {
             // An empty name puts the old one back.
             let Some(mut record) = folder(state, &rename_id) else { return };
@@ -290,16 +294,16 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
         for item in &items {
             let item_id = item["id"].as_str().unwrap_or_default().to_string();
             let target = item["target"].as_str().unwrap_or_default().to_string();
+            let icon_hint = item["icon"].as_str().unwrap_or_default();
             let gone = missing.contains(&target);
-            let icon = match state.shortcut_icon(&target) {
+            let icon = match state.shortcut_icon(&target, icon_hint) {
                 Some(pixels) => el().size(24.0, 24.0).pixels(&pixels),
                 None => {
-                    let glyph = match item["kind"].as_str() {
-                        Some("url") => Some(folder_icon("globe")),
-                        Some("folder") => Some(folder_icon("folder")),
-                        _ => None,
-                    };
-                    match glyph.and_then(|svg| state.svg(svg, 20.0, look.fg.alpha(0.85))) {
+                    let glyph = crate::shortcut_glyphs::icon_for(
+                        item["name"].as_str().unwrap_or_default(),
+                        item["kind"].as_str().unwrap_or("file"),
+                    );
+                    match state.svg(glyph, 20.0, look.fg.alpha(0.85)) {
                         Some(pixels) => el().size(20.0, 20.0).pixels(&pixels),
                         None => el().size(20.0, 20.0),
                     }
@@ -310,7 +314,7 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
             let shown_item = state.menu_ref().item_names.get(&item_id).cloned().unwrap_or_else(|| TextEdit::new(item_name.clone()));
             let input = crate::controls::text_field(&shown_item, look.font(13.0, 400.0), look.fg)
                 .single_line().key(format!("hit:item-name:{item_id}")).label("Название ярлыка")
-                .on_edit(move |state: &mut S| state.menu().item_names.entry(edit_item.clone()).or_insert_with(|| TextEdit::new(item_name.clone()).max_chars(60)))
+                .on_edit(move |state: &mut S| state.menu().item_names.entry(edit_item.clone()).or_insert_with(|| TextEdit::new(item_name.clone()).with_input_budget(rune::InputBudget::chars(60).user_input_only())))
                 .on_submit(move |state: &mut S, _tx: &mut Tx| {
                     let typed = state.menu().item_names.get(&submit_item).map(|e| e.text.trim().to_string()).unwrap_or_default();
                     if typed.is_empty() {
@@ -330,9 +334,10 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
                 });
             if gone {
                 let (relink_folder, relink_item, is_folder) = (id.clone(), item_id.clone(), item["kind"] == "folder");
-                line = line.child(controls::small_button(look, format!("hit:item-relink:{item_id}"), "Найти…", ButtonKind::Normal, move |state: &mut S, _tx: &mut Tx| {
+                line = line.child(controls::small_button(look, format!("hit:item-relink:{item_id}"), "Найти…", ButtonKind::Normal, move |state: &mut S, tx: &mut Tx| {
                     let (folder_id, item_id) = (relink_folder.clone(), relink_item.clone());
-                    menu::run_once(state, &format!("item-relink:{item_id}"), "pick_shortcut_target", json!({ "folder": is_folder }), move |state: &mut S, draft, _tx: &mut Tx| {
+                    let title = if is_folder { "Указать новую папку" } else { "Указать новый файл" };
+                    pick_shortcut(state, title, is_folder, tx, move |state: &mut S, draft, _tx: &mut Tx| {
                         if draft.is_null() {
                             return;
                         }
@@ -340,6 +345,7 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
                             it["target"] = draft["target"].clone();
                             it["args"] = json!(draft["args"].as_str().unwrap_or_default());
                             it["kind"] = draft["kind"].clone();
+                            it["icon"] = json!(draft["icon"].as_str().unwrap_or_default());
                         });
                     });
                 }));
@@ -366,17 +372,17 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
                     load_start(state);
                 }
             }))
-            .child(controls::small_button(look, "hit:pick-file".into(), "Файл…", ButtonKind::Normal, move |state: &mut S, _tx: &mut Tx| {
+            .child(controls::small_button(look, "hit:pick-file".into(), "Файл…", ButtonKind::Normal, move |state: &mut S, tx: &mut Tx| {
                 let id = file_id.clone();
-                menu::run_once(state, "pick-file", "pick_shortcut_target", json!({ "folder": false }), move |state: &mut S, draft, _tx: &mut Tx| {
+                pick_shortcut(state, "Добавить файл в папку", false, tx, move |state: &mut S, draft, _tx: &mut Tx| {
                     if !draft.is_null() {
                         add_items(state, &id, vec![draft]);
                     }
                 });
             }))
-            .child(controls::small_button(look, "hit:pick-folder".into(), "Папку…", ButtonKind::Normal, move |state: &mut S, _tx: &mut Tx| {
+            .child(controls::small_button(look, "hit:pick-folder".into(), "Папку…", ButtonKind::Normal, move |state: &mut S, tx: &mut Tx| {
                 let id = dir_id.clone();
-                menu::run_once(state, "pick-folder", "pick_shortcut_target", json!({ "folder": true }), move |state: &mut S, draft, _tx: &mut Tx| {
+                pick_shortcut(state, "Добавить папку", true, tx, move |state: &mut S, draft, _tx: &mut Tx| {
                     if !draft.is_null() {
                         add_items(state, &id, vec![draft]);
                     }
@@ -388,6 +394,36 @@ pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, id: &str, width
         card = card.child(start_picker(state, look, &id));
     }
     menu::sheet_frame::<S>(state, look, theme, "Папка", width, height, card)
+}
+
+/// Picks a local file or folder through the shell's in-app picker (falling back to the OS
+/// dialog when unavailable), then resolves its shortcut metadata through `describe_shortcut_target`.
+pub(crate) fn pick_shortcut<S: MenuHost>(
+    state: &mut S,
+    title: &str,
+    folder: bool,
+    tx: &mut Tx,
+    then: impl FnOnce(&mut S, Value, &mut Tx) + Send + 'static,
+) {
+    state.pick_file(
+        title,
+        folder,
+        Box::new(move |state: &mut S, result, _tx: &mut Tx| match result {
+            Ok(Some(path)) if !path.is_empty() => {
+                state.call(
+                    "describe_shortcut_target",
+                    json!({ "target": path }),
+                    Box::new(move |state: &mut S, described, tx: &mut Tx| match described {
+                        Ok(draft) => then(state, draft, tx),
+                        Err(error) => menu::error_toast(state, &format!("Не получилось: {error}")),
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => menu::error_toast(state, &format!("Не получилось: {error}")),
+        }),
+        tx,
+    );
 }
 
 /// `clipboardDrafts`: copied files first, else a link or a path typed as text.
@@ -486,16 +522,35 @@ fn start_picker<S: MenuHost>(state: &S, look: &Look, id: &str) -> El {
             let mut list = col().label("Программы из Пуска").gap(2.0).max_h(280.0).scroll(rune::ScrollSpec { stick_bottom: false });
             for (index, app) in shown.into_iter().enumerate() {
                 let target = app["target"].as_str().unwrap_or_default().to_string();
-                let icon = match state.shortcut_icon(&target) {
+                let icon_hint = app["icon"].as_str().unwrap_or_default();
+                let icon = match state.shortcut_icon(&target, icon_hint) {
                     Some(pixels) => el().size(24.0, 24.0).pixels(&pixels),
-                    None => el().size(24.0, 24.0),
+                    None => {
+                        let glyph = crate::shortcut_glyphs::icon_for(
+                            app["name"].as_str().unwrap_or_default(),
+                            app["kind"].as_str().unwrap_or("app"),
+                        );
+                        match state.svg(glyph, 20.0, look.fg.alpha(0.75)) {
+                            Some(pixels) => el().size(20.0, 20.0).pixels(&pixels),
+                            None => el().size(20.0, 20.0),
+                        }
+                    }
                 };
-                let (draft, id) = (json!({ "name": app["name"], "target": app["target"], "args": app["args"], "kind": app["kind"] }), id.to_string());
+                let (draft, id) = (
+                    json!({
+                        "name": app["name"],
+                        "target": app["target"],
+                        "args": app["args"],
+                        "kind": app["kind"],
+                        "icon": app["icon"].as_str().unwrap_or_default(),
+                    }),
+                    id.to_string(),
+                );
                 list = list.child(
                     row().key(format!("hit:start-app:{index}")).w_full().min_h(36.0).px(8.0).py(4.0).gap(10.0).radius(10.0).items_center().hover(look.elev.alpha(0.1))
                         .child(col().size(28.0, 28.0).items_center().justify_center().child(icon))
                         .child(el().grow(1.0).child(text(app["name"].as_str().unwrap_or_default().to_string()).font(look.font(13.0, 400.0)).color(look.fg).single_line().truncate()))
-                        .on_press_tx(move |state: &mut S, _tx: &mut Tx| add_items(state, &id, vec![draft.clone()])),
+                        .on_press(move |state: &mut S, _tx: &mut Tx| add_items(state, &id, vec![draft.clone()])),
                 );
             }
             picker.child(list)

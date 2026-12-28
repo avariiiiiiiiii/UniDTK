@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::el::{col, el, row, text, Align, El};
-use rune::{BlurCause, Color, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle};
+use rune::{Color, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle};
 use serde_json::{json, Value};
 use unidtk_shell::controls::{glyph, readable_on, text_field};
 use unidtk_shell::motion::{Token, STANDARD};
@@ -409,7 +409,6 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
     let radius = theme.radius_surface;
     let border_col = theme.bg_elevated.alpha(if jelly { 0.16 } else { 0.12 });
     let sep_col = if jelly { v.ink.alpha(0.14) } else { theme.bg_elevated.alpha(0.1) };
-    let (grain, grain_size) = v.grain();
 
     let title_style = TextStyle::new(12.0, 500.0)
         .family(Theme::family(theme.font_display))
@@ -429,7 +428,7 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
         .hover(theme.bg_elevated.alpha(0.12))
         .hover_motion(hover_anim, hover_anim)
         .child(el().size(14.0, 14.0).shape(glyph(&cross, v.ink.alpha(0.65), 2.2)))
-        .on_press_tx(v.on::<Player>(|p, act| p.close_overlay(act)));
+        .on_press(v.on::<Player>(|p, act| p.close_overlay(act)));
 
     let header = row()
         .key(format!("hit:mp3-popup-head:{}", v.id))
@@ -450,7 +449,7 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
             ),
         )
         .child(close_btn)
-        .on_press_tx(v.on::<Player>(|p, act| p.close_overlay(act)));
+        .on_press(v.on::<Player>(|p, act| p.close_overlay(act)));
     let divider = el().w_full().h(1.0).fill(sep_col);
 
     let body_wrap = col()
@@ -480,11 +479,11 @@ pub fn popup_shell(v: &View<'_>, title: &str, desc: &str, body: El, body_pad: [f
         shell = shell.child(el().absolute(0.0, 0.0).w(w).h(1.5).fill(Color::WHITE.alpha(theme.glass_rim * 0.9)));
     }
     if theme.glass_grain > 0.0 {
-        shell = shell.child(el().absolute(0.0, 0.0).size(grain_size.0, grain_size.1).pixels(grain));
+        shell = v.tile_grain(shell, (w, h), 1.0);
     }
 
     // Clicking empty space inside the popup dismisses the playlist context menu if open.
-    shell = shell.on_press_tx(v.on::<Player>(|p, act| {
+    shell = shell.on_press(v.on::<Player>(|p, act| {
         if p.library.context_menu.is_some() {
             p.library.dismiss_context_menu(act);
             act.redraw();
@@ -582,7 +581,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
                 .single_line()
                 .mt(5.0),
         )
-        .on_press_tx(v.on::<Player>(|p, act| {
+        .on_press(v.on::<Player>(|p, act| {
             let id = act.id().to_string();
             p.library.open_add_view(&id, act);
         }));
@@ -650,7 +649,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
                             }
                             false
                         }))
-                        .on_blur(v.on_blur::<Player>(|p, _cause: BlurCause, act| {
+                        .on_focus_lost(v.on_focus_lost::<Player>(|p, act| {
                             if p.library.finish_rename(true, act) {
                                 act.redraw();
                             }
@@ -686,7 +685,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
                 .focusable(true)
                 .focus_ring(1.0, 1.0, theme.accent)
                 .hover_motion(hover_anim, hover_anim)
-                .on_press_tx(v.on::<Player>(move |p, act| {
+                .on_press(v.on::<Player>(move |p, act| {
                     p.library.context_menu = None;
                     p.play_playlist(&click_pid, act);
                 }))
@@ -755,7 +754,7 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
         .hover_motion(hover_anim, hover_anim)
         .child(el().size(12.0, 12.0).shape(glyph(&back_arrow, v.ink.alpha(0.85), 2.5)))
         .child(text("Назад").font(accent_font).color(v.ink.alpha(0.85)).single_line())
-        .on_press_tx(v.on::<Player>(|p, act| p.library.close_add_view(act)));
+        .on_press(v.on::<Player>(|p, act| p.library.close_add_view(act)));
 
     let top_row = row()
         .w_full()
@@ -813,7 +812,7 @@ fn add_view(player: &Player, v: &View<'_>) -> El {
             .hover(if jelly { submit_fill.alpha(0.88) } else { theme.bg_elevated.alpha(0.2) })
             .press_scale(0.97)
             .hover_motion(hover_anim, hover_anim)
-            .on_press_tx(v.on::<Player>(|p, act| p.library.submit_sync_url(act)));
+            .on_press(v.on::<Player>(|p, act| p.library.submit_sync_url(act)));
     }
 
     let form = col()
@@ -910,7 +909,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
                     .hover(hover_bg)
                     .hover_motion(hover_anim, hover_anim)
                     .child(text("Удалить").font(label_font).color(theme.status_error).single_line())
-                    .on_press_tx(v.on::<Player>(|p, act| p.library.confirm_delete(act))),
+                    .on_press(v.on::<Player>(|p, act| p.library.confirm_delete(act))),
             )
             .child(
                 el().key(format!("hit:mp3-cm-cancel:{}", v.id))
@@ -921,7 +920,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
                     .hover(hover_bg)
                     .hover_motion(hover_anim, hover_anim)
                     .child(text("Отмена").font(label_font).color(v.ink.alpha(0.85)).single_line())
-                    .on_press_tx(v.on::<Player>(|p, act| {
+                    .on_press(v.on::<Player>(|p, act| {
                         p.library.dismiss_context_menu(act);
                         act.redraw();
                     })),
@@ -948,7 +947,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
                     .hover(hover_bg)
                     .hover_motion(hover_anim, hover_anim)
                     .child(text("Переименовать").font(label_font).color(v.ink.alpha(0.85)).single_line())
-                    .on_press_tx(v.on::<Player>(move |p, act| {
+                    .on_press(v.on::<Player>(move |p, act| {
                         let id = act.id().to_string();
                         p.library.start_rename(&id, rename_id.clone(), rename_name.clone(), act);
                     })),
@@ -962,7 +961,7 @@ pub fn context_menu_popup(player: &Player, v: &View<'_>) -> Option<El> {
                     .hover(hover_bg)
                     .hover_motion(hover_anim, hover_anim)
                     .child(text("Удалить плейлист").font(label_font).color(theme.status_error).single_line())
-                    .on_press_tx(v.on::<Player>(|p, act| {
+                    .on_press(v.on::<Player>(|p, act| {
                         if let Some(m) = p.library.context_menu.as_mut() {
                             m.confirm_delete = true;
                         }

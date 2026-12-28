@@ -13,8 +13,8 @@ use unidtk_shell::widget::{Placement, View};
 
 use crate::icons;
 use crate::model::{
-    breadcrumbs, format_bytes, plural_items, CtxAction, DriveInfo, FileItem, Model, SearchHit,
-    SortColumn, ThumbState, ViewMode, MY_PC,
+    breadcrumbs, format_bytes, plural_items, CtxAction, DriveInfo, FileItem, Model, PickerMode,
+    SearchHit, SortColumn, ThumbState, ViewMode, MY_PC,
 };
 use crate::Explorer;
 
@@ -28,6 +28,7 @@ pub const SEARCH_ROW_H: f32 = 46.0;
 pub const TAB_BAR_H: f32 = 38.0;
 pub const TOOLBAR_H: f32 = 44.0;
 pub const STATUS_H: f32 = 28.0;
+pub const PICKER_BAR_H: f32 = 52.0;
 
 fn body_family(theme: &Theme) -> Family {
     Theme::family(theme.font_body)
@@ -74,7 +75,8 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let m = widget.model.borrow();
     let show_preview = m.show_preview && w >= 720.0;
     let main_w = (w - SIDEBAR_W - if show_preview { PREVIEW_W } else { 0.0 }).max(240.0);
-    let body_h = (h - TAB_BAR_H - TOOLBAR_H - STATUS_H).max(160.0);
+    let bottom_h = if m.picker.is_some() { PICKER_BAR_H } else { STATUS_H };
+    let body_h = (h - TAB_BAR_H - TOOLBAR_H - bottom_h).max(160.0);
     widget.last_viewport.set((main_w, body_h));
 
     let radius = theme.radius_surface;
@@ -91,7 +93,11 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     if show_preview {
         mid = mid.child(render_preview(widget, v, &m, body_h, sep));
     }
-    let status = render_status_bar(v, &m, w, sep);
+    let bottom = if let Some(ref picker) = m.picker {
+        render_picker_bar(v, &m, picker, w, sep)
+    } else {
+        render_status_bar(v, &m, w, sep)
+    };
 
     let mut shell = col()
         .key("explorer-shell")
@@ -103,22 +109,14 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
         .clip_rounded(radius);
 
     if theme.glass_grain > 0.0 {
-        let (grain, (gw, gh)) = v.grain();
-        if gw > 0.0 && gh > 0.0 {
-            shell = shell.child(
-                el().absolute(0.0, 0.0)
-                    .size(gw, gh)
-                    .pixels(grain)
-                    .opacity(theme.glass_grain * 0.35),
-            );
-        }
+        shell = v.tile_grain(shell, (w, h), theme.glass_grain * 0.35);
     }
 
     shell
         .child(tab_bar)
         .child(toolbar)
         .child(mid)
-        .child(status)
+        .child(bottom)
 }
 
 fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
@@ -147,7 +145,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
             .border(1.0, bdr)
             .border_layout()
             .hover(theme.bg_elevated.alpha(if active { 0.14 } else { 0.07 }))
-            .on_press_tx(v.on::<Explorer>(move |e, act| e.switch_tab(idx, act)))
+            .on_press(v.on::<Explorer>(move |e, act| e.switch_tab(idx, act)))
             .child(v.svg(
                 if tab.path == MY_PC {
                     icons::PC
@@ -177,7 +175,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
                 .justify_center()
                 .hover(theme.bg_elevated.alpha(0.14))
                 .child(v.svg(icons::CLOSE, 11.0, ink.alpha(0.65)))
-                .on_press_tx(v.on::<Explorer>(move |e, act| e.close_tab(idx, act)));
+                .on_press(v.on::<Explorer>(move |e, act| e.close_tab(idx, act)));
             pill = pill.child(close_tab);
         }
         tabs_row = tabs_row.child(pill);
@@ -192,7 +190,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
         .justify_center()
         .hover(theme.bg_elevated.alpha(0.1))
         .child(v.svg(icons::PLUS, 14.0, ink.alpha(0.78)))
-        .on_press_tx(v.on::<Explorer>(|e, act| e.add_tab(MY_PC.to_string(), act)));
+        .on_press(v.on::<Explorer>(|e, act| e.add_tab(MY_PC.to_string(), act)));
 
     let close_overlay = col()
         .key("hit:exp-close")
@@ -205,7 +203,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
         .focusable(true)
         .focus_ring(2.0, 2.0, theme.panel_accent_ink())
         .child(v.svg(icons::CLOSE, 14.0, ink.alpha(0.8)))
-        .on_press_tx(v.on::<Explorer>(|e, act| e.close_overlay(act)));
+        .on_press(v.on::<Explorer>(|e, act| e.close_overlay(act)));
 
     row()
         .w(w)
@@ -248,7 +246,7 @@ fn tool_btn(
             .hover(theme.bg_elevated.alpha(0.1))
             .focusable(true)
             .focus_ring(2.0, 2.0, accent)
-            .on_press_tx(v.on::<Explorer>(on_press));
+            .on_press(v.on::<Explorer>(on_press));
     }
     btn
 }
@@ -286,7 +284,7 @@ fn render_toolbar(widget: &Explorer, v: &View<'_>, m: &Model, w: f32, sep: Color
                 }
                 _ => false,
             }))
-            .on_blur(v.on_blur::<Explorer>(|e, _, act| e.cancel_address(act)))
+            .on_focus_lost(v.on_focus_lost::<Explorer>(|e, act| e.cancel_address(act)))
             .grow(1.0)
             .min_w(0.0);
         row()
@@ -315,7 +313,7 @@ fn render_toolbar(widget: &Explorer, v: &View<'_>, m: &Model, w: f32, sep: Color
             .border(1.0, theme.bg_elevated.alpha(0.12))
             .border_layout()
             .hover(theme.bg_elevated.alpha(0.09))
-            .on_press_tx(v.on::<Explorer>(|e, act| e.begin_address_edit(act)));
+            .on_press(v.on::<Explorer>(|e, act| e.begin_address_edit(act)));
 
         let last_idx = crumbs.len().saturating_sub(1);
         let start = crumbs.len().saturating_sub(5);
@@ -346,7 +344,7 @@ fn render_toolbar(widget: &Explorer, v: &View<'_>, m: &Model, w: f32, sep: Color
                             .single_line()
                             .truncate(),
                     )
-                    .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(nav_target.clone(), act))),
+                    .on_press(v.on::<Explorer>(move |e, act| e.navigate(nav_target.clone(), act))),
             );
         }
         crumb_row
@@ -394,7 +392,7 @@ fn render_toolbar(widget: &Explorer, v: &View<'_>, m: &Model, w: f32, sep: Color
                 .justify_center()
                 .hover(theme.bg_elevated.alpha(0.14))
                 .child(v.svg(icons::CLOSE, 11.0, ink.alpha(0.7)))
-                .on_press_tx(v.on::<Explorer>(|e, act| e.clear_search(act))),
+                .on_press(v.on::<Explorer>(|e, act| e.clear_search(act))),
         );
     }
 
@@ -496,7 +494,7 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
                 .radius(8.0)
                 .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
                 .hover(theme.bg_elevated.alpha(0.09))
-                .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+                .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
                 .child(
                     row()
                         .w_full()
@@ -565,7 +563,7 @@ fn sidebar_row(
         .items_center()
         .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
         .hover(theme.bg_elevated.alpha(0.09))
-        .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
         .child(v.svg(icon, 15.0, if active { accent } else { ink.alpha(0.72) }))
         .child(
             text(label)
@@ -746,7 +744,7 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
             .h(30.0)
             .items_center()
             .hover(theme.bg_elevated.alpha(0.08))
-            .on_press_tx(v.on::<Explorer>(move |e, act| e.toggle_sort(col_id, act)))
+            .on_press(v.on::<Explorer>(move |e, act| e.toggle_sort(col_id, act)))
             .child(
                 text(label)
                     .font(body_style(theme, 11.2, if m.sort_col == col_id { 600.0 } else { 500.0 }))
@@ -813,7 +811,7 @@ fn render_list_row(
                 }
                 _ => false,
             }))
-            .on_blur(v.on_blur::<Explorer>(|e, _, act| e.commit_rename(act)))
+            .on_focus_lost(v.on_focus_lost::<Explorer>(|e, act| e.commit_rename(act)))
             .grow(1.0)
             .min_w(0.0)
     } else {
@@ -864,7 +862,13 @@ fn render_list_row(
             },
         )
         .border_layout()
-        .opacity(if is_cut { 0.48 } else { 1.0 })
+        .opacity(if is_cut {
+            0.48
+        } else if m.picker.as_ref().is_some_and(|p| p.folder) && !item.is_dir {
+            0.55
+        } else {
+            1.0
+        })
         .hover(theme.bg_elevated.alpha(if selected { 0.14 } else { 0.08 }))
         .child(icon_el)
         .child(name_el)
@@ -895,7 +899,7 @@ fn render_list_row(
 
     if !is_renaming {
         r = r
-            .on_press_tx(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
+            .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
             .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
                 e.open_context_menu(Some(path_ctx.clone()), pt, act);
             }));
@@ -954,9 +958,15 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
             },
         )
         .border_layout()
-        .opacity(if is_cut { 0.48 } else { 1.0 })
+        .opacity(if is_cut {
+            0.48
+        } else if m.picker.as_ref().is_some_and(|p| p.folder) && !item.is_dir {
+            0.55
+        } else {
+            1.0
+        })
         .hover(theme.bg_elevated.alpha(0.1))
-        .on_press_tx(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
+        .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
         .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
             e.open_context_menu(Some(path_ctx.clone()), pt, act);
         }))
@@ -1042,7 +1052,7 @@ fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_
                         .border(1.0, theme.bg_elevated.alpha(0.12))
                         .border_layout()
                         .hover(theme.bg_elevated.alpha(0.11))
-                        .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+                        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
                         .child(v.svg(icon, 20.0, theme.panel_accent_ink()))
                         .child(
                             text(place.name.clone())
@@ -1113,7 +1123,7 @@ fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
         .border(1.0, theme.bg_elevated.alpha(0.13))
         .border_layout()
         .hover(theme.bg_elevated.alpha(0.11))
-        .on_press_tx(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
         .child(
             row()
                 .w_full()
@@ -1252,7 +1262,7 @@ fn render_search_row(v: &View<'_>, hit: &SearchHit, index: usize, main_w: f32) -
         .radius(8.0)
         .items_center()
         .hover(theme.bg_elevated.alpha(0.09))
-        .on_press_tx(v.on::<Explorer>(move |e, act| e.open_search_hit(&open_path, is_dir, act)))
+        .on_press(v.on::<Explorer>(move |e, act| e.open_search_hit(&open_path, is_dir, act)))
         .child(v.svg(icons::icon_for_item(hit.is_dir, &hit.name, &hit.path), 18.0, if hit.is_dir { theme.panel_accent_ink() } else { ink.alpha(0.76) }))
         .child(
             col()
@@ -1418,9 +1428,91 @@ fn hash_box(
         .radius(8.0)
         .fill(theme.bg_elevated.alpha(0.06))
         .hover(theme.bg_elevated.alpha(0.11))
-        .on_press_tx(v.on::<Explorer>(on_copy))
+        .on_press(v.on::<Explorer>(on_copy))
         .child(text(format!("{label} (нажмите, чтобы скопировать)")).font(body_style(theme, 11.0, 500.0)).color(ink.alpha(0.65)))
         .child(text(value).font(mono_style(theme, 11.0)).color(ink).wrap_anywhere())
+}
+
+fn render_picker_bar(v: &View<'_>, m: &Model, picker: &PickerMode, w: f32, sep: Color) -> El {
+    let theme = v.theme;
+    let ink = v.ink;
+    let accent = theme.panel_accent_ink();
+    let candidate = m.picker_candidate();
+    let subtitle = match &candidate {
+        Some(path) => std::path::Path::new(path)
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone()),
+        None => if picker.folder {
+            "Откройте или выберите папку".to_string()
+        } else {
+            "Выберите файл или дважды кликните по нему".to_string()
+        },
+    };
+    let confirm_label = if picker.folder { "Выбрать папку" } else { "Выбрать" };
+    let primary_border = if contrast_ratio(theme.panel_surface_color(), theme.accent) < 1.35 {
+        theme.bg_elevated.alpha(0.22)
+    } else {
+        theme.accent
+    };
+    let mut confirm = el()
+        .key("hit:exp-pick-confirm")
+        .px(14.0)
+        .py(7.0)
+        .radius(9.0)
+        .fill(theme.accent)
+        .border(1.0, primary_border)
+        .border_layout()
+        .opacity(if candidate.is_some() { 1.0 } else { 0.42 })
+        .child(
+            text(confirm_label)
+                .font(body_style(theme, 12.0, 600.0))
+                .color(theme.on_accent)
+                .single_line(),
+        );
+    if candidate.is_some() {
+        confirm = confirm
+            .hover(theme.accent.alpha(0.88))
+            .focusable(true)
+            .focus_ring(2.0, 2.0, accent)
+            .on_press(v.on::<Explorer>(|e, act| e.confirm_current_pick(act)));
+    }
+    let cancel = pill_btn(v, "hit:exp-pick-cancel", "Отмена", false, |e, act| {
+        e.cancel_current_pick(act);
+    });
+
+    row()
+        .key("explorer-picker-bar")
+        .w(w)
+        .h(PICKER_BAR_H)
+        .px(14.0)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .fill(theme.bg_elevated.alpha(0.04))
+        .border_sides([1.0, 0.0, 0.0, 0.0], sep)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(picker.title.clone())
+                        .font(body_style(theme, 12.0, 600.0))
+                        .color(ink)
+                        .single_line()
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(body_style(theme, 11.2, 400.0))
+                        .color(if candidate.is_some() { accent } else { ink.alpha(0.62) })
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+        .child(row().gap(8.0).items_center().child(cancel).child(confirm))
 }
 
 fn render_status_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
@@ -1495,7 +1587,7 @@ fn pill_btn(
         .hover(if primary { theme.accent.alpha(0.88) } else { theme.bg_elevated.alpha(0.14) })
         .focusable(true)
         .focus_ring(2.0, 2.0, accent)
-        .on_press_tx(v.on::<Explorer>(on_press))
+        .on_press(v.on::<Explorer>(on_press))
         .child(
             text(label.to_string())
                 .font(body_style(theme, 11.5, 500.0))
@@ -1596,7 +1688,7 @@ pub fn render_context_menu(widget: &Explorer, v: &View<'_>) -> Option<El> {
                 .radius(8.0)
                 .items_center()
                 .hover(theme.bg_elevated.alpha(0.11))
-                .on_press_tx(v.on::<Explorer>(move |e, act| e.run_context_action(act_kind.clone(), act)))
+                .on_press(v.on::<Explorer>(move |e, act| e.run_context_action(act_kind.clone(), act)))
                 .child(v.svg(icon, 15.0, if danger { theme.status_error } else { ink.alpha(0.8) }))
                 .child(
                     text(label.to_string())

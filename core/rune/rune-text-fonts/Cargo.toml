@@ -1,0 +1,37 @@
+[package]
+name = "rune-text-fonts"
+version = "0.0.1"
+edition.workspace = true
+license = "MIT AND OFL-1.1"
+description = "Font registration, family slots, OS discovery, fallback routing, tracking, locale collation, WOFF2 decoding, and bundled default fonts for Rune."
+
+[features]
+default = ["embedded-fonts"]
+embedded-fonts = ["embedded-sans", "embedded-mono"]
+embedded-sans = ["dep:rune-deflate"]
+embedded-inter = ["embedded-sans"]
+embedded-mono = []
+woff2 = []
+web-browser = []
+test-hooks = []
+
+[dependencies]
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-font = { workspace = true }
+rune-text-types = { workspace = true }
+rune-unicode = { workspace = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+rune-deflate = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

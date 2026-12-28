@@ -5,7 +5,7 @@
 //! owns the window, the kernel link and the inspector; this file owns the state they serve.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -59,6 +59,70 @@ enum StartupData {
     AwaitingReady { window: bool, supervisor: bool },
     Waiting(Instant),
     Released,
+}
+
+/// Decoded shortcut icon pixels kept alongside the GPU handle so monochrome theme tints
+/// can be generated on demand without re-fetching from the kernel.
+#[derive(Clone)]
+pub(crate) struct CachedIcon {
+    w: u32,
+    h: u32,
+    rgba: Arc<[u8]>,
+    color: Pixels,
+}
+
+fn icon_cache_key(target: &str, icon: &str) -> String {
+    if icon.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target}\0{icon}")
+    }
+}
+
+/// Detail-preserving monochrome tint of an RGBA icon onto `tint` (`r[theme.tokens-only]`,
+/// `r[theme.contrast]`): dark icons stay legible on dark surfaces and light icons stay
+/// legible on light surfaces while keeping internal shapes recognizable.
+fn tint_mono_rgba(rgba: &[u8], tint: Color) -> Vec<u8> {
+    let tr = (tint.r.clamp(0.0, 1.0) * 255.0).round();
+    let tg = (tint.g.clamp(0.0, 1.0) * 255.0).round();
+    let tb = (tint.b.clamp(0.0, 1.0) * 255.0).round();
+    let tint_luma = 0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b;
+    let light_ink = tint_luma >= 0.5;
+    let ta = tint.a.clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+        let (r, g, b) = if light_ink {
+            let shade = 0.45 + 0.55 * l;
+            (tr * shade, tg * shade, tb * shade)
+        } else {
+            let lift = 0.42 * l;
+            (
+                tr + (255.0 - tr) * lift,
+                tg + (255.0 - tg) * lift,
+                tb + (255.0 - tb) * lift,
+            )
+        };
+        let out_a = ((a as f32) * ta).round().clamp(0.0, 255.0) as u8;
+        out.push(r.round().clamp(0.0, 255.0) as u8);
+        out.push(g.round().clamp(0.0, 255.0) as u8);
+        out.push(b.round().clamp(0.0, 255.0) as u8);
+        out.push(out_a);
+    }
+    out
+}
+
+type HostPickFinish = Box<dyn FnOnce(&mut Host, Result<Option<String>, String>, &mut Tx) + Send>;
+
+struct ActiveFilePick {
+    id: u64,
+    picker_widget: String,
+    finish: HostPickFinish,
 }
 
 /// The desk: the app state Rune's handlers receive.
@@ -121,9 +185,12 @@ pub struct Host {
     pub(crate) ui: Arc<OnceLock<rune::AppHandle<Host>>>,
     pub(crate) images: Option<ImageCache>,
     pub(crate) svgs: RefCell<HashMap<(String, u32), Image>>,
-    pub(crate) icons: RefCell<HashMap<String, Option<Pixels>>>,
-    /// Shortcut icons the view asked for that the poll has not requested yet.
-    pub(crate) wanted_icons: RefCell<Vec<String>>,
+    pub(crate) icons: RefCell<HashMap<String, Option<CachedIcon>>>,
+    pub(crate) mono_icons: RefCell<HashMap<(String, String, u8), Pixels>>,
+    /// Shortcut icons `(target, icon_hint)` the view asked for that the poll has not requested yet.
+    pub(crate) wanted_icons: RefCell<Vec<(String, String)>>,
+    /// How many `shortcut_icon` commands are in flight; kept below the kernel's four long-command slots.
+    icons_in_flight: Cell<usize>,
     pub(crate) folder_menu: Option<desk_cards::FolderMenu>,
     pub(crate) rename: Option<desk_cards::Rename>,
     pub(crate) shortcut_drag: Option<desk_cards::ShortcutDrag>,
@@ -136,6 +203,11 @@ pub struct Host {
     pub(crate) arrange_add_rect: rune::Live<[f32; 4]>,
     /// The clicked shortcut's rectangle and radius for the next Explorer open (Win+E has none).
     pub(crate) pending_explorer_origin: Option<(Placement, f32)>,
+    /// Active in-shell modal file/folder picker overlay stacked above cards and side menu.
+    file_pick: Option<ActiveFilePick>,
+    /// Picker widget id kept above the side menu while its close morph finishes folding.
+    closing_picker: Option<String>,
+    next_pick_id: u64,
     /// Synthetic widget fixture: no live poll loop runs, so local morphs settle at once.
     pub(crate) fixture_mode: bool,
     /// The blurred wallpaper a flat card wears under its glass (`wallpaper.rs`), what it was
@@ -206,7 +278,9 @@ impl Host {
             images: None,
             svgs: RefCell::new(HashMap::new()),
             icons: RefCell::new(HashMap::new()),
+            mono_icons: RefCell::new(HashMap::new()),
             wanted_icons: RefCell::new(Vec::new()),
+            icons_in_flight: Cell::new(0),
             folder_menu: None,
             rename: None,
             shortcut_drag: None,
@@ -215,6 +289,9 @@ impl Host {
             arrange_bar_rect: rune::Live::new([0.0; 4]),
             arrange_add_rect: rune::Live::new([0.0; 4]),
             pending_explorer_origin: None,
+            file_pick: None,
+            closing_picker: None,
+            next_pick_id: 1,
             fixture_mode: false,
             backdrop: Pixels::new(),
             backdrop_for: None,
@@ -225,6 +302,28 @@ impl Host {
         }
         host.refresh_grain();
         host
+    }
+
+    /// Returns the real shortcut icon tinted into a crisp monochrome glyph matching `tint`,
+    /// or `None` while loading / unavailable.
+    pub(crate) fn shortcut_icon_mono(&self, target: &str, icon: &str, tint: Color) -> Option<Pixels> {
+        let key = icon_cache_key(target, icon);
+        let alpha_byte = (tint.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mono_key = (key.clone(), tint.hex(), alpha_byte);
+        if let Some(hit) = self.mono_icons.borrow().get(&mono_key) {
+            return Some(hit.clone());
+        }
+        let _ = MenuHost::shortcut_icon(self, target, icon);
+        let base = self.icons.borrow().get(&key).and_then(|v| v.clone())?;
+        let tinted = tint_mono_rgba(&base.rgba, tint);
+        let pixels = Pixels::new();
+        pixels.set(base.w, base.h, tinted);
+        let mut mono = self.mono_icons.borrow_mut();
+        if mono.len() >= 192 {
+            mono.clear();
+        }
+        mono.insert(mono_key, pixels.clone());
+        Some(pixels)
     }
 
     pub(crate) fn note_window_ready(&mut self) {
@@ -399,6 +498,9 @@ impl Host {
                 || widgets.get(&m.id).is_some_and(|slot| slot.ty.overlay_only)
         });
         self.local_morphs.retain(|m| widgets.contains_key(&m.owner));
+        if self.closing_picker.as_ref().is_some_and(|id| !widgets.contains_key(id)) {
+            self.closing_picker = None;
+        }
         if let Some(session) = self.arrange.as_mut() {
             session.drafts.retain(|id, _| desk.card(id).is_some());
         }
@@ -611,7 +713,7 @@ impl Host {
             frame,
             tile,
             progress: pose.map_or(0.0, |p| p.progress),
-            open: self.open.as_deref() == Some(id),
+            open: self.open.as_deref() == Some(id) || self.is_active_picker(id),
             arranging: self.arrange.is_some(),
             highlighted: self.menu.highlight.as_deref() == Some(id),
             host: self,
@@ -804,14 +906,125 @@ impl Host {
         self.open_overlay_with_frame(id, frame, origin, radius, tx);
     }
 
+    fn is_active_picker(&self, id: &str) -> bool {
+        self.file_pick.as_ref().is_some_and(|p| p.picker_widget == id)
+    }
+
+    fn is_top_picker_layer(&self, id: &str) -> bool {
+        self.is_active_picker(id) || self.closing_picker.as_deref() == Some(id)
+    }
+
+    /// Starts an in-shell file/folder pick using any mounted widget implementing
+    /// [`Widget::can_pick_files`], falling back to the kernel's OS dialog only when none is
+    /// mounted (for example if the user disabled the explorer module).
+    pub(crate) fn start_file_pick_request(
+        &mut self,
+        title: String,
+        folder: bool,
+        finish: HostPickFinish,
+        tx: &mut Tx,
+    ) {
+        self.cancel_file_pick(tx);
+        let picker_id = self
+            .widgets
+            .iter()
+            .find(|(_, slot)| slot.widget.can_pick_files())
+            .map(|(id, _)| id.clone());
+        let Some(picker_id) = picker_id else {
+            self.call_long(
+                "pick_shortcut_target",
+                json!({ "folder": folder }),
+                Duration::from_secs(300),
+                Box::new(move |host: &mut Host, result, tx: &mut Tx| {
+                    let mapped = result.map(|val| {
+                        val.get("target")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                    finish(host, mapped, tx);
+                }),
+            );
+            return;
+        };
+        let id = self.next_pick_id;
+        self.next_pick_id = self.next_pick_id.wrapping_add(1).max(1);
+        self.file_pick = Some(ActiveFilePick {
+            id,
+            picker_widget: picker_id.clone(),
+            finish,
+        });
+        let req = crate::widget::FilePickRequest {
+            id,
+            folder,
+            title,
+            initial_dir: None,
+        };
+        let mut accepted = false;
+        self.with_dyn(&picker_id, tx, |widget, act| {
+            accepted = widget.start_file_pick(req, act);
+        });
+        if !accepted {
+            self.cancel_file_pick(tx);
+        }
+    }
+
+    fn close_picker_morph(&mut self, picker_id: &str, tx: &mut Tx) {
+        self.closing_picker = Some(picker_id.to_string());
+        if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == picker_id) {
+            morph.close(Instant::now());
+        }
+        self.clear_local_morphs(picker_id);
+        self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
+        tx.instant();
+        crate::surface::keep_frames(tx);
+        self.update_visibility(tx);
+    }
+
+    pub(crate) fn complete_file_pick(&mut self, id: u64, chosen: Option<String>, tx: &mut Tx) {
+        let Some(active) = self.file_pick.take() else { return };
+        if active.id != id {
+            self.file_pick = Some(active);
+            return;
+        }
+        let picker_id = active.picker_widget;
+        if self.open.as_deref() == Some(picker_id.as_str()) {
+            self.open = None;
+        }
+        self.close_picker_morph(&picker_id, tx);
+        (active.finish)(self, Ok(chosen), tx);
+    }
+
+    pub(crate) fn cancel_file_pick(&mut self, tx: &mut Tx) {
+        let Some(active) = self.file_pick.take() else { return };
+        let picker_id = active.picker_widget;
+        let pick_id = active.id;
+        self.with_dyn(&picker_id, tx, |widget, act| {
+            widget.cancel_file_pick(pick_id, act);
+        });
+        if self.open.as_deref() == Some(picker_id.as_str()) {
+            self.open = None;
+        }
+        self.close_picker_morph(&picker_id, tx);
+        (active.finish)(self, Ok(None), tx);
+    }
+
     fn open_overlay_with_frame(&mut self, id: &str, frame: Placement, origin: Placement, radius: f32, tx: &mut Tx) {
-        desk_cards::close_folder_menu(self, tx);
-        desk_cards::finish_rename(self, true);
+        let stacked_picker = self.is_active_picker(id);
+        if !stacked_picker {
+            self.cancel_file_pick(tx);
+            desk_cards::close_folder_menu(self, tx);
+            desk_cards::finish_rename(self, true);
+        } else {
+            self.closing_picker = None;
+        }
         let now = Instant::now();
-        if let Some(other) = self.open.take() {
-            if other != id {
-                if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
-                self.clear_local_morphs(&other);
+        if !stacked_picker {
+            if let Some(other) = self.open.take() {
+                if other != id {
+                    if let Some(morph) = self.morphs.iter_mut().find(|m| m.id == other) { morph.close(now); }
+                    self.clear_local_morphs(&other);
+                }
             }
         }
         let theme = self.theme();
@@ -829,7 +1042,9 @@ impl Host {
             None => Morph::open_overlay(id, &self.motion, frame, origin, radius, target_radius, now),
         };
         self.morphs.push(morph);
-        self.open = Some(id.to_string());
+        if !stacked_picker {
+            self.open = Some(id.to_string());
+        }
         self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         self.refresh_grain();
         tx.instant();
@@ -838,7 +1053,14 @@ impl Host {
     }
 
     fn resize_overlay(&mut self, id: &str, size: (f32, f32), tx: &mut Tx) {
-        if self.open.as_deref() != Some(id) || !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 { return; }
+        if (self.open.as_deref() != Some(id) && !self.is_active_picker(id))
+            || !size.0.is_finite()
+            || !size.1.is_finite()
+            || size.0 <= 0.0
+            || size.1 <= 0.0
+        {
+            return;
+        }
         let frame = if let Some(tile) = self.tile_for(id) {
             Self::overlay_frame(tile, size, self.canvas)
         } else if self.is_overlay_only(id) {
@@ -858,6 +1080,7 @@ impl Host {
     /// tile (`r[motion.widget-integrity]`, `r[motion.clip-morph]`).
     pub(crate) fn open_card(&mut self, id: &str, tx: &mut Tx) {
         let Some((tile, frame)) = self.tile_and_frame(id) else { return };
+        self.cancel_file_pick(tx);
         desk_cards::close_folder_menu(self, tx);
         desk_cards::finish_rename(self, true);
         let now = Instant::now();
@@ -893,6 +1116,7 @@ impl Host {
     /// The close runs on `surfaceExit`, shorter when it interrupts the open.
     pub(crate) fn close_card(&mut self, tx: &mut Tx) {
         let Some(id) = self.open.take() else { return };
+        self.cancel_file_pick(tx);
         self.inspector.surface_epoch.fetch_add(1, Ordering::AcqRel);
         desk_cards::close_folder_menu(self, tx);
         desk_cards::finish_rename(self, true);
@@ -917,8 +1141,8 @@ impl Host {
         }
     }
 
-    /// Tells each widget whether it is on screen now: the open card's own widget and the ones
-    /// nested in it.
+    /// Tells each widget whether it is on screen now: the open card's own widget, the ones
+    /// nested in it, and any active modal file-picker overlay.
     fn update_visibility(&mut self, tx: &mut Tx) {
         let mut on = HashSet::new();
         if let Some(open) = &self.open {
@@ -928,6 +1152,9 @@ impl Host {
                     on.insert(child.clone());
                 }
             }
+        }
+        if let Some(pick) = &self.file_pick {
+            on.insert(pick.picker_widget.clone());
         }
         let changed: Vec<(String, bool)> = self.widgets.iter().filter(|(id, slot)| slot.visible != on.contains(*id)).map(|(id, _)| (id.clone(), on.contains(id))).collect();
         for (id, visible) in changed {
@@ -939,20 +1166,29 @@ impl Host {
         }
     }
 
-    /// The widgets on screen as surfaces, the open one first.
+    /// The widgets on screen as surfaces, active picker first, then the open one.
     fn visible_widgets(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.widgets.iter().filter(|(_, slot)| slot.visible).map(|(id, _)| id.clone()).collect();
-        if let Some(open) = &self.open {
-            ids.sort_by_key(|id| id != open);
-        }
+        let picker = self.file_pick.as_ref().map(|p| p.picker_widget.as_str());
+        let open = self.open.as_deref();
+        ids.sort_by_key(|id| {
+            if picker == Some(id.as_str()) {
+                0u8
+            } else if open == Some(id.as_str()) {
+                1u8
+            } else {
+                2u8
+            }
+        });
         ids
     }
 
-    /// Whether the host wants the desk's keys: a menu, the arrange island or a surface is open.
+    /// Whether the host wants the desk's keys: a menu, the arrange island, a picker, or a surface is open.
     pub(crate) fn wants_keyboard(&self) -> bool {
         self.menu.open
             || self.arrange.is_some()
             || self.open.is_some()
+            || self.file_pick.is_some()
             || self.rename.is_some()
             || self.folder_menu.is_some()
             || self.menu.theme_menu.as_ref().is_some_and(|m| m.morph.is_open())
@@ -960,11 +1196,19 @@ impl Host {
             || self.menu.theme_rename.is_some()
     }
 
-    /// A press on the bare desk, outside the host: what is on top closes first — the theme
-    /// context menu/rename, the folder's menu, a rename, a widget's own popup, the sheet over
-    /// the menu, then the open card (`setupDesktopOutsideClickHandler`). The menu panel itself
-    /// is not a surface and stays.
+    /// A press on the bare desk, outside the host: what is on top closes first — an active file
+    /// picker overlay, the theme context menu/rename, the folder's menu, a rename, a widget's own
+    /// popup, the sheet over the menu, then the open card (`setupDesktopOutsideClickHandler`).
+    /// The menu panel itself is not a surface and stays.
     pub(crate) fn pointer_outside(&mut self, tx: &mut Tx) {
+        if let Some(picker_id) = self.file_pick.as_ref().map(|p| p.picker_widget.clone()) {
+            let mut closed = false;
+            self.with_dyn(&picker_id, tx, |widget, act| closed = widget.outside(act));
+            if !closed {
+                self.cancel_file_pick(tx);
+            }
+            return;
+        }
         if menu::close_variant_menu(self, tx) {
             return;
         }
@@ -1010,7 +1254,22 @@ impl Host {
     /// scroll never hits a newly opened or dismissed popup.
     pub(crate) fn wheel(&mut self, expected_epoch: u64, x: f32, y: f32, delta: f32, touchpad: bool, tx: &mut Tx) -> bool {
         if self.inspector.surface_epoch.load(Ordering::Acquire) != expected_epoch { return false; }
-        if self.arrange.is_some() || self.menu.open { return false; }
+        if self.arrange.is_some() { return false; }
+        if let Some(picker_id) = self.file_pick.as_ref().map(|p| p.picker_widget.clone()) {
+            let Some(morph) = self.morphs.iter().find(|m| m.id == picker_id && m.is_overlay() && m.is_open()) else {
+                return false;
+            };
+            let frame = morph.frame_at(Instant::now());
+            if x < frame.x || y < frame.y || x >= frame.x + frame.w || y >= frame.y + frame.h {
+                return false;
+            }
+            let mut changed = false;
+            let redraw = self.with_dyn(&picker_id, tx, |widget, act| {
+                changed = widget.overlay_wheel(x - frame.x, y - frame.y, delta, touchpad, act);
+            });
+            return changed || redraw;
+        }
+        if self.menu.open { return false; }
         if let Some(id) = self.open.clone() {
             let Some(morph) = self.morphs.iter().find(|m| m.id == id) else { return false };
             if morph.is_overlay() {
@@ -1056,6 +1315,7 @@ impl Host {
         if self.layout.is_none() {
             return;
         }
+        self.cancel_file_pick(tx);
         self.close_card(tx);
         let desk = self.desk();
         let tiles = desk.as_ref().map(|d| self.card_tiles(d)).unwrap_or_default();
@@ -1251,6 +1511,20 @@ impl Host {
                         }
                     }
                 }
+                Op::PickFile { title, folder, reply } => {
+                    let owner = id.to_string();
+                    self.start_file_pick_request(
+                        title,
+                        folder,
+                        Box::new(move |host: &mut Host, result, tx: &mut Tx| {
+                            host.reply_file_pick(&owner, gen, reply, result, tx);
+                        }),
+                        tx,
+                    );
+                }
+                Op::CompleteFilePick { id: pick_id, chosen } => {
+                    self.complete_file_pick(pick_id, chosen, tx);
+                }
                 Op::Save(fields) => {
                     let mut op = fields;
                     op["op"] = json!(if position_fields(&op) { "position" } else { "settings" });
@@ -1275,7 +1549,9 @@ impl Host {
                 Op::CloseLocalMorph { key } => self.close_local_morph(id, &key, tx),
                 Op::ResizeOverlay { size } => self.resize_overlay(id, size, tx),
                 Op::Close => {
-                    if self.open.as_deref() == Some(id) {
+                    if self.is_active_picker(id) {
+                        self.cancel_file_pick(tx);
+                    } else if self.open.as_deref() == Some(id) {
                         self.close_card(tx);
                     }
                 }
@@ -1293,6 +1569,22 @@ impl Host {
     }
 
     fn reply(&mut self, id: &str, gen: u64, reply: Reply, result: Result<Value, String>, tx: &mut Tx) {
+        let Some(slot) = self.widgets.get_mut(id).filter(|slot| slot.gen == gen) else { return };
+        let mut act = Act::new(id, tx);
+        reply(slot.widget.as_mut(), result, &mut act);
+        let ops = std::mem::take(&mut act.ops);
+        drop(act);
+        self.run_ops(id, gen, ops, tx);
+    }
+
+    fn reply_file_pick(
+        &mut self,
+        id: &str,
+        gen: u64,
+        reply: crate::widget::FilePickReply,
+        result: Result<Option<String>, String>,
+        tx: &mut Tx,
+    ) {
         let Some(slot) = self.widgets.get_mut(id).filter(|slot| slot.gen == gen) else { return };
         let mut act = Act::new(id, tx);
         reply(slot.widget.as_mut(), result, &mut act);
@@ -1632,21 +1924,23 @@ impl MenuHost for Host {
         Some(image.pixels().clone())
     }
 
-    fn shortcut_icon(&self, target: &str) -> Option<Pixels> {
-        // Links have no Windows icon; `shortcutIconUrl` skips them.
-        let is_url = target.split_once("://").is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)));
-        if target.is_empty() || is_url {
+    fn shortcut_icon(&self, target: &str, icon: &str) -> Option<Pixels> {
+        if target.is_empty() && icon.is_empty() {
             return None;
         }
-        if let Some(cached) = self.icons.borrow().get(target) {
-            return cached.clone();
+        let key = icon_cache_key(target, icon);
+        if let Some(cached) = self.icons.borrow().get(&key) {
+            return cached.as_ref().map(|c| c.color.clone());
         }
         let mut icons = self.icons.borrow_mut();
-        if icons.len() >= 128 && !icons.contains_key(target) {
+        if icons.len() >= 192 && !icons.contains_key(&key) {
             icons.clear();
+            self.mono_icons.borrow_mut().clear();
         }
-        icons.insert(target.to_string(), None);
-        self.wanted_icons.borrow_mut().push(target.to_string());
+        icons.insert(key, None);
+        self.wanted_icons
+            .borrow_mut()
+            .push((target.to_string(), icon.to_string()));
         None
     }
 
@@ -1658,6 +1952,16 @@ impl MenuHost for Host {
                 ui.update(move |state: &mut Host, tx: &mut Tx| then(state, rgb, tx));
             }
         });
+    }
+
+    fn pick_file(
+        &mut self,
+        title: &str,
+        folder: bool,
+        then: Box<dyn FnOnce(&mut Self, Result<Option<String>, String>, &mut Tx) + Send>,
+        tx: &mut Tx,
+    ) {
+        self.start_file_pick_request(title.to_string(), folder, then, tx);
     }
 
     fn canvas(&self) -> (f32, f32) {
@@ -1826,14 +2130,14 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
         // background may swallow it; the shell lays the same `opening-body` over the box so a
         // press while it opens folds it back (`r[motion.reversal]`).
         let id = card.id.clone();
-        overlay.push(el().key("opening-body").absolute(0.0, 0.0).size(frame.w, frame.h).on_press_tx(card::toggle(&id)));
+        overlay.push(el().key("opening-body").absolute(0.0, 0.0).size(frame.w, frame.h).on_press(card::toggle(&id)));
     }
     if let Some(decor) = tile_decor {
         overlay.push(decor);
     }
     if arranging {
         let (remove_id, instance) = (card.id.clone(), card.instance);
-        overlay.push(arrange::remove_button(look, tile, format!("hit:remove:{}", card.id)).on_press_tx(move |state: &mut Host, tx: &mut Tx| {
+        overlay.push(arrange::remove_button(look, tile, format!("hit:remove:{}", card.id)).on_press(move |state: &mut Host, tx: &mut Tx| {
             // The draft goes when the layout drops the card (`sync_widgets`), not before, so the
             // card does not jump to its stored place on the way out.
             let op = if instance { "remove_instance" } else { "hide" };
@@ -1903,7 +2207,7 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
                 });
             }
             if special {
-                window = window.on_press_tx(card::toggle(&id));
+                window = window.on_press(card::toggle(&id));
             } else {
                 // A press inside a card is the card's, never the desk's below it.
                 window = window.on_press(|_: &mut Host| {});
@@ -1914,7 +2218,7 @@ fn card_element(state: &Host, desk: &Desk, card: &Card, tile: Placement, theme: 
             if arranging {
                 return head.on_drag(move |state: &mut Host, drag: &mut rune::el::Drag, tx: &mut Tx| drag_card(state, &head_id, drag, tx));
             }
-            if !special { head.on_press_tx(card::toggle(&head_id)) } else { head }
+            if !special { head.on_press(card::toggle(&head_id)) } else { head }
         }),
     })
 }
@@ -2021,7 +2325,7 @@ fn body_region(body: El, frame: Placement, opening: Option<String>) -> El {
         .child(body);
     let mut out = el().absolute(0.0, 0.0).size(frame.w, frame.h).child(region);
     if let Some(id) = opening {
-        out = out.child(el().key("opening-body").absolute(BODY_X, BODY_Y).w(BODY_W).h((frame.h - BODY_Y).max(0.0)).on_press_tx(card::toggle(&id)));
+        out = out.child(el().key("opening-body").absolute(BODY_X, BODY_Y).w(BODY_W).h((frame.h - BODY_Y).max(0.0)).on_press(card::toggle(&id)));
     }
     out
 }
@@ -2045,7 +2349,7 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     // (`pointer_outside`), as one outside the region is through the kernel; a surface takes
     // the presses inside itself.
     root = root.child(el().key("desk").absolute(0.0, 0.0).size(state.canvas.0, state.canvas.1)
-        .on_press_tx(|state: &mut Host, tx: &mut Tx| state.pointer_outside(tx)));
+        .on_press(|state: &mut Host, tx: &mut Tx| state.pointer_outside(tx)));
     if arranging {
         // `hit:` puts the dots inside the window region: the region clips painting, so an
         // unkeyed full-canvas layer is cut to whatever the cards and bars already cover and
@@ -2068,6 +2372,8 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     let mut resting = Vec::new();
     let mut surfaces: Vec<(usize, El)> = Vec::new();
     let mut floating_popups: Vec<(usize, El)> = Vec::new();
+    let mut picker_surfaces: Vec<(usize, El)> = Vec::new();
+    let mut picker_popups: Vec<(usize, El)> = Vec::new();
     for (card, tile) in desk_now.cards.iter().zip(tiles) {
         if state.is_ambient(&card.id) {
             if let Some(slot) = state.widgets.get(&card.id) {
@@ -2085,9 +2391,16 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
             Some(order) if state.morphs[order].is_overlay() => {
                 resting.push(element);
                 if let Some((popup, floating)) = overlay_element(state, card, tile, &theme, now, &state.morphs[order]) {
-                    surfaces.push((order, popup));
-                    if let Some(floating) = floating {
-                        floating_popups.push((order, floating));
+                    if state.is_top_picker_layer(&card.id) {
+                        picker_surfaces.push((order, popup));
+                        if let Some(floating) = floating {
+                            picker_popups.push((order, floating));
+                        }
+                    } else {
+                        surfaces.push((order, popup));
+                        if let Some(floating) = floating {
+                            floating_popups.push((order, floating));
+                        }
                     }
                 }
             }
@@ -2103,15 +2416,24 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     for (order, morph) in state.morphs.iter().enumerate() {
         if morph.is_overlay() && state.is_overlay_only(&morph.id) {
             if let Some((popup, floating)) = overlay_only_element(state, &morph.id, &theme, now, morph) {
-                surfaces.push((order, popup));
-                if let Some(floating) = floating {
-                    floating_popups.push((order, floating));
+                if state.is_top_picker_layer(&morph.id) {
+                    picker_surfaces.push((order, popup));
+                    if let Some(floating) = floating {
+                        picker_popups.push((order, floating));
+                    }
+                } else {
+                    surfaces.push((order, popup));
+                    if let Some(floating) = floating {
+                        floating_popups.push((order, floating));
+                    }
                 }
             }
         }
     }
     surfaces.sort_by_key(|(order, _)| *order);
     floating_popups.sort_by_key(|(order, _)| *order);
+    picker_surfaces.sort_by_key(|(order, _)| *order);
+    picker_popups.sort_by_key(|(order, _)| *order);
     root = root.children(ambient)
         .children(resting)
         .children(surfaces.into_iter().map(|(_, element)| element))
@@ -2163,6 +2485,22 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     if let Some(popup) = desk_cards::folder_menu(state, &theme, canvas) {
         root = root.child(popup);
     }
+    if !picker_surfaces.is_empty() {
+        if state.file_pick.is_some() {
+            // Modal scrim above the side menu and open card so outside clicks cancel the picker
+            // without passing through to underlying controls (`r[motion.lifo-stack]`, `r[theme.tokens-only]`).
+            root = root.child(
+                el().key("hit:file-picker-backdrop")
+                    .absolute(0.0, 0.0)
+                    .size(canvas.0, canvas.1)
+                    .fill(theme.scrim.alpha(0.26))
+                    .on_press(|state: &mut Host, tx: &mut Tx| state.pointer_outside(tx)),
+            );
+        }
+        root = root
+            .children(picker_surfaces.into_iter().map(|(_, element)| element))
+            .children(picker_popups.into_iter().map(|(_, element)| element));
+    }
     root = root.child(crate::toast::view(&look, &state.toasts, canvas, |state: &mut Host, tx: &mut Tx| {
         if let Some(action) = state.toasts.take_action() {
             action(state, tx);
@@ -2204,7 +2542,7 @@ fn arrange_bar(state: &Host, theme: &Theme) -> Option<El> {
                 .border(1.0, if on { look.accent_ink } else { look.elev.alpha(0.12) })
                 .hover(look.elev.alpha(0.08))
                 .child(svg_icon(state, crate::menu_desk::folder_icon(key), 18.0, look.fg.alpha(if on { 1.0 } else { 0.7 })))
-                .on_press_tx(move |state: &mut Host, _tx: &mut Tx| {
+                .on_press(move |state: &mut Host, _tx: &mut Tx| {
                     if let Some(a) = state.arrange.as_mut() {
                         a.folder_icon = key;
                     }
@@ -2319,7 +2657,7 @@ fn arrange_add_popover(state: &Host, theme: &Theme) -> Option<El> {
                     .child(text(module.meta["description"].as_str().unwrap_or(&module.id).to_string()).font(look.font(11.0, 400.0)).color(look.fg.alpha(0.65)).single_line().truncate()),
             );
         if !disabled {
-            option = option.on_press_tx(move |state: &mut Host, tx: &mut Tx| {
+            option = option.on_press(move |state: &mut Host, tx: &mut Tx| {
                 close_add_popover(state);
                 crate::surface::keep_frames(tx);
                 state.add_widget(&id, tx);
@@ -2354,7 +2692,7 @@ fn create_arrange_folder(state: &mut Host) {
     let id = format!("folder_{}", uuid_like());
     session.created_folders.push(id.clone());
     session.folder_form = false;
-    session.folder_name = TextEdit::new("").max_chars(40);
+    session.folder_name = TextEdit::new("").with_input_budget(rune::InputBudget::chars(40).user_input_only());
     state.call("save_folder", json!({ "folder": { "id": id, "name": name, "icon_svg": icon, "items": [] } }), Box::new(|state: &mut Host, result, _tx: &mut Tx| {
         if let Err(error) = result {
             menu::error_toast(state, &format!("Не получилось: {error}"));
@@ -2372,6 +2710,19 @@ fn uuid_like() -> String {
 /// sheet over the menu, the menu (VPN steps back first), arrange mode, then the open card
 /// (`collapseAllShellWidgets`). Ctrl+V pastes copied files or a link into the open folder.
 pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(picker_id) = state.file_pick.as_ref().map(|p| p.picker_widget.clone()) {
+        if event.key == rune::Key::Escape {
+            let mut closed = false;
+            state.with_dyn(&picker_id, tx, |widget, act| closed = widget.escape(act));
+            if !closed {
+                state.cancel_file_pick(tx);
+            }
+            return true;
+        }
+        let mut handled = false;
+        state.with_dyn(&picker_id, tx, |widget, act| handled = widget.key(event, act));
+        return handled;
+    }
     if event.is_command('v') && !event.mods.shift && !event.mods.alt && state.rename.is_none() && !state.menu.open {
         let folder = state.open.as_ref().and_then(|open| state.desk()?.card(open).filter(|c| c.folder).map(|c| c.widget_type.clone()));
         if let Some(folder) = folder {
@@ -2591,6 +2942,9 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     let before = state.morphs.len();
     state.morphs.retain(|m| m.is_open() || !m.pose(instant).done);
     for id in finished_overlays {
+        if state.closing_picker.as_deref() == Some(id.as_str()) {
+            state.closing_picker = None;
+        }
         state.clear_local_morphs(&id);
         changed |= state.with_dyn(&id, tx, |widget, act| widget.overlay_closed(act));
     }
@@ -2619,10 +2973,7 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
         }
     }
     state.inspector.wants_keyboard.store(state.wants_keyboard(), Ordering::Release);
-    let wanted: Vec<String> = state.wanted_icons.borrow_mut().drain(..).collect();
-    for target in wanted {
-        request_icon(state, target);
-    }
+    pump_icon_requests(state, tx);
     if next.is_finite() {
         tx.wake_at(next);
     }
@@ -2642,21 +2993,71 @@ pub(crate) fn log_frontend(state: &mut Host, message: &str) {
     state.call("frontend_log", json!({ "message": message }), Box::new(|_: &mut Host, _, _: &mut Tx| {}));
 }
 
-/// `shortcutIconUrl`: the kernel's 48 px BGRA icon, turned RGBA.
-fn request_icon(state: &mut Host, target: String) {
-    let key = target.clone();
-    state.call("shortcut_icon", json!({ "target": target, "size": 48 }), Box::new(move |state: &mut Host, result, _tx: &mut Tx| {
-        let Ok(icon) = result else { return };
-        let (Some(w), Some(h), Some(bgra)) = (icon["width"].as_u64(), icon["height"].as_u64(), icon["bgra"].as_str()) else { return };
-        use base64::Engine;
-        let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(bgra) else { return };
-        for pixel in bytes.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let pixels = Pixels::new();
-        pixels.set(w as u32, h as u32, bytes);
-        state.icons.borrow_mut().insert(key, Some(pixels));
-    }));
+/// At most this many `shortcut_icon` requests run at once: the kernel allows four long
+/// commands in flight, and a folder with many shortcuts must not overflow the remaining slots.
+const MAX_ICON_REQUESTS: usize = 2;
+
+/// Starts the next queued shortcut-icon requests while there is a free slot.
+fn pump_icon_requests(state: &mut Host, tx: &mut Tx) {
+    while state.icons_in_flight.get() < MAX_ICON_REQUESTS {
+        let next = {
+            let mut queue = state.wanted_icons.borrow_mut();
+            if queue.is_empty() { None } else { Some(queue.remove(0)) }
+        };
+        let Some((target, icon)) = next else { break };
+        request_icon(state, target, icon, tx);
+    }
+}
+
+/// `shortcutIconUrl`: the kernel's 48 px BGRA icon (local shell icon, Steam/Epic icon, or cached
+/// website favicon), turned RGBA.
+fn request_icon(state: &mut Host, target: String, icon: String, _tx: &mut Tx) {
+    let key = icon_cache_key(&target, &icon);
+    let mut args = json!({ "target": target.clone(), "size": 48 });
+    if !icon.is_empty() {
+        args["icon"] = json!(icon.clone());
+    }
+    state.icons_in_flight.set(state.icons_in_flight.get() + 1);
+    state.call_long(
+        "shortcut_icon",
+        args,
+        Duration::from_secs(12),
+        Box::new(move |state: &mut Host, result, tx: &mut Tx| {
+            state.icons_in_flight.set(state.icons_in_flight.get().saturating_sub(1));
+            let parsed = match result {
+                Ok(icon) => (
+                    icon["width"].as_u64(),
+                    icon["height"].as_u64(),
+                    icon["bgra"].as_str().map(str::to_string),
+                ),
+                Err(error) if error.starts_with("busy") => {
+                    state.wanted_icons.borrow_mut().insert(0, (target, icon));
+                    tx.wake_after(Duration::from_millis(120));
+                    return;
+                }
+                Err(_) => (None, None, None),
+            };
+            if let (Some(w), Some(h), Some(bgra)) = parsed {
+                use base64::Engine;
+                if let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(bgra.as_bytes()) {
+                    for pixel in bytes.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let pixels = Pixels::new();
+                    pixels.set(w as u32, h as u32, bytes.clone());
+                    let entry = CachedIcon {
+                        w: w as u32,
+                        h: h as u32,
+                        rgba: bytes.into(),
+                        color: pixels,
+                    };
+                    state.icons.borrow_mut().insert(key, Some(entry));
+                }
+            }
+            pump_icon_requests(state, tx);
+            tx.wake_at(tx.clock());
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -2683,6 +3084,24 @@ mod tests {
         assert_eq!((n, carry), (1, 0.0));
         // Turning back cancels what is carried instead of stepping.
         assert_eq!(super::take_notches(100.0, -30.0), (0, 70.0));
+    }
+
+    #[test]
+    fn tint_mono_keeps_dark_icons_visible_on_dark_and_light_surfaces() {
+        let rgba = [0u8, 0, 0, 255, 255, 255, 255, 255, 120, 40, 200, 0];
+        let on_dark = super::tint_mono_rgba(&rgba, rune::Color::WHITE);
+        // Opaque black pixel stays clearly legible on a dark card (>= 110 brightness).
+        assert!(on_dark[0] >= 110 && on_dark[0] == on_dark[1] && on_dark[1] == on_dark[2]);
+        assert_eq!(on_dark[3], 255);
+        // Opaque white pixel stays brighter than black pixel (internal detail preserved).
+        assert!(on_dark[4] > on_dark[0]);
+        // Transparent pixel stays transparent.
+        assert_eq!(&on_dark[8..12], &[0, 0, 0, 0]);
+
+        let ink = rune::color::hex("#1e2230").unwrap();
+        let on_light = super::tint_mono_rgba(&rgba, ink);
+        // White pixel on a light surface stays dark enough to read (<= 160).
+        assert!(on_light[4] <= 160 && on_light[0] < on_light[4]);
     }
 }
 
@@ -3186,5 +3605,154 @@ mod redraw_tests {
         assert_eq!(host.canvas, (1280.0, 720.0));
         assert_eq!(host.scale, 1.5);
         assert_ne!(host.grain_made_for, grain_before, "grain texture must regenerate when DPI scale changes");
+    }
+
+    #[test]
+    fn stacked_file_picker_preserves_open_card_and_menu_with_lifo_escape() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CallerWidget {
+            picked: Arc<Mutex<Vec<Result<Option<String>, String>>>>,
+        }
+        impl Widget for CallerWidget {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn surface(&self, _: &crate::widget::View<'_>) -> Option<crate::widget::Surface> {
+                Some(crate::widget::Surface { size: SurfaceSize::Box(360.0, 420.0), nest: None })
+            }
+            fn on_event(&mut self, name: &str, _: &Value, _: bool, act: &mut Act<'_>) {
+                if name == "ask-pick" {
+                    let sink = self.picked.clone();
+                    act.pick_file::<CallerWidget>("Pick test", false, move |_, res, _| {
+                        sink.lock().unwrap().push(res);
+                    });
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct PickerWidget {
+            active_id: Option<u64>,
+            inner_popup: bool,
+            keys: Arc<Mutex<Vec<rune::Key>>>,
+            wheels: Arc<Mutex<Vec<f32>>>,
+        }
+        impl Widget for PickerWidget {
+            fn content(&self, _: &crate::widget::View<'_>) -> Option<El> { None }
+            fn overlay(&self, _: &crate::widget::View<'_>) -> Option<El> { Some(el().size(200.0, 200.0)) }
+            fn can_pick_files(&self) -> bool { true }
+            fn start_file_pick(&mut self, req: crate::widget::FilePickRequest, act: &mut Act<'_>) -> bool {
+                self.active_id = Some(req.id);
+                self.inner_popup = true;
+                act.open_canvas_overlay((900.0, 600.0));
+                true
+            }
+            fn cancel_file_pick(&mut self, id: u64, _: &mut Act<'_>) {
+                if self.active_id == Some(id) {
+                    self.active_id = None;
+                    self.inner_popup = false;
+                }
+            }
+            fn escape(&mut self, _: &mut Act<'_>) -> bool {
+                if self.inner_popup {
+                    self.inner_popup = false;
+                    return true;
+                }
+                false
+            }
+            fn key(&mut self, ev: &rune::KeyEvent, act: &mut Act<'_>) -> bool {
+                self.keys.lock().unwrap().push(ev.key.clone());
+                if ev.key == rune::Key::Enter {
+                    if let Some(id) = self.active_id.take() {
+                        act.complete_file_pick(id, Some("C:\\tmp\\demo.txt".into()));
+                        return true;
+                    }
+                }
+                true
+            }
+            fn overlay_wheel(&mut self, _: f32, _: f32, delta: f32, _: bool, _: &mut Act<'_>) -> bool {
+                self.wheels.lock().unwrap().push(delta);
+                true
+            }
+        }
+
+        static CALLER_TY: WidgetType = WidgetType {
+            id: "clock",
+            events: &["ask-pick"],
+            make: |_: &Init<'_>| Box::new(CallerWidget::default()),
+            settings: None,
+            overlay_only: false,
+        };
+        static PICKER_TY: WidgetType = WidgetType {
+            id: "picker",
+            events: &[],
+            make: |_: &Init<'_>| Box::new(PickerWidget::default()),
+            settings: None,
+            overlay_only: true,
+        };
+        static TYPES: &[&WidgetType] = &[&CALLER_TY, &PICKER_TY];
+
+        let mut host = Host::new(
+            crate::inspector::Inspector::new().unwrap(),
+            Some(Layout::empty()),
+            (1280.0, 720.0),
+            1.0,
+            Default::default(),
+            TYPES,
+        );
+        let picked = Arc::new(Mutex::new(Vec::new()));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let wheels = Arc::new(Mutex::new(Vec::new()));
+        host.widgets.insert("clock".into(), Slot {
+            gen: 1,
+            ty: &CALLER_TY,
+            widget: Box::new(CallerWidget { picked: picked.clone() }),
+            visible: false,
+            due: None,
+        });
+        host.widgets.insert("picker".into(), Slot {
+            gen: 2,
+            ty: &PICKER_TY,
+            widget: Box::new(PickerWidget { active_id: None, inner_popup: false, keys: keys.clone(), wheels: wheels.clone() }),
+            visible: false,
+            due: None,
+        });
+        let mut tx = Tx::default();
+        host.open_card("clock", &mut tx);
+        assert_eq!(host.open.as_deref(), Some("clock"));
+
+        // Request file pick from open card: card stays open while picker stacks on top.
+        host.deliver_event("ask-pick", &json!({}), false, &mut tx);
+        assert_eq!(host.open.as_deref(), Some("clock"));
+        assert!(host.file_pick.is_some());
+        assert!(host.wants_keyboard());
+
+        // Wheel inside picker frame routes to picker even when menu is open.
+        host.menu.open = true;
+        let epoch = host.inspector.surface_epoch.load(Ordering::Acquire);
+        let frame = host.morphs.iter().find(|m| m.id == "picker").unwrap().frame;
+        assert!(host.wheel(epoch, frame.x + 10.0, frame.y + 10.0, -120.0, false, &mut tx));
+        assert_eq!(wheels.lock().unwrap().as_slice(), &[-120.0]);
+
+        // First Escape closes picker's inner popup; second cancels picker without closing card or menu!
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };
+        assert!(on_key(&mut host, &esc, &mut tx));
+        assert!(host.file_pick.is_some());
+        assert!(on_key(&mut host, &esc, &mut tx));
+        assert!(host.file_pick.is_none());
+        assert_eq!(host.open.as_deref(), Some("clock"), "cancelling picker must not close underlying card");
+        assert!(host.menu.open, "cancelling picker must not close underlying side menu");
+        assert_eq!(picked.lock().unwrap().as_slice(), &[Ok(None)]);
+
+        // Confirming via Enter delivers the chosen path to caller and leaves card open.
+        host.deliver_event("ask-pick", &json!({}), false, &mut tx);
+        let enter = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        assert!(on_key(&mut host, &enter, &mut tx));
+        assert!(host.file_pick.is_none());
+        assert_eq!(host.open.as_deref(), Some("clock"));
+        assert_eq!(
+            picked.lock().unwrap().as_slice(),
+            &[Ok(None), Ok(Some("C:\\tmp\\demo.txt".to_string()))]
+        );
     }
 }

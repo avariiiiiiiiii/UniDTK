@@ -407,6 +407,28 @@ impl Model {
         None
     }
 
+    /// Updates every cached copy of `id` across Main, Archive, Search and Folders so
+    /// read/mute state never stays stale inside folder tabs.
+    pub fn update_chat_all(&mut self, id: &str, mut f: impl FnMut(&mut Chat)) -> bool {
+        let mut touched = false;
+        for chat in self
+            .chats
+            .iter_mut()
+            .chain(self.archived_chats.iter_mut())
+            .chain(self.server_chats.iter_mut())
+            .chain(self.folder_chats.values_mut().flat_map(|v| v.iter_mut()))
+        {
+            if chat.id == id {
+                f(chat);
+                touched = true;
+            }
+        }
+        if touched {
+            self.revision += 1;
+        }
+        touched
+    }
+
     pub fn is_chat_archived(&self, id: &str) -> bool {
         self.archived_chats.iter().any(|c| c.id == id) && !self.chats.iter().any(|c| c.id == id)
     }
@@ -847,17 +869,37 @@ impl Model {
             if chat.id != chat_id {
                 continue;
             }
+            let new_num = message.id.parse::<u64>().ok();
+            let prev_num = chat
+                .last_message_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok());
+            // Out-of-order catch-up events must not overwrite a newer preview or inflate unread counts.
+            if let (Some(new_id), Some(prev_id)) = (new_num, prev_num) {
+                if new_id < prev_id {
+                    continue;
+                }
+            }
+            let same = chat.last_message_id.as_deref() == Some(message.id.as_str());
             if !preview.is_empty() {
                 chat.preview = preview.clone();
             }
             if !message.time.is_empty() {
                 chat.time = message.time.clone();
             }
-            let same = chat.last_message_id.as_deref() == Some(message.id.as_str());
             if !message.id.is_empty() {
                 chat.last_message_id = Some(message.id.clone());
             }
-            if !same && !message.outgoing {
+            let already_read = match (
+                new_num,
+                chat.last_read_inbox_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                (Some(new_id), Some(read_id)) => new_id <= read_id,
+                _ => false,
+            };
+            if !same && !message.outgoing && !already_read {
                 chat.unread = chat.unread.saturating_add(1);
             }
             updated_any = true;
@@ -1821,6 +1863,23 @@ mod tests {
         assert_eq!(m.chats[0].unread, 2);
         m.open_thread_id = Some(88);
         assert_eq!(m.initial_unread(), None);
+    }
+
+    #[test]
+    fn older_or_already_read_new_message_events_do_not_create_phantom_unreads() {
+        let mut m = Model::default();
+        m.take_chats(&json!([{"id":"12","unread":0,"lastMessageId":"20","lastReadInboxMessageId":"20"}]));
+        m.take_folder_chats(7, &json!([{"id":"12","unread":1,"lastMessageId":"20","lastReadInboxMessageId":"20"}]));
+        // Catch-up event older than lastReadInboxMessageId / lastMessageId must not increment unread.
+        m.on_message_new_chat_update("12", &json!({"id":"18","from":"peer","text":"old"}));
+        assert_eq!(m.chats[0].unread, 0);
+        assert_eq!(m.chats[0].last_message_id.as_deref(), Some("20"));
+        // update_chat_all clears folder copies as well as main list.
+        m.update_chat_all("12", |c| {
+            c.unread = 0;
+            c.is_marked_unread = false;
+        });
+        assert_eq!(m.folder_chats[&7][0].unread, 0);
     }
 
     #[test]

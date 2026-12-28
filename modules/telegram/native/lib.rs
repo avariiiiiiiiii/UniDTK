@@ -52,7 +52,6 @@ const READ_WAIT: Duration = Duration::from_secs(12);
 const LAZY_READ_WAIT: Duration = Duration::from_secs(25);
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(25);
 const SEND_WAIT: Duration = Duration::from_secs(15);
-const PICK_WAIT: Duration = Duration::from_secs(300);
 const OPTIMIZE_WAIT: Duration = Duration::from_secs(30);
 const TYPING_THROTTLE: Duration = Duration::from_secs(4);
 const PEER_ACTION_TTL: Duration = Duration::from_secs(6);
@@ -315,6 +314,7 @@ pub(crate) struct Telegram {
     pub(crate) cfg_proxy_host: TextEdit,
     pub(crate) cfg_proxy_port: TextEdit,
     pub(crate) chat_offset: Rc<Cell<(f32, f32)>>,
+    pub(crate) tabs_scroll: Rc<Cell<(f32, f32)>>,
     pub(crate) thread_offset: Rc<Cell<(f32, f32)>>,
     pub(crate) topics_offset: Rc<Cell<(f32, f32)>>,
     pub(crate) settings_offset: Rc<Cell<(f32, f32)>>,
@@ -669,6 +669,7 @@ impl Telegram {
             self.dismiss_panel_popups(act);
             self.transition_chat_list(Some(&key), act);
         }
+        act.tx.scroll_into_view_in("telegram-folder-tabs", key);
         {
             let mut m = self.model.borrow_mut();
             m.active_tab = tab;
@@ -1307,7 +1308,10 @@ impl Telegram {
             return;
         }
         act.call_within::<Telegram>("telegram_reveal_file", json!({ "path": path }), READ_WAIT, move |_t, res, act| {
-            if res.is_err() { act.toast("Не удалось показать файл в проводнике"); }
+            match res.ok().and_then(|v| v.as_str().map(str::to_string)).filter(|p| !p.is_empty()) {
+                Some(canon) => act.send("open_explorer", json!({ "path": canon })),
+                None => act.toast("Не удалось показать файл в проводнике"),
+            }
         });
     }
 
@@ -1432,11 +1436,10 @@ impl Telegram {
             return;
         }
         m.mark_read_sent.insert(chat_id.to_string(), last_id);
-        if let Some(chat) = m.find_chat_mut(chat_id) {
+        m.update_chat_all(chat_id, |chat| {
             chat.unread = 0;
             chat.is_marked_unread = false;
-            m.revision += 1;
-        }
+        });
         drop(m);
         act.send("telegram_mark_read", json!({ "chatId": chat_id }));
     }
@@ -1859,7 +1862,7 @@ impl Telegram {
         let view_request = self.view_request;
         self.picking_file = true;
         act.redraw();
-        act.call_within::<Telegram>("telegram_pick_file", json!({}), PICK_WAIT, move |t, res, act| {
+        act.pick_file::<Telegram>("Выбрать файл для Telegram", false, move |t, res, act| {
             t.picking_file = false;
             if t.view_request != view_request || !t.edit_state.accepts_picker(picker_epoch)
                 || t.sending || !target.is_current(&t.model.borrow()) || t.model.borrow().editing.is_some()
@@ -1871,13 +1874,12 @@ impl Telegram {
                 return;
             }
             match res {
-                Ok(val) => {
-                    if let Some(path) = val.as_str().filter(|s| !s.is_empty()) {
-                        t.model.borrow_mut().pending_attachment = Some(path.to_string());
-                        act.toast(format!("Выбран файл: {}", file_name_of(path)));
-                        act.tx.focus("telegram-composer", false);
-                    }
+                Ok(Some(path)) if !path.is_empty() => {
+                    t.model.borrow_mut().pending_attachment = Some(path.clone());
+                    act.toast(format!("Выбран файл: {}", file_name_of(&path)));
+                    act.tx.focus("telegram-composer", false);
                 }
+                Ok(_) => {}
                 Err(err) => t.model.borrow_mut().error = Some(format!("Выбор файла: {err}")),
             }
             act.redraw();
@@ -2809,10 +2811,11 @@ impl Widget for Telegram {
             }
             "telegram-chat-update" => {
                 if !snapshot {
-                    if self.panel_rendered.get() {
-                        self.chats_dirty = true;
-                    } else {
-                        self.chats_stale = true;
+                    // Refresh even while collapsed so the desktop avatar strip reflects read
+                    // receipts from other devices; `telegram_chats` never wakes a stopped worker.
+                    self.chats_dirty = true;
+                    if !self.panel_rendered.get() {
+                        self.chats_stale = false;
                     }
                 }
             }

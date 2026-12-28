@@ -245,3 +245,74 @@ fn remember_connected_is_a_noop_when_last_tag_matches() {
     // Different tag: attempts write_record and surfaces RejectWrites error.
     assert!(store.remember_connected(1, "sub1/beta".into()).is_err());
 }
+
+#[test]
+fn cached_legacy_xray_finalmask_server_upgrades_automatically_to_singbox() {
+    let dir = LegacyDir::new();
+    let db = Arc::new(InMemoryModuleDb::new());
+    let legacy_row = serde_json::json!([{
+        "tag": "Legacy Frag Node",
+        "protocol": "vless",
+        "uuid": "",
+        "host": "edge.example",
+        "port": 443,
+        "network": "raw",
+        "security": "reality",
+        "sni": "",
+        "fp": "",
+        "pbk": "",
+        "sid": "",
+        "flow": "",
+        "path": "/",
+        "serviceName": "",
+        "key": "sub1/Legacy Frag Node",
+        "group": "sub1",
+        "xray": {
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "edge.example",
+                        "port": 443,
+                        "users": [{
+                            "id": "11111111-2222-4333-8444-555555555555",
+                            "encryption": "none",
+                            "flow": "xtls-rprx-vision"
+                        }]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": "front.example",
+                        "fingerprint": "chrome",
+                        "publicKey": "fixtureKey",
+                        "shortId": "aabb"
+                    },
+                    "finalmask": {
+                        "tcp": [{
+                            "type": "fragment",
+                            "settings": { "packets": "tlshello", "length": "6-12", "delay": "8-25" }
+                        }]
+                    }
+                }
+            }]
+        }
+    }]);
+    db.kv_set("servers_cache/sub1", serde_json::to_vec(&legacy_row).unwrap().as_slice())
+        .unwrap();
+    let store = SettingsStore::new(db.clone(), dir.0.clone());
+    let upgraded = store.load_servers_cache("sub1");
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(upgraded[0].tag, "Legacy Frag Node");
+    assert_eq!(upgraded[0].key, "sub1/Legacy Frag Node");
+    assert_eq!(upgraded[0].group, "sub1");
+    assert_eq!(upgraded[0].uuid, "11111111-2222-4333-8444-555555555555");
+    assert!(upgraded[0].tls_fragment);
+    assert!(!upgraded[0].tls_record_fragment);
+    // Upgraded cache was persisted without the legacy `xray` blob.
+    let saved = String::from_utf8(db.kv_get("servers_cache/sub1").unwrap().unwrap()).unwrap();
+    assert!(!saved.contains("\"xray\""), "saved cache should no longer contain legacy xray blob");
+}

@@ -314,7 +314,7 @@ fn well(look: &Look, focus_key: &str, field: El) -> El {
         .border(1.0, look.elev.alpha(0.16)).border_layout()
         .fill(look.well.alpha(0.25))
         .items_center()
-        .on_press_tx(move |_: &mut crate::Host, tx: &mut rune::Tx| {
+        .on_press(move |_: &mut crate::Host, tx: &mut rune::Tx| {
             tx.focus(focus_key.clone(), false);
         })
         .child(field)
@@ -335,6 +335,7 @@ mod tests {
     #[test]
     fn a_long_subscription_url_leaves_the_remove_hitbox_inside_the_row() {
         let long = format!("https://example.invalid/{}", "a".repeat(600));
+        rune::ensure_headless_hooks();
         for width in [160.0, 320.0] {
             let mut rt = rune::Runtime::new((long.clone(), width), |(url, width): &(String, f32), _| {
                 col().size(*width, 60.0).child(setting_list_row(

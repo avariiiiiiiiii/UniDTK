@@ -7,12 +7,10 @@ publish = false
 description = "A native app's own memory and CPU, watched from inside: footprint, per-thread CPU (exited threads too), open files, a counting allocator, byte gauges for native buffers, warnings in the log, and a loopback JSON endpoint."
 
 [features]
-# Count `Gauge` bytes in builds without debug assertions too. Off by default, so a release
-# build's gauges compile to nothing.
 release-gauges = []
+alloc-sites = []
 
 [dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

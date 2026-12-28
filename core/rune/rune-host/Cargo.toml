@@ -1,0 +1,82 @@
+[package]
+name = "rune-host"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Desktop and shared host layer (App, window/overlay hosts, OS platform backends, GPU facade, frame pacing, input translation, and desktop accessibility adapters) for Rune."
+
+[features]
+default = ["a11y-tree", "accessibility", "desktop-shell", "layer-effects", "media", "partial-damage", "png", "retained-paint", "text-edit", "text-full", "text-selection", "virtual-list"]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+accessibility = ["a11y-tree", "rune-a11y?/windows", "rune-el/accessibility", "rune-runtime/accessibility"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core/alloc-sites", "rune-render-fx?/alloc-sites"]
+cpu-boot = []
+dbus = ["rune-el/dbus", "rune-runtime/dbus"]
+desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+frame-profile = ["dep:rune-json", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
+headless = ["rune-el/headless", "rune-runtime/headless"]
+hot = ["devtools", "rune-runtime/hot"]
+json = ["rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
+keys-overlay = ["tooling"]
+layer-effects = ["rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
+macos-background-cursor = ["desktop-shell"]
+macos-standard-menus = ["desktop-shell"]
+native-surface = ["dep:rune-media-surface", "rune-el/media", "rune-render-core/media", "rune-render-fx?/media", "rune-runtime/media"]
+media = ["native-surface", "dep:rune-media-av"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core/metal-backend", "rune-render-fx?/metal-backend"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
+partial-damage = ["rune-render-core/partial-damage"]
+png = ["text-full", "dep:rune-codecs", "rune-image/png", "rune-text/png", "rune-transfer/png"]
+retained-paint = ["rune-runtime/retained-paint"]
+svg-text = ["rune-image/svg-text"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop", "rune-render-fx?/test-gpu-noop"]
+test-hooks = ["a11y-tree", "dep:rune-codecs", "rune-el/test-helpers", "dep:rune-render-fx", "rune-render-core/test-hooks", "rune-render-fx/test-hooks", "rune-runtime/test-helpers", "rune-text/test-hooks"]
+text-compare = ["png", "json"]
+text-edit = ["text-selection", "rune-el/text-edit", "rune-runtime/text-edit"]
+text-full = ["rune-text/text-full", "rune-runtime/text-full"]
+text-selection = ["rune-runtime/text-selection"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+virtual-list = ["rune-runtime/virtual-list"]
+wasm-facade-bootstrap = []
+wayland-hdr10 = ["native-surface", "rune-gpu/effects-shaders"]
+web-surface = ["native-surface", "rune-media-surface?/web-surface"]
+web-video = ["media", "web-surface", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
+wgpu-metal-fallback = []
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
+x11 = ["rune-window/x11", "rune-transfer/x11"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+raw-window-handle = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-gpu = { workspace = true }
+rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
+rune-media-av = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
+rune-render-fx = { workspace = true, default-features = false, optional = true }
+rune-runtime = { workspace = true }
+rune-staging = { workspace = true }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+rune-transfer = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+rune-window = { workspace = true, features = ["windows"] }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

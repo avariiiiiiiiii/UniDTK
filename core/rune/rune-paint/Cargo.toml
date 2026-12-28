@@ -1,0 +1,22 @@
+[package]
+name = "rune-paint"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Resolved 128-byte device-pixel paint ABI, WGSL-derived shader constants, and pure packing/bounds helpers for Rune."
+
+[features]
+test-hooks = []
+
+[dependencies]
+bytemuck = { workspace = true }
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

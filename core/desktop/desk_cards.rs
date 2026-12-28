@@ -413,7 +413,8 @@ pub fn run(state: &mut Host, folder: String, action: FolderAction, tx: &mut Tx) 
     match action {
         FolderAction::AddFile | FolderAction::AddFolder => {
             let pick_folder = action == FolderAction::AddFolder;
-            menu::run_once(state, "desk-pick", "pick_shortcut_target", json!({ "folder": pick_folder }), move |state: &mut Host, draft, _tx: &mut Tx| {
+            let title = if pick_folder { "Добавить папку" } else { "Добавить файл в папку" };
+            crate::menu_folders::pick_shortcut(state, title, pick_folder, tx, move |state: &mut Host, draft, _tx: &mut Tx| {
                 if !draft.is_null() {
                     crate::menu_folders::add_items(state, &folder, vec![draft]);
                 }
@@ -432,7 +433,8 @@ pub fn run(state: &mut Host, folder: String, action: FolderAction, tx: &mut Tx) 
         FolderAction::Relink(item) => {
             let Some(record) = item_of(state, &folder, &item) else { return };
             let pick_folder = record["kind"] == "folder";
-            menu::run_once(state, "desk-relink", "pick_shortcut_target", json!({ "folder": pick_folder }), move |state: &mut Host, draft, _tx: &mut Tx| {
+            let title = if pick_folder { "Указать новую папку" } else { "Указать новый файл" };
+            crate::menu_folders::pick_shortcut(state, title, pick_folder, tx, move |state: &mut Host, draft, _tx: &mut Tx| {
                 if draft.is_null() {
                     return;
                 }
@@ -440,6 +442,7 @@ pub fn run(state: &mut Host, folder: String, action: FolderAction, tx: &mut Tx) 
                     it["target"] = draft["target"].clone();
                     it["args"] = json!(draft["args"].as_str().unwrap_or_default());
                     it["kind"] = draft["kind"].clone();
+                    it["icon"] = json!(draft["icon"].as_str().unwrap_or_default());
                 });
             });
         }
@@ -488,17 +491,29 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
         let name = item["name"].as_str().unwrap_or_default().to_string();
         let kind = item["kind"].as_str().unwrap_or("file").to_string();
         let target = item["target"].as_str().unwrap_or_default().to_string();
+        let icon_hint = item["icon"].as_str().unwrap_or_default();
         let missing = state.menu.missing.contains(&target);
         let folder_look = kind == "folder";
         // `.shortcut-folder`: amber, whatever the theme.
         let amber = |hex: &str, a: f32| rune::color::hex(hex).unwrap_or(Color::WHITE).alpha(a);
         let gold = amber("#ffd25a", 0.7);
-        let glyph = crate::shortcut_glyphs::icon_for(&name, &kind);
+        let resolved_icon = if theme.folder_icons_mono {
+            state.shortcut_icon_mono(&target, icon_hint, if folder_look { gold } else { ink.alpha(0.88) })
+        } else {
+            MenuHost::shortcut_icon(state, &target, icon_hint)
+        };
+        let icon_content = match resolved_icon {
+            Some(pixels) => el().size(24.0, 24.0).pixels(&pixels),
+            None => {
+                let glyph = crate::shortcut_glyphs::icon_for(&name, &kind);
+                svg(state, glyph, 22.0, if folder_look { gold } else { ink.alpha(0.6) })
+            }
+        };
         let icon = col().size(38.0, 38.0).radius(11.0).items_center().justify_center()
             .fill(if folder_look { amber("#ffc83c", 0.08) } else { theme.bg_elevated.alpha(0.05) })
             .border(1.0, if folder_look { amber("#ffc83c", 0.12) } else { theme.bg_elevated.alpha(0.06) })
             .opacity(if missing { 0.4 } else { 1.0 })
-            .child(svg(state, glyph, 22.0, if folder_look { gold } else { ink.alpha(0.6) }));
+            .child(icon_content);
         let renaming = state.rename.as_ref().filter(|r| r.folder == folder_id && r.item == item_id);
         let label = match renaming {
             // The box darkens the card with the scrim, so its text stays white, as it always drew.
@@ -603,7 +618,7 @@ pub fn folder_body(state: &Host, theme: &Theme, card: &Card, ink: Color, origin:
                     .child(el().size(20.0, 20.0).shape(crate::controls::glyph(&plus, ink.alpha(0.6), 2.0))),
             )
             .child(el().w(68.0).child(text(if card.items.is_empty() { "Добавить ярлык" } else { "Добавить" }).font(name_style(theme)).w(68.0).align(Align::Center).max_lines(2).color(ink.alpha(if light_open { 0.85 } else { 0.45 }))))
-            .on_press_tx(move |state: &mut Host, tx: &mut Tx| {
+            .on_press(move |state: &mut Host, tx: &mut Tx| {
                 finish_rename(state, true);
                 open_folder_menu(
                     state,
@@ -652,7 +667,7 @@ pub fn folder_menu(state: &Host, theme: &Theme, _canvas: (f32, f32)) -> Option<E
             row().key(format!("hit:folder-action:{index}")).w_full().min_h(32.0).px(12.0).py(6.0).radius(9.0).items_center()
                 .hover(theme.bg_elevated.alpha(0.12))
                 .child(text(action.label()).font(look.font(13.0, 400.0)).color(if danger { theme.status_error } else { look.fg }))
-                .on_press_tx(move |state: &mut Host, tx: &mut Tx| run(state, folder.clone(), action_run.clone(), tx)),
+                .on_press(move |state: &mut Host, tx: &mut Tx| run(state, folder.clone(), action_run.clone(), tx)),
         );
     }
     Some(crate::surface::clip_el("hit:folder-menu", frame, pose, list).label("Меню ярлыка"))
@@ -675,7 +690,7 @@ pub fn nested_zone(state: &Host, desk: &Desk, theme: &Theme, ink: Color, host: &
                 col().key(format!("hit:eject:{child}")).label(format!("Вынуть «{name}» на стол")).size(20.0, 20.0).radius(6.0).items_center().justify_center()
                     .hover(ink.alpha(0.1))
                     .child(el().size(12.0, 12.0).shape(crate::controls::glyph(&arrow, ink.alpha(0.6), 2.4)))
-                    .on_press_tx(move |state: &mut Host, tx: &mut Tx| state.apply(vec![json!({ "op": "eject", "id": eject_id })], tx)),
+                    .on_press(move |state: &mut Host, tx: &mut Tx| state.apply(vec![json!({ "op": "eject", "id": eject_id })], tx)),
             );
         // A press inside stays there: it does not fold the host.
         let mut item = col().w_full().pt(6.0).px(8.0).pb(8.0).radius((theme.radius_card - 4.0).max(0.0)).fill(theme.bg_elevated.alpha(0.04)).child(head)

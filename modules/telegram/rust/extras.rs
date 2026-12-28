@@ -237,54 +237,72 @@ pub(crate) fn open_tdlib_file(raw: &str) -> Result<(), String> {
     Err("open_tdlib_file is only supported on Windows".into())
 }
 
-#[cfg(windows)]
-pub(crate) fn reveal_tdlib_file(raw: &str) -> Result<(), String> {
+pub(crate) fn reveal_tdlib_file(raw: &str) -> Result<String, String> {
     let path = validate_tdlib_file(raw)?;
-    let mut arg = std::ffi::OsString::from("/select,");
-    arg.push(path.as_os_str());
-    std::process::Command::new("explorer.exe")
-        .arg(arg)
-        .spawn()
-        .map_err(|e| format!("failed to launch explorer: {e}"))?;
-    Ok(())
+    Ok(path.to_string_lossy().into_owned())
 }
 
-#[cfg(not(windows))]
-pub(crate) fn reveal_tdlib_file(raw: &str) -> Result<(), String> {
-    let _ = validate_tdlib_file(raw)?;
-    Err("reveal_tdlib_file is only supported on Windows".into())
-}
-
-/// Runs the native Windows file picker (`OFN_NOCHANGEDIR`) on the caller's background RPC thread.
+/// Runs the native Windows `IFileOpenDialog` fallback on a dedicated STA thread when
+/// the in-shell Explorer picker is unavailable (e.g. `explorer` module disabled).
 #[cfg(windows)]
 pub(crate) fn pick_local_file() -> Result<Option<String>, String> {
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("telegram-file-dialog".into())
+        .spawn(move || {
+            let result = unsafe { pick_local_file_sta() };
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("spawn file dialog thread: {e}"))?;
+    rx.recv()
+        .map_err(|_| "file dialog thread ended unexpectedly".to_string())?
+}
+
+#[cfg(windows)]
+unsafe fn pick_local_file_sta() -> Result<Option<String>, String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
     };
 
-    let filter: Vec<u16> = "Все файлы\0*.*\0Изображения\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0Видео\0*.mp4;*.mkv;*.mov;*.webm\0Аудио\0*.mp3;*.m4a;*.ogg;*.flac;*.wav\0Документы\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt;*.zip;*.7z;*.rar\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Отправить файл в Telegram\0".encode_utf16().collect();
-    let mut file_buf = vec![0u16; 4096];
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
-        nMaxFile: file_buf.len() as u32,
-        lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    // SAFETY: `ofn` points solely to stack/Vec buffers pinned for the duration of the modal call.
-    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-    if !ok {
-        return Ok(None);
+    let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let com_owned = hr.is_ok();
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
-    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
-    let chosen = String::from_utf16_lossy(&file_buf[..end]).trim().to_string();
+    let _guard = ComGuard(com_owned);
+
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("CoCreateInstance(FileOpenDialog): {e}"))?;
+    let mut opts = dialog.GetOptions().unwrap_or_default();
+    opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+    let _ = dialog.SetOptions(opts);
+    let _ = dialog.SetTitle(w!("Отправить файл в Telegram"));
+
+    match dialog.Show(HWND::default()) {
+        Ok(()) => {}
+        Err(err) if err.code().0 as u32 == 0x8007_04C7 => return Ok(None),
+        Err(err) => return Err(format!("IFileOpenDialog::Show: {err}")),
+    }
+    let item = dialog
+        .GetResult()
+        .map_err(|e| format!("IFileOpenDialog::GetResult: {e}"))?;
+    let pwstr = item
+        .GetDisplayName(SIGDN_FILESYSPATH)
+        .map_err(|e| format!("GetDisplayName: {e}"))?;
+    let chosen = pwstr.to_string().unwrap_or_default().trim().to_string();
+    CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
     if chosen.is_empty() {
         Ok(None)
     } else {

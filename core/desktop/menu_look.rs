@@ -288,7 +288,7 @@ pub fn start_rename<S: MenuHost>(state: &mut S, id: &str, tx: &mut Tx) {
     let Some(preset) = all.iter().find(|p| p["id"] == id && p["isBuiltin"] != true) else { return };
     let current = preset["name"].as_str().unwrap_or_default().to_string();
     menu::close_theme_menu(state, tx);
-    state.menu().theme_rename = Some((id.to_string(), TextEdit::new(current).max_chars(32)));
+    state.menu().theme_rename = Some((id.to_string(), TextEdit::new(current).with_input_budget(rune::InputBudget::chars(32).user_input_only())));
     tx.focus(format!("hit:theme-rename:{id}"), false);
 }
 
@@ -535,7 +535,7 @@ pub fn context_menu<S: MenuHost>(state: &S, theme: &Theme, _canvas: (f32, f32)) 
             .items_center()
             .child(text("Сбросить к исходным").font(look.font(13.0, 400.0)).color(look.fg).single_line());
         if modified {
-            item = item.hover(hover).on_press_tx(move |state: &mut S, tx: &mut Tx| {
+            item = item.hover(hover).on_press(move |state: &mut S, tx: &mut Tx| {
                 menu::close_theme_menu(state, tx);
                 reset_builtin(state, &id, tx);
             });
@@ -558,7 +558,7 @@ pub fn context_menu<S: MenuHost>(state: &S, theme: &Theme, _canvas: (f32, f32)) 
                     .items_center()
                     .hover(hover)
                     .child(text("Переименовать").font(look.font(13.0, 400.0)).color(look.fg).single_line())
-                    .on_press_tx(move |state: &mut S, tx: &mut Tx| {
+                    .on_press(move |state: &mut S, tx: &mut Tx| {
                         start_rename(state, &rename_id, tx);
                         tx.scroll_into_view(format!("hit:preset:{rename_id}"));
                     }),
@@ -574,7 +574,7 @@ pub fn context_menu<S: MenuHost>(state: &S, theme: &Theme, _canvas: (f32, f32)) 
                     .items_center()
                     .hover(hover)
                     .child(text("Удалить").font(look.font(13.0, 400.0)).color(look.status_error).single_line())
-                    .on_press_tx(move |state: &mut S, tx: &mut Tx| {
+                    .on_press(move |state: &mut S, tx: &mut Tx| {
                         delete_custom(state, &delete_id, tx);
                     }),
             );
@@ -632,7 +632,7 @@ pub fn variant_dropdown_menu<S: MenuHost>(state: &S, theme: &Theme, _canvas: (f3
         if selected {
             item = item.child(el().size(13.0, 13.0).shape(controls::glyph(&check_glyph, look.accent_ink, 2.2)));
         }
-        rows = rows.child(item.on_press_tx(move |state: &mut S, tx: &mut Tx| {
+        rows = rows.child(item.on_press(move |state: &mut S, tx: &mut Tx| {
             menu::close_variant_menu(state, tx);
             state.apply(vec![json!({ "op": "widget_variant", "theme": theme_id, "id": module_id, "variant": val })], tx);
         }));
@@ -814,7 +814,7 @@ fn theme_card<S: MenuHost>(state: &S, look: &Look, preset: &Value, active: &Valu
     }
 
     let press_id = id.clone();
-    card = card.on_press_tx(move |state: &mut S, tx: &mut Tx| {
+    card = card.on_press(move |state: &mut S, tx: &mut Tx| {
         menu::close_theme_menu(state, tx);
         menu::close_variant_menu(state, tx);
         if state.menu_ref().theme_rename.as_ref().is_some_and(|(rid, _)| rid != &press_id) {
@@ -831,7 +831,7 @@ fn theme_card<S: MenuHost>(state: &S, look: &Look, preset: &Value, active: &Valu
 
     if !is_builtin {
         let dbl_id = id.clone();
-        card = card.on_double_press_tx(move |state: &mut S, tx: &mut Tx| {
+        card = card.on_double_press(move |state: &mut S, tx: &mut Tx| {
             start_rename(state, &dbl_id, tx);
         });
     }
@@ -871,7 +871,7 @@ fn add_theme_card<S: MenuHost>(look: &Look) -> El {
         .border_layout()
         .child(el().size(22.0, 22.0).shape(controls::glyph(&plus, look.fg.alpha(0.8), 2.0)))
         .child(text("Новая").font(look.font(12.0, 500.0)).color(look.fg.alpha(0.78)).single_line())
-        .on_press_tx(|state: &mut S, tx: &mut Tx| create_blank_custom(state, tx))
+        .on_press(|state: &mut S, tx: &mut Tx| create_blank_custom(state, tx))
 }
 
 /// A colour well (`.menu-color`): 26 px, radius 8, adaptive border so light colours never vanish.
@@ -884,7 +884,7 @@ fn color_well<S: MenuHost>(look: &Look, key: String, colour: Color, label: &str,
                 .box_shadow(Shadow { spread: 1.0, color: look.scrim.alpha(0.18), inset: true, ..Default::default() }),
         )
         .child(text(label.to_string()).font(look.font(12.5, 400.0)).color(look.fg.alpha(0.88)).single_line().truncate())
-        .on_press_tx(move |state: &mut S, tx: &mut Tx| {
+        .on_press(move |state: &mut S, tx: &mut Tx| {
             menu::close_theme_menu(state, tx);
             menu::close_variant_menu(state, tx);
             let pick = pick.clone();
@@ -979,7 +979,7 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
                 .fill(look.elev.alpha(0.06))
                 .hover_fill(look.elev.alpha(0.14))
                 .child(el().size(13.0, 13.0).shape(controls::glyph(lines, look.fg.alpha(0.8), 2.0)))
-                .on_press_tx(move |state: &mut S, tx: &mut Tx| {
+                .on_press(move |state: &mut S, tx: &mut Tx| {
                     let (cur, max) = state.menu_ref().strip_scroll.get();
                     if max > 0.5 {
                         let next = (cur + dir * step).clamp(0.0, max);
@@ -1046,6 +1046,7 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
 
     // 3. Quick colour controls: card coloring mode + 4 core colours (Single) or Accent + Palette shuffle.
     inner = inner.child(controls::section_heading(look, "Цвета", true));
+    let folder_icons = active["folderIcons"].as_str().unwrap_or("color").to_string();
     inner = inner
         .child(controls::field_heading(look, "Окраска карточек"))
         .child(controls::pills(
@@ -1054,6 +1055,14 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
             &[("single", "Единый цвет"), ("palette", "Палитра")],
             &color_mode,
             |state: &mut S, value: &str, tx: &mut Tx| set_field(state, "cardColorMode", json!(value), tx),
+        ))
+        .child(controls::field_heading(look, "Иконки в папках"))
+        .child(controls::pills(
+            look,
+            "hit:choice:folderIcons",
+            &[("color", "Цветные"), ("mono", "Монохром")],
+            &folder_icons,
+            |state: &mut S, value: &str, tx: &mut Tx| set_field(state, "folderIcons", json!(value), tx),
         ));
 
     if palette_mode {
@@ -1086,7 +1095,7 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
                     .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: look.surface, inset: false })
                     .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 4.0, color: look.accent_ink, inset: false });
             }
-            accents = accents.child(swatch.on_press_tx(move |state: &mut S, tx: &mut Tx| set_field(state, "accent", json!(hex), tx)));
+            accents = accents.child(swatch.on_press(move |state: &mut S, tx: &mut Tx| set_field(state, "accent", json!(hex), tx)));
         }
         inner = inner.child(accents).child(
             row().gap(8.0).py(8.0).child(controls::button(look, "hit:shuffle".into(), "Перемешать цвета", ButtonKind::Normal, |state: &mut S, tx: &mut Tx| {
@@ -1153,7 +1162,7 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
                         el().key(format!("hit:tint:{target}:{slot}")).size(24.0, 24.0).radius(12.0)
                             .fill(hex_color(&active["palette"][slot]))
                             .border(2.0, if current == slot { look.fg } else { Color::TRANSPARENT })
-                            .on_press_tx(move |state: &mut S, tx: &mut Tx| {
+                            .on_press(move |state: &mut S, tx: &mut Tx| {
                                 let mut theme = state.theme_record();
                                 theme["tintMap"][target.as_str()] = json!(slot);
                                 commit(state, &theme, tx);
@@ -1291,7 +1300,7 @@ mod tests {
         fn draws(&self, _id: &str) -> bool { true }
         fn settings_factory(&self, _id: &str) -> Option<crate::settings::Factory> { None }
         fn grain(&self) -> (&rune::Pixels, (f32, f32)) { (&self.grain, (0.0, 0.0)) }
-        fn shortcut_icon(&self, _target: &str) -> Option<rune::Pixels> { None }
+        fn shortcut_icon(&self, _target: &str, _icon: &str) -> Option<rune::Pixels> { None }
         fn pick_color(&mut self, _initial: [u8; 3], _then: Box<dyn FnOnce(&mut Self, [u8; 3], &mut Tx) + Send>) {}
         fn canvas(&self) -> (f32, f32) { (1280.0, 720.0) }
         fn desk_size(&self) -> (f32, f32) { (1224.0, 664.0) }
@@ -1402,6 +1411,7 @@ mod tests {
         host.menu.open = true;
         host.menu.variant_menu = Some(VariantMenu { module_id: "clock".into(), theme_id: "nothing-dark".into(), morph });
 
+        rune::ensure_headless_hooks();
         let mut rt = rune::Runtime::new(
             host,
             |state: &FakeHost, _| {

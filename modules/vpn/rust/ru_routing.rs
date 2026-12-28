@@ -45,23 +45,12 @@ pub(crate) const RU_EXTRA_DOMAINS: &[&str] = &[
     "tbank.com",
 ];
 
-/// Domestic TCP DNS resolvers for Russian domains (fast direct resolution and
+/// Domestic TCP DNS resolver for Russian domains (fast direct resolution and
 /// Russian GeoDNS answers; never used as fallback for foreign domains).
 pub(crate) const RU_DNS_PRIMARY: &str = "77.88.8.8";
-pub(crate) const RU_DNS_SECONDARY: &str = "77.88.8.1";
 
-/// Foreign TCP DNS resolvers reached exclusively through the proxy outbound.
+/// Foreign TCP DNS resolver reached exclusively through the proxy outbound.
 pub(crate) const PROXY_DNS_PRIMARY: &str = "8.8.8.8";
-pub(crate) const PROXY_DNS_SECONDARY: &str = "1.1.1.1";
-
-/// Xray `domain:` matchers (`domain:ru`, `domain:vk.com`, ...).
-pub(crate) fn xray_domains() -> Vec<String> {
-    RU_TLDS
-        .iter()
-        .chain(RU_EXTRA_DOMAINS.iter())
-        .map(|d| format!("domain:{d}"))
-        .collect()
-}
 
 /// sing-box `domain_suffix` matchers (`.ru`/`.xn--p1ai`/`.su` for TLDs, bare
 /// apex labels like `vk.com` for multi-label domains so both apex and
@@ -179,13 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_domain_lists_format_cleanly_for_both_engines() {
-        let xr = xray_domains();
-        assert!(xr.contains(&"domain:ru".to_string()));
-        assert!(xr.contains(&"domain:xn--p1ai".to_string()));
-        assert!(xr.contains(&"domain:vk.com".to_string()));
-        assert!(xr.contains(&"domain:flocktory.com".to_string()));
-
+    fn singbox_domain_list_formats_cleanly() {
         let sb = singbox_domain_suffixes();
         assert!(sb.contains(&".ru".to_string()));
         assert!(sb.contains(&".xn--p1ai".to_string()));

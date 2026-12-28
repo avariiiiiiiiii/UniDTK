@@ -37,7 +37,7 @@ const CHAT_UPDATE_MAX_HOLD: Duration = Duration::from_millis(450);
 const CHAT_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Cap in-memory history per chat (oldest→newest Vec; drop from the front).
-const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
+const MAX_CACHED_MESSAGES_PER_CHAT: usize = 100;
 
 /// Treat in-flight `downloadFile` entries older than this as stale so a lost
 /// `updateFile` (TDLib error, client restart, etc.) cannot block retries forever.
@@ -1310,6 +1310,13 @@ impl TelegramInner {
             unidtk_api::log(format!("telegram: closeChat({open}) failed: {error}"));
         }
         self.open_chat_id = None;
+        // Drop closed chat history from RAM; TDLib's SQLite message DB serves it back quickly if reopened.
+        let thread_prefix = format!("{open}::");
+        self.messages
+            .retain(|key, _| key != &open && !key.starts_with(&thread_prefix));
+        if self.messages.capacity() > 16 && self.messages.len() <= 4 {
+            self.messages.shrink_to_fit();
+        }
     }
 
     /// Mark inbox messages as read and push the receipt to Telegram servers.
@@ -1655,6 +1662,7 @@ impl TelegramInner {
                     {
                         chat.is_marked_unread = marked;
                     }
+                    self.chats_cache_dirty = true;
                     self.pending_chat_emit = true;
                 }
             }
@@ -2397,6 +2405,7 @@ impl TelegramInner {
                     "use_chat_info_database": true,
                     "use_message_database": true,
                     "use_secret_chats": false,
+                    "enable_storage_optimizer": true,
                     "system_language_code": "en",
                     "device_model": "Windows",
                     "system_version": "Windows",
@@ -2502,17 +2511,24 @@ impl TelegramInner {
                 self.supergroup_chats.insert(group_id, parsed.id.clone());
                 apply_group_metadata(&mut parsed, self.group_forums.get(&group_id).copied(), self.group_links.get(&group_id).copied());
             }
-            if parsed.photo_file_id.is_some() && parsed.photo_path.is_none() {
+            let archive_only = chat
+                .get("positions")
+                .and_then(Value::as_array)
+                .map(|positions| {
+                    positions.iter().any(is_archive_position)
+                        && !positions.iter().any(is_main_position)
+                })
+                .unwrap_or(false);
+            if !archive_only
+                && parsed.photo_file_id.is_some()
+                && parsed.photo_path.is_none()
+                && self.downloading_files.len() < 12
+            {
                 let fid = parsed.photo_file_id.unwrap();
-                // Fire-and-forget; skip if this file_id is already downloading
-                // (e.g. frontend also requested it). Completion via updateFile.
-                // Stale entries (>30s) are ignored so a lost updateFile cannot
-                // permanently block retries.
+                // Cap eager avatar downloads so opening a large account does not
+                // burst hundreds of CDN requests into TDLib memory; off-screen rows
+                // load lazily on scroll via `telegram_download_avatar`.
                 if !self.download_in_flight(fid) {
-                    unidtk_api::log(format!(
-                        "telegram avatar: chat={} file={} queue from updateNewChat",
-                        parsed.id, fid
-                    ));
                     match self.send(json!({
                             "@type": "downloadFile",
                             "file_id": fid,
@@ -2538,14 +2554,6 @@ impl TelegramInner {
             if let Some(positions) = chat.get("positions").and_then(Value::as_array) {
                 self.record_folder_positions(&chat_id, positions);
             }
-            let archive_only = chat
-                .get("positions")
-                .and_then(Value::as_array)
-                .map(|positions| {
-                    positions.iter().any(is_archive_position)
-                        && !positions.iter().any(is_main_position)
-                })
-                .unwrap_or(false);
             if archive_only {
                 if let Some(order) = chat
                     .get("positions")
@@ -3613,12 +3621,11 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             return sorted_chats(g.chats.values().cloned().collect());
         }
     }
-    // TDLib only loads a batch per loadChats call and requires the
-    // client to keep calling until it returns 404 Not Found, otherwise
-    // the local main-list cache stays incomplete.
-    // Cap total wait so a slow/stuck TDLib cannot block the UI for ~100s.
+    // Cap main chat loading to 400 recent chats (2x the 200-chat UI window) so
+    // accounts with thousands of historical chats do not bloat TDLib's SQLite
+    // page cache and C++ heap; folder tabs and search load additional chats on demand.
     const BATCH: i64 = 100;
-    const MAX_ROUNDS: usize = 50; // up to ~5000 chats per chats() call
+    const MAX_ROUNDS: usize = 4;
     let deadline = Instant::now() + CHATS_LOAD_DEADLINE;
     for _ in 0..MAX_ROUNDS {
         if Instant::now() >= deadline {
@@ -3633,7 +3640,11 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             json!({"@type": "loadChats", "chat_list": null, "limit": BATCH}),
             CHATS_LOAD_REQUEST_TIMEOUT,
         ) {
-            Ok(_) => {}
+            Ok(_) => {
+                if inner.lock().unwrap().chats.len() >= 300 {
+                    break;
+                }
+            }
             Err(error) if error.starts_with("404:") || error.contains("Not Found") => {
                 let mut g = inner.lock().unwrap();
                 g.chats_exhausted = true;
@@ -3661,13 +3672,16 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             }
         }
     }
+    if inner.lock().unwrap().chats.len() >= 300 {
+        inner.lock().unwrap().chats_exhausted = true;
+    }
     // Touch the main list so TDLib materializes positions. Do not prune
     // self.chats against the returned ids — getChats is still capped by its
     // limit, and retaining would drop already-loaded chats outside that
     // window. Archive / leave removals are handled in handle_chat_update.
     if let Err(error) = td_request(
         inner,
-        json!({"@type": "getChats", "chat_list": null, "limit": 1000}),
+        json!({"@type": "getChats", "chat_list": null, "limit": 400}),
         CHATS_LOAD_REQUEST_TIMEOUT,
     ) {
         unidtk_api::log(format!("telegram: getChats (main list) failed, the list may be incomplete: {error}"));
@@ -3717,7 +3731,7 @@ pub fn archive_chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     }
 
     const BATCH: i64 = 100;
-    const MAX_ROUNDS: usize = 50;
+    const MAX_ROUNDS: usize = 2;
     let deadline = Instant::now() + CHATS_LOAD_DEADLINE;
     for _ in 0..MAX_ROUNDS {
         if Instant::now() >= deadline {
@@ -3747,12 +3761,13 @@ pub fn archive_chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             }
         }
     }
+    inner.lock().unwrap().archive_chats_exhausted = true;
     if let Err(error) = td_request(
         inner,
         json!({
             "@type": "getChats",
             "chat_list": { "@type": "chatListArchive" },
-            "limit": 1000
+            "limit": 200
         }),
         Duration::from_secs(2),
     ) {
@@ -4027,12 +4042,78 @@ pub fn messages(runtime: &TelegramRuntime, chat_id: String) -> Result<Vec<Telegr
 }
 
 /// Fetch chat history for a chat or forum topic. Topics use TDLib's dedicated
+/// Collects history pages backward until `min_target` unique valid messages are gathered,
+/// TDLib returns an empty/non-advancing page, or `max_rounds` is hit.
+///
+/// TDLib's `getChatHistory` / `getForumTopicHistory` often returns only 1 cached message
+/// (e.g. `last_message` of an uncached group) on the first call and expects callers to
+/// advance `from_message_id` to the oldest received ID.
+fn collect_history_pages<F>(
+    initial: Vec<TelegramMessage>,
+    min_target: usize,
+    max_rounds: usize,
+    mut fetch: F,
+) -> (Vec<TelegramMessage>, Option<String>)
+where
+    F: FnMut(i64) -> Result<Vec<TelegramMessage>, String>,
+{
+    let mut collected: Vec<TelegramMessage> = initial
+        .into_iter()
+        .filter(|m| parse_chat_id(&m.id) > 0)
+        .collect();
+    collected.sort_by_key(|m| parse_chat_id(&m.id));
+    collected.dedup_by_key(|m| parse_chat_id(&m.id));
+    let mut last_error = None;
+    for _ in 0..max_rounds {
+        if collected.len() >= min_target {
+            break;
+        }
+        let cursor = collected
+            .first()
+            .map(|m| parse_chat_id(&m.id))
+            .unwrap_or(0);
+        match fetch(cursor) {
+            Ok(batch) => {
+                let valid: Vec<TelegramMessage> = batch
+                    .into_iter()
+                    .filter(|m| parse_chat_id(&m.id) > 0)
+                    .collect();
+                if valid.is_empty() {
+                    break;
+                }
+                let prev_len = collected.len();
+                let prev_oldest = collected.first().map(|m| parse_chat_id(&m.id));
+                collected = merge_messages(collected, valid);
+                collected.retain(|m| parse_chat_id(&m.id) > 0);
+                let new_oldest = collected.first().map(|m| parse_chat_id(&m.id));
+                let progressed = collected.len() > prev_len
+                    && match (prev_oldest, new_oldest) {
+                        (Some(prev), Some(now)) => now < prev,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                if !progressed {
+                    break;
+                }
+            }
+            Err(error) => {
+                last_error = Some(error);
+                break;
+            }
+        }
+    }
+    (collected, last_error)
+}
+
 /// getForumTopicHistory request; each thread is cached under its own key.
 pub fn messages_for_thread(
     runtime: &TelegramRuntime,
     chat_id: String,
     thread_id: Option<i64>,
 ) -> Result<Vec<TelegramMessage>, String> {
+    const INITIAL_TARGET_MESSAGES: usize = 30;
+    const MAX_REMOTE_ROUNDS: usize = 4;
+    let deadline = Instant::now() + Duration::from_secs(8);
     let inner = &runtime.inner;
     if !ensure_started(inner)?.authorized {
         return Err("Telegram is not authorized".into());
@@ -4040,30 +4121,33 @@ pub fn messages_for_thread(
     let thread_id = thread_id.filter(|id| *id != 0);
     let cache_key = cache_key_for(chat_id.as_str(), thread_id);
     if let Some(topic_id) = thread_id {
-        // Topic history has no local-only request. Do not retry the same
-        // remote RPC just because the bootstrap round-trip exceeds 700 ms.
         let epoch = inner.lock().unwrap().account_epoch;
-        let result = fetch_forum_history(inner, &chat_id, topic_id, 0, epoch);
+        let (collected, remote_error) =
+            collect_history_pages(Vec::new(), INITIAL_TARGET_MESSAGES, MAX_REMOTE_ROUNDS, |cursor| {
+                if Instant::now() >= deadline {
+                    return Ok(Vec::new());
+                }
+                fetch_forum_history(inner, &chat_id, topic_id, cursor, epoch)
+            });
         let mut g = inner.lock().unwrap();
         if g.account_epoch != epoch {
             return Err("Telegram account changed".into());
         }
-        return match result {
-            Ok(messages) => Ok(remember_forum_history(&mut g, &cache_key, messages)),
-            Err(error) => history_or_error(
-                g.messages.get(&cache_key).cloned().unwrap_or_default(), Some(error)
-            ),
-        };
+        if !collected.is_empty() {
+            return Ok(remember_forum_history(&mut g, &cache_key, collected));
+        }
+        return history_or_error(
+            g.messages.get(&cache_key).cloned().unwrap_or_default(),
+            remote_error,
+        );
     }
-    let local_request = history_request(&chat_id, thread_id, 0, 100, true);
-    let mut list: Option<Vec<TelegramMessage>> = None;
-    match td_request(inner, local_request.clone(), Duration::from_millis(700)) {
+    let local_request = history_request(&chat_id, None, 0, 100, true);
+    let mut local_messages = Vec::new();
+    match td_request(inner, local_request, Duration::from_millis(700)) {
         Ok(response) => {
             let mut g = inner.lock().unwrap();
             if let Some(parsed) = g.parse_messages(&response) {
-                if !parsed.is_empty() {
-                    list = Some(parsed);
-                }
+                local_messages = parsed;
             }
         }
         Err(error) => {
@@ -4072,42 +4156,22 @@ pub fn messages_for_thread(
             ));
         }
     }
-    let mut remote_error = None;
-    let need_remote = if thread_id.is_some() {
-        list.is_none()
-    } else {
-        list.as_ref().map_or(true, |l| l.len() < 25)
-    };
-    if need_remote {
-        let mut remote_request = local_request;
-        if thread_id.is_none() {
-            remote_request["only_local"] = json!(false);
-        }
-        match td_request(inner, remote_request, Duration::from_secs(5)) {
-            Ok(response) => {
-                let mut g = inner.lock().unwrap();
-                if let Some(parsed) = g.parse_messages(&response) {
-                    if !parsed.is_empty() {
-                        list = Some(parsed);
-                    }
-                } else {
-                    remote_error = Some("Unexpected Telegram history response".into());
-                }
+    let (collected, remote_error) =
+        collect_history_pages(local_messages, INITIAL_TARGET_MESSAGES, MAX_REMOTE_ROUNDS, |cursor| {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem < Duration::from_millis(400) {
+                return Ok(Vec::new());
             }
-            Err(error) => {
-                remote_error = Some(error);
-            }
-        }
-    }
-    // Return the first viewport immediately. The explicit older-history RPC
-    // can page back after the UI has a stable scroll anchor.
-    if let Some(ref mut current_list) = list {
-        current_list.retain(|m| !m.id.is_empty());
-    }
+            let req = history_request(&chat_id, None, cursor, 100, false);
+            let response = td_request(inner, req, rem.min(Duration::from_secs(5)))?;
+            let mut g = inner.lock().unwrap();
+            g.parse_messages(&response)
+                .ok_or_else(|| "Unexpected Telegram history response".to_string())
+        });
     let mut g = inner.lock().unwrap();
-    if let Some(list) = list {
+    if !collected.is_empty() {
         let existing = g.messages.remove(&cache_key).unwrap_or_default();
-        let mut merged = merge_messages(existing, list);
+        let mut merged = merge_messages(existing, collected);
         trim_messages_to_cap(&mut merged, MAX_CACHED_MESSAGES_PER_CHAT);
         g.messages.insert(cache_key.clone(), merged);
     }
@@ -4235,19 +4299,32 @@ pub fn composer_access(runtime: &TelegramRuntime, chat_id: String) -> Result<Tel
 }
 
 pub fn mark_read(runtime: &TelegramRuntime, chat_id: String) {
-    let mut inner = runtime.inner.lock().unwrap();
-    if !inner.authorized || inner.td.is_none() {
-        return;
+    let changed = {
+        let mut guard = runtime.inner.lock().unwrap();
+        let inner = &mut *guard;
+        if !inner.authorized || inner.td.is_none() {
+            return;
+        }
+        if let Some(chat) = inner
+            .chats
+            .get_mut(&chat_id)
+            .or_else(|| inner.archived_chats.get_mut(&chat_id))
+        {
+            chat.unread = 0;
+            chat.is_marked_unread = false;
+            inner.chats_cache_dirty = true;
+        }
+        let cached = inner
+            .messages
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        inner.mark_messages_read(&chat_id, &cached);
+        inner.chats_cache_dirty
+    };
+    if changed {
+        schedule_chat_update_emit(&runtime.inner);
     }
-    if let Some(chat) = inner.chats.get_mut(&chat_id) {
-        chat.unread = 0;
-    }
-    let cached = inner
-        .messages
-        .get(&chat_id)
-        .cloned()
-        .unwrap_or_default();
-    inner.mark_messages_read(&chat_id, &cached);
 }
 
 pub fn get_message(
@@ -4511,22 +4588,51 @@ pub fn older_messages_for_thread(
         }
     }
     let mut new_older = strictly_older_messages(older.unwrap_or_default(), before);
-    // Local cache boundary: no new messages — try remote once.
-    if new_older.is_empty() {
-        let mut remote_request = local_request;
-        if thread_id.is_none() {
-            remote_request["only_local"] = json!(false);
-        }
-        match td_request(inner, remote_request, Duration::from_secs(5)) {
-            Ok(value) => {
-                let mut g = inner.lock().unwrap();
-                if let Some(parsed) = g.parse_messages(&value) {
-                    new_older = strictly_older_messages(parsed, before);
-                } else {
-                    return Err("Unexpected Telegram history response".into());
+    // Local cache boundary or sparse batch: page remote up to 3 rounds to avoid
+    // stalling on TDLib's 1-message warm-up batches in uncached groups.
+    if new_older.len() < 20 {
+        let deadline = Instant::now() + Duration::from_secs(7);
+        let mut cursor = new_older
+            .first()
+            .map(|m| parse_chat_id(&m.id))
+            .unwrap_or(before);
+        for _ in 0..3 {
+            if new_older.len() >= 20 {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem < Duration::from_millis(400) {
+                break;
+            }
+            let remote_request = history_request(&chat_id, None, cursor, 100, false);
+            match td_request(inner, remote_request, rem.min(Duration::from_secs(5))) {
+                Ok(value) => {
+                    let parsed = {
+                        let mut g = inner.lock().unwrap();
+                        g.parse_messages(&value)
+                            .ok_or_else(|| "Unexpected Telegram history response".to_string())?
+                    };
+                    let batch = strictly_older_messages(parsed, cursor);
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let next_cursor = batch
+                        .first()
+                        .map(|m| parse_chat_id(&m.id))
+                        .unwrap_or(cursor);
+                    new_older = strictly_older_messages(merge_messages(new_older, batch), before);
+                    if next_cursor >= cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                Err(error) => {
+                    if new_older.is_empty() {
+                        return Err(error);
+                    }
+                    break;
                 }
             }
-            Err(error) => return Err(error),
         }
     }
     if !new_older.is_empty() {
@@ -5497,6 +5603,65 @@ pub fn chat_members(
     Ok(members)
 }
 
+fn attachment_kind_for_ext(ext: &str) -> &'static str {
+    // TDLib 1.8.67 rejects `.webp` on `inputMessagePhoto` ("Photo has unsupported
+    // extension. Use one of .jpg, .jpeg, .gif, .png, .tif or .bmp"), so WebP goes as a document.
+    match ext {
+        "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" => "photo",
+        "gif" => "animation",
+        _ => "document",
+    }
+}
+
+/// Builds the TDLib 1.8.67 `InputMessageContent` payload for a local attachment.
+/// TDLib 1.8.67 wraps `InputFile` inside concrete `inputPhoto` / `inputAnimation` / `inputDocument`
+/// objects; passing `inputFileLocal` directly triggers `400: InputFile is not specified`.
+fn build_attachment_content(path: &str, caption: &str) -> (Value, &'static str) {
+    let (plain, entities) = extras::parse_inline_markdown(caption);
+    let caption_obj = json!({
+        "@type": "formattedText",
+        "text": plain,
+        "entities": entities,
+    });
+    let file_local = json!({
+        "@type": "inputFileLocal",
+        "path": path,
+    });
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = attachment_kind_for_ext(&ext);
+    let content = match kind {
+        "photo" => json!({
+            "@type": "inputMessagePhoto",
+            "photo": {
+                "@type": "inputPhoto",
+                "photo": file_local,
+            },
+            "caption": caption_obj,
+        }),
+        "animation" => json!({
+            "@type": "inputMessageAnimation",
+            "animation": {
+                "@type": "inputAnimation",
+                "animation": file_local,
+            },
+            "caption": caption_obj,
+        }),
+        _ => json!({
+            "@type": "inputMessageDocument",
+            "document": {
+                "@type": "inputDocument",
+                "document": file_local,
+            },
+            "caption": caption_obj,
+        }),
+    };
+    (content, kind)
+}
+
 pub fn send_attachment(
     runtime: &TelegramRuntime,
     request: TelegramSendAttachmentRequest,
@@ -5517,37 +5682,7 @@ pub fn send_attachment(
     }
 
     let caption = request.caption.unwrap_or_default();
-    let caption_obj = json!({
-        "@type": "formattedText",
-        "text": caption,
-        "entities": []
-    });
-    let file_local = json!({
-        "@type": "inputFileLocal",
-        "path": path
-    });
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let input_message_content = match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" => json!({
-            "@type": "inputMessagePhoto",
-            "photo": file_local,
-            "caption": caption_obj
-        }),
-        "gif" => json!({
-            "@type": "inputMessageAnimation",
-            "animation": file_local,
-            "caption": caption_obj
-        }),
-        _ => json!({
-            "@type": "inputMessageDocument",
-            "document": file_local,
-            "caption": caption_obj
-        }),
-    };
+    let (input_message_content, kind) = build_attachment_content(path, &caption);
     let message_thread_id = request.message_thread_id.unwrap_or(0);
     let mut send_payload = json!({
         "@type": "sendMessage",
@@ -5564,11 +5699,16 @@ pub fn send_attachment(
     ) {
         send_payload["reply_to"] = reply;
     }
-    let response = td_request(
-        inner,
-        send_payload,
-        Duration::from_secs(5),
-    )?;
+    let response = match td_request(inner, send_payload, Duration::from_secs(15)) {
+        Ok(value) => value,
+        Err(error) => {
+            unidtk_api::log(format!(
+                "telegram: send_attachment({kind}) failed for {}: {error}",
+                request.chat_id
+            ));
+            return Err(error);
+        }
+    };
     // Same as send_message: prefer TDLib's message; fall back only if the
     // response is not a parseable message object.
     let mut g = inner.lock().unwrap();
@@ -5579,11 +5719,6 @@ pub fn send_attachment(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file");
-        let kind = match ext.as_str() {
-            "jpg" | "jpeg" | "png" | "webp" => "photo",
-            "gif" => "animation",
-            _ => "document",
-        };
         msg("me", &caption, "now", Some(file_name), Some(kind))
     };
     let thread_key = request.message_thread_id.filter(|id| *id != 0);
@@ -7702,6 +7837,71 @@ mod tests {
         let offline = Some("TDLib request timed out".to_string());
         assert_eq!(history_or_error(Vec::new(), offline).unwrap_err(), "TDLib request timed out");
         assert!(history_or_error(Vec::new(), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn collect_history_pages_keeps_paging_past_single_message_warmup() {
+        let mk = |id: i64| {
+            let mut m = msg("alice", "hi", "1700000000", None, None);
+            m.id = id.to_string();
+            m
+        };
+        let mut seen_cursors = Vec::new();
+        let (rows, err) = collect_history_pages(vec![mk(500)], 5, 4, |cursor| {
+            seen_cursors.push(cursor);
+            match cursor {
+                500 => Ok(vec![mk(400), mk(450)]),
+                400 => Ok(vec![mk(200), mk(300), mk(350)]),
+                _ => Ok(Vec::new()),
+            }
+        });
+        assert!(err.is_none());
+        assert_eq!(seen_cursors, vec![500, 400]);
+        assert_eq!(
+            rows.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["200", "300", "350", "400", "450", "500"]
+        );
+
+        // Non-advancing page stops cleanly without looping forever.
+        let mut rounds = 0usize;
+        let (rows2, _) = collect_history_pages(vec![mk(10)], 30, 4, |cursor| {
+            rounds += 1;
+            assert_eq!(cursor, 10);
+            Ok(vec![mk(10)])
+        });
+        assert_eq!(rounds, 1);
+        assert_eq!(rows2.len(), 1);
+    }
+
+    #[test]
+    fn build_attachment_content_uses_tdlib_1867_nested_wrappers_and_webp_as_document() {
+        let (doc, doc_kind) = build_attachment_content(r"C:\tmp\setup.exe", "Build **v2**");
+        assert_eq!(doc_kind, "document");
+        assert_eq!(doc["@type"], "inputMessageDocument");
+        assert_eq!(doc["document"]["@type"], "inputDocument");
+        assert_eq!(doc["document"]["document"]["@type"], "inputFileLocal");
+        assert_eq!(doc["document"]["document"]["path"], r"C:\tmp\setup.exe");
+        assert_eq!(doc["caption"]["text"], "Build v2");
+        assert_eq!(doc["caption"]["entities"][0]["type"]["@type"], "textEntityTypeBold");
+
+        let (webp, webp_kind) = build_attachment_content(r"C:\tmp\sticker.WEBP", "");
+        assert_eq!(webp_kind, "document");
+        assert_eq!(webp["@type"], "inputMessageDocument");
+        assert_eq!(webp["document"]["@type"], "inputDocument");
+        assert_eq!(webp["document"]["document"]["@type"], "inputFileLocal");
+
+        let (photo, photo_kind) = build_attachment_content(r"C:\tmp\shot.PNG", "look");
+        assert_eq!(photo_kind, "photo");
+        assert_eq!(photo["@type"], "inputMessagePhoto");
+        assert_eq!(photo["photo"]["@type"], "inputPhoto");
+        assert_eq!(photo["photo"]["photo"]["@type"], "inputFileLocal");
+        assert_eq!(photo["photo"]["photo"]["path"], r"C:\tmp\shot.PNG");
+
+        let (anim, anim_kind) = build_attachment_content(r"C:\tmp\cat.gif", "");
+        assert_eq!(anim_kind, "animation");
+        assert_eq!(anim["@type"], "inputMessageAnimation");
+        assert_eq!(anim["animation"]["@type"], "inputAnimation");
+        assert_eq!(anim["animation"]["animation"]["@type"], "inputFileLocal");
     }
 
     #[test]

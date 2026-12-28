@@ -1,0 +1,48 @@
+[package]
+name = "rune-el"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Element trees (El), transactions (Tx), view contexts (Cx), memoization, and pure POD specs for Rune with zero GPU, rendering, media, or windowing dependencies."
+
+[features]
+default = ["a11y-tree", "accessibility", "desktop-shell", "media", "text-edit"]
+a11y-tree = ["dep:rune-a11y"]
+accessibility = ["a11y-tree"]
+dbus = []
+desktop-shell = []
+devtools = ["headless"]
+frame-profile = []
+headless = ["static-html-snapshot"]
+json = ["rune-core/json", "rune-edit?/json", "rune-image/json", "rune-vector/json"]
+media = []
+native-file-dialog = ["desktop-shell"]
+spellcheck = []
+static-html-snapshot = []
+test-helpers = ["test-support"]
+test-support = []
+text-edit = ["dep:rune-edit"]
+tooling = ["devtools", "headless"]
+
+[dependencies]
+procwatch = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-edit = { workspace = true, optional = true }
+rune-image = { workspace = true }
+rune-layout = { workspace = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-shape = { workspace = true }
+rune-text-types = { workspace = true }
+rune-transfer = { workspace = true }
+rune-vector = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

@@ -32,7 +32,7 @@ Selection rules, as coded in `doctor_cmd`:
 `-env` iterates the modules of the registry and, for each declared dependency, checks its presence:
 
 - `DynamicLibrary` (for example `tdjson.dll`, `onnxruntime.dll`), resolved with `paths::resolve_binary`, together with its companion files.
-- `Executable` (for example `unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, and `vpn-helper.exe`).
+- `Executable` (for example `unidtk-vpn-core.exe` and `vpn-helper.exe`).
 - `ModelAsset` (the model graph and its external weights, under `opt/models`).
 - `WindowsTask` (the task must be registered in Task Scheduler).
 

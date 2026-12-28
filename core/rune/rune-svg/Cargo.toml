@@ -1,0 +1,24 @@
+[package]
+name = "rune-svg"
+version = "0.0.1"
+edition.workspace = true
+license = "MIT AND BSD-3-Clause"
+description = "Pure-Rust SVG parser, iterative compiler, software rasterizer, Skia-matched path stroker, and analytic AA scan converter for Rune."
+
+[features]
+default = []
+svg = ["dep:rune-deflate"]
+text = ["svg", "dep:rune-font"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-font = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

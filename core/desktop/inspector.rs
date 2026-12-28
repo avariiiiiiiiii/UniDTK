@@ -533,7 +533,9 @@ impl Inspector {
         let snapshot = self.snapshot.lock().map_err(|e| e.to_string())?.clone();
         let window = self.window.lock().map_err(|e| e.to_string())?.clone();
         let stats = window.as_ref().map(|w| w.surface_stats());
-        let gpu = window.as_ref().and_then(|w| w.gpu_memory()).map(|report| gpu_report(&report));
+        let gpu = window
+            .as_ref()
+            .and_then(|w| gpu_report(w.residency_sample(), w.gpu_resource_usage()));
         let (cpu_ms, working_set, private) = crate::desktop_host::process_usage();
         let (handles, gdi_objects, user_objects) = crate::desktop_host::process_handles();
         Ok(json!({
@@ -575,30 +577,79 @@ pub(crate) fn describe(rt: &rune::Runtime<crate::Host>) -> Vec<Value> {
     })).collect()
 }
 
-/// What the host's GPU device holds, in MB: `wgpu`'s counters of every texture and buffer,
-/// Rune's layer targets (in use and cached, and the spare ones kept for reuse), and the
-/// allocator's report by label where the backend suballocates. On a GPU that shares system
-/// memory these are most of the host's private bytes.
-fn gpu_report(memory: &rune::GpuMemory) -> Value {
-    let mb = |bytes: f64| (bytes / 1048576.0 * 10.0).round() / 10.0;
-    let hal = &memory.counters.hal;
-    let mut by_label: Vec<(String, u64, u64)> = Vec::new();
-    for allocation in memory.report.iter().flat_map(|r| &r.allocations) {
-        match by_label.iter_mut().find(|(name, ..)| *name == allocation.name) {
-            Some(entry) => { entry.1 += allocation.size; entry.2 += 1; }
-            None => by_label.push((allocation.name.clone(), allocation.size, 1)),
+/// What the host's GPU renderer holds, in MB, using Rune's native residency ledger
+/// (`WindowHandle::residency_sample` + `WindowHandle::gpu_resource_usage`).
+fn gpu_report(
+    sample: Option<rune::render::residency::ResidencySample>,
+    usage: Option<rune::render::GpuResourceUsage>,
+) -> Option<Value> {
+    if sample.is_none() && usage.is_none() {
+        return None;
+    }
+    let mb = |bytes: u64| (bytes as f64 / 1048576.0 * 10.0).round() / 10.0;
+    let mut out = serde_json::Map::new();
+    if let Some(usage) = usage {
+        let tex = usage.texture_totals();
+        let buf = usage.buffer_totals();
+        out.insert("textures".into(), json!(tex.count));
+        out.insert("texture_mb".into(), json!(mb(tex.bytes)));
+        out.insert("buffers".into(), json!(buf.count));
+        out.insert("buffer_mb".into(), json!(mb(buf.bytes)));
+        let live = usage.kind(rune::render::GpuResourceKind::LayerTargetsLive);
+        let retained = usage.kind(rune::render::GpuResourceKind::LayerTargetsRetained);
+        let spare = usage.kind(rune::render::GpuResourceKind::LayerTargetsSpare);
+        out.insert("layers".into(), json!({
+            "targets": live.count + retained.count,
+            "mb": mb(live.bytes + retained.bytes),
+            "spare": spare.count,
+            "spare_mb": mb(spare.bytes),
+        }));
+        let mut by_kind: Vec<Value> = usage
+            .iter()
+            .filter(|(_, b)| b.bytes > 0 || b.count > 0)
+            .map(|(k, b)| json!({ "kind": k.as_str(), "mb": mb(b.bytes), "count": b.count }))
+            .collect();
+        by_kind.sort_by(|a, b| {
+            b["mb"].as_f64().partial_cmp(&a["mb"].as_f64()).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.insert("by_kind".into(), json!(by_kind));
+    }
+    if let Some(sample) = sample {
+        let res = sample.residency();
+        let mut owners = serde_json::Map::new();
+        for owner in rune::render::ResourceOwner::ALL {
+            let o = res.owner(owner);
+            if o.allocated_bytes > 0 || o.allocations > 0 {
+                owners.insert(
+                    owner.as_str().into(),
+                    json!({
+                        "allocated_mb": mb(o.allocated_bytes),
+                        "used_mb": mb(o.used_bytes),
+                        "evictable_mb": mb(o.evictable_bytes),
+                        "allocations": o.allocations,
+                    }),
+                );
+            }
+        }
+        out.insert("owners".into(), Value::Object(owners));
+        if let Some(pools) = sample.layer_pools() {
+            let mut classes = serde_json::Map::new();
+            for (class, o) in pools.iter() {
+                if o.allocated_bytes > 0 || o.allocations > 0 {
+                    classes.insert(
+                        class.as_str().into(),
+                        json!({
+                            "allocated_mb": mb(o.allocated_bytes),
+                            "used_mb": mb(o.used_bytes),
+                            "allocations": o.allocations,
+                        }),
+                    );
+                }
+            }
+            out.insert("layer_pools".into(), Value::Object(classes));
         }
     }
-    by_label.sort_by(|a, b| b.1.cmp(&a.1));
-    json!({
-        "textures": hal.textures.read(), "texture_mb": mb(hal.texture_memory.read() as f64),
-        "buffers": hal.buffers.read(), "buffer_mb": mb(hal.buffer_memory.read() as f64),
-        "allocations": hal.memory_allocations.read(),
-        "render_pipelines": hal.render_pipelines.read(), "shader_modules": hal.shader_modules.read(),
-        "bind_groups": hal.bind_groups.read(), "texture_views": hal.texture_views.read(),
-        "layers": { "targets": memory.layers.targets, "mb": mb(memory.layers.bytes as f64), "spare": memory.layers.spare, "spare_mb": mb(memory.layers.spare_bytes as f64) },
-        "by_label": by_label.iter().take(16).map(|(name, bytes, count)| json!({"label": name, "mb": mb(*bytes as f64), "count": count})).collect::<Vec<_>>(),
-    })
+    Some(Value::Object(out))
 }
 
 fn pid_metadata_path(dir: &std::path::Path, pid: u32) -> PathBuf {

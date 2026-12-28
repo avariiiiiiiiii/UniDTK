@@ -40,19 +40,32 @@ fn readable_prefix(m: &Model, seen: &HashSet<String>, submitted: &HashSet<String
     let Some(chat) = m.open_chat.as_deref().and_then(|id| m.find_chat(id)) else {
         return vec![];
     };
-    let Some(last) = chat
+    if chat.unread == 0 {
+        return vec![];
+    }
+    let last = chat
         .last_read_inbox_id
         .as_deref()
         .and_then(|id| id.parse::<u64>().ok())
-    else {
-        return vec![];
-    };
+        .unwrap_or(0);
     let unread: Vec<_> = m
         .messages
         .iter()
         .filter(|msg| !msg.outgoing && msg.id.parse::<u64>().is_ok_and(|id| id > last))
         .collect();
-    if chat.unread == 0 || unread.len() < chat.unread as usize {
+    // If our loaded window already crosses `last` (or starts at the beginning of a never-read
+    // chat), there is no unloaded page of older unread messages — deleted/service items must
+    // not trap the counter forever.
+    let first_id = m
+        .messages
+        .first()
+        .and_then(|msg| msg.id.parse::<u64>().ok());
+    let no_missing_older_gap = if last > 0 {
+        first_id.is_some_and(|first| first <= last)
+    } else {
+        !m.has_more_older
+    };
+    if !no_missing_older_gap && unread.len() < chat.unread as usize {
         return vec![];
     }
     unread
@@ -62,6 +75,44 @@ fn readable_prefix(m: &Model, seen: &HashSet<String>, submitted: &HashSet<String
         .take(100)
         .map(|msg| msg.id.clone())
         .collect()
+}
+
+/// True when a chat displays an unread badge/marker even though every loaded message is
+/// already at or below `last_read_inbox_id` (or outgoing), e.g. deleted unread message or
+/// manual `is_marked_unread`.
+fn is_phantom_unread_open(m: &Model) -> Option<String> {
+    let chat_id = m.open_chat.as_deref()?;
+    let chat = m.find_chat(chat_id)?;
+    if chat.is_forum || m.loading_messages || m.detached_history || m.messages.is_empty() {
+        return None;
+    }
+    if chat.is_marked_unread && chat.unread == 0 {
+        return Some(chat_id.to_string());
+    }
+    if chat.unread == 0 {
+        return None;
+    }
+    let last = chat
+        .last_read_inbox_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())?;
+    let has_unread_incoming = m
+        .messages
+        .iter()
+        .any(|msg| !msg.outgoing && msg.id.parse::<u64>().is_ok_and(|id| id > last));
+    if has_unread_incoming {
+        return None;
+    }
+    let newest_loaded = m
+        .messages
+        .last()
+        .and_then(|msg| msg.id.parse::<u64>().ok())?;
+    let latest_chat = chat
+        .last_message_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or(newest_loaded);
+    (newest_loaded >= latest_chat).then(|| chat_id.to_string())
 }
 
 fn quote_from(
@@ -100,12 +151,25 @@ impl Telegram {
             && m.open_chat
                 .as_deref()
                 .and_then(|id| m.find_chat(id))
-                .is_some_and(|chat| {
-                    !chat.is_forum && chat.unread > 0 && chat.last_read_inbox_id.is_some()
-                })
+                .is_some_and(|chat| !chat.is_forum && (chat.unread > 0 || chat.is_marked_unread))
     }
 
     pub(super) fn flush_visible_reads(&mut self, now: Instant, act: &mut Act<'_>) {
+        let phantom_chat = {
+            let m = self.model.borrow();
+            if self.may_read(&m) {
+                is_phantom_unread_open(&m)
+            } else {
+                None
+            }
+        };
+        if let Some(chat_id) = phantom_chat {
+            if act.can_report_visibility() {
+                self.mark_read_if_needed(&chat_id, true, act);
+                act.redraw();
+                return;
+            }
+        }
         if self.reads.wake(now).is_none()
             && (self.interaction.reading || self.interaction.seen.is_empty())
         {
@@ -486,6 +550,31 @@ mod tests {
         );
         m.chats[0].unread = 4;
         assert!(readable_prefix(&m, &later, &HashSet::from(["10".into()])).is_empty());
+
+        // When history reaches across last_read_inbox_id (deleted/service items left unread > len),
+        // there is no unloaded gap so seen messages still mark read.
+        m.take_messages(&json!([{"id":"8","from":"p"},{"id":"9","from":"p"},{"id":"10","from":"p"},{"id":"12","from":"p"}]));
+        assert_eq!(
+            readable_prefix(&m, &later, &HashSet::from(["10".into()])),
+            ["12"]
+        );
+
+        // A never-read chat (lastReadInboxMessageId absent) with full short history also marks read.
+        let mut fresh = Model::default();
+        fresh.take_chats(&json!([{"id":"20","unread":1}]));
+        fresh.open_chat = Some("20".into());
+        fresh.take_messages(&json!([{"id":"5","from":"p"}]));
+        assert_eq!(
+            readable_prefix(&fresh, &HashSet::from(["5".into()]), &HashSet::new()),
+            ["5"]
+        );
+
+        // Phantom unread (unread > 0 with zero incoming messages above lastReadInboxMessageId).
+        let mut phantom = Model::default();
+        phantom.take_chats(&json!([{"id":"30","unread":2,"lastMessageId":"9","lastReadInboxMessageId":"9"}]));
+        phantom.open_chat = Some("30".into());
+        phantom.take_messages(&json!([{"id":"8","from":"p"},{"id":"9","from":"me"}]));
+        assert_eq!(is_phantom_unread_open(&phantom).as_deref(), Some("30"));
     }
     #[test]
     fn quote_position_is_utf16_and_never_uses_changed_text() {

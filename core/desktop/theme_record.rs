@@ -39,9 +39,10 @@ const FONT_FIELDS: [(&str, &[&str]); 3] = [
     ("fontBody", &["'Geist', sans-serif", "'Segoe UI', 'Geist', sans-serif", "system-ui, sans-serif", "'Ndot', monospace"]),
     ("fontMono", &["'Consolas', 'Courier New', monospace", "'Cascadia Code', 'Consolas', monospace", "ui-monospace, monospace"]),
 ];
-const ENUM_FIELDS: [(&str, &[&str]); 2] = [
+const ENUM_FIELDS: [(&str, &[&str]); 3] = [
     ("cardColorMode", &["single", "palette"]),
     ("mgLayout", &["bare", "panel", "pills"]),
+    ("folderIcons", &["color", "mono"]),
 ];
 /// Every colour a user can edit besides the palette and tint map (`COLOR_FIELDS`).
 pub const COLOR_FIELDS: [&str; 13] = [
@@ -49,13 +50,13 @@ pub const COLOR_FIELDS: [&str; 13] = [
     "bgBase", "fgRgb", "onAccentRgb", "bgElevRgb", "scrimRgb", "surfaceRgb", "surfaceDeepRgb", "inkDepth",
 ];
 /// Every editable style field stored in `themeOverrides[id]` for built-in themes.
-const OVERRIDE_SCALAR_FIELDS: [&str; 33] = [
+const OVERRIDE_SCALAR_FIELDS: [&str; 34] = [
     "accent", "statusOk", "statusWarn", "statusError", "statusInfo",
     "bgBase", "fgRgb", "onAccentRgb", "bgElevRgb", "scrimRgb", "surfaceRgb", "surfaceDeepRgb",
     "glassOpacity", "glassRim", "glassSheen", "glassShadow", "blur",
     "radiusCard", "radiusSurface", "motionScale", "motionProfile",
     "glassGrain", "glassDepth", "inkDepth", "surfaceTint", "shadowOffset", "radiusStrip", "borderOpacity",
-    "fontDisplay", "fontBody", "fontMono", "cardColorMode", "mgLayout",
+    "fontDisplay", "fontBody", "fontMono", "cardColorMode", "mgLayout", "folderIcons",
 ];
 /// Presets retired for the Nothing Classic baseline; a record naming one falls back to it.
 const RETIRED: [&str; 4] = ["pure-oled", "cyber-amber", "frost-glass", "monochrome-slate"];
@@ -102,7 +103,7 @@ pub fn builtins() -> [Value; 2] {
             "sizes": sizes_json(), "palette": palette_json(),
             "tintMap": { "panel": "lilac", "folder": "mint" },
             "glassGrain": 0, "glassDepth": 0, "inkDepth": 0.3, "shadowOffset": 0, "radiusStrip": 24,
-            "surfaceTint": 0.0, "mgLayout": "bare", "avatarColor": false,
+            "surfaceTint": 0.0, "mgLayout": "bare", "avatarColor": false, "folderIcons": "mono",
         }),
         json!({
             "id": "sea-glass", "name": "Sea Glass", "isBuiltin": true, "schemaVersion": SCHEMA_VERSION,
@@ -117,7 +118,7 @@ pub fn builtins() -> [Value; 2] {
             "sizes": sizes_json(), "palette": palette_json(),
             "tintMap": { "panel": "lilac", "folder": "mint" },
             "glassGrain": 0.22, "glassDepth": 0.6, "inkDepth": 0.3, "shadowOffset": 10, "radiusStrip": 999,
-            "surfaceTint": 0.35, "mgLayout": "pills", "avatarColor": true,
+            "surfaceTint": 0.35, "mgLayout": "pills", "avatarColor": true, "folderIcons": "color",
         }),
     ]
 }
@@ -162,6 +163,7 @@ pub fn blank_theme(id: &str, name: &str) -> Value {
         "surfaceTint": 0.0,
         "mgLayout": "bare",
         "avatarColor": true,
+        "folderIcons": "color",
     }))
 }
 

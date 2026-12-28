@@ -1,0 +1,24 @@
+[package]
+name = "rune-vector"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Retained animated vector scene graph, keyframe tracks, path morphing, and Bodymovin/dotLottie loader for Rune."
+
+[features]
+default = []
+json = []
+
+[dependencies]
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false }
+rune-motion = { workspace = true }
+rune-shape = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

@@ -136,18 +136,88 @@ fn incompatible_xray_transport_and_policy_never_import_as_a_simpler_tunnel() {
     let good = happ_profile("trojan");
     let mut chained = good.clone();
     chained["outbounds"][0]["streamSettings"]["sockopt"] = serde_json::json!({"dialerProxy":"side"});
-    let mut xhttp = good.clone();
-    xhttp["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("xhttp");
+    let mut kcp = good.clone();
+    kcp["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("kcp");
     let mut routes = good.clone();
     routes["routing"] = serde_json::json!({"rules":[]});
     let mut unsafe_tls = good.clone();
     unsafe_tls["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"] = serde_json::json!(true);
     let mut masks = good.clone();
-    masks["outbounds"][0]["streamSettings"]["finalMask"] = serde_json::json!({"tcp":[]});
-    let cfg = serde_json::to_string(&[chained, xhttp, routes, unsafe_tls, masks, good]).unwrap();
+    masks["outbounds"][0]["streamSettings"]["finalMask"] = serde_json::json!({"tcp":[{"type":"header-dns"}]});
+    let mut empty_masks = good.clone();
+    empty_masks["outbounds"][0]["streamSettings"]["finalMask"] = serde_json::json!({"tcp":[]});
+    let cfg = serde_json::to_string(&[chained, kcp, routes, unsafe_tls, masks, empty_masks, good]).unwrap();
     let (servers, skipped) = super::parse_body(&cfg).unwrap();
-    assert_eq!((servers.len(), skipped), (1, 5));
+    assert_eq!((servers.len(), skipped), (1, 6));
     assert!(super::parse_body("[{invalid]").is_err());
+}
+
+#[test]
+fn xray_finalmask_fragment_freedom_dialer_and_transports_translate_to_native_singbox() {
+    let mut frag = happ_profile("vless");
+    frag["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("raw");
+    frag["outbounds"][0]["streamSettings"]["finalmask"] = serde_json::json!({
+        "tcp": [{
+            "type": "fragment",
+            "settings": { "packets": "tlshello", "length": "6-12", "delay": "8-25", "maxSplit": "64" }
+        }]
+    });
+    let mut rec_frag = happ_profile("trojan");
+    rec_frag["outbounds"][0]["streamSettings"]["finalMask"] = serde_json::json!({
+        "tcp": [{ "type": "fragment", "settings": { "packets": "1-3", "lengths": "10-20", "delays": "5-15" } }]
+    });
+    let mut freedom_frag = happ_profile("vless");
+    freedom_frag["outbounds"][0]["streamSettings"]["sockopt"] = serde_json::json!({ "dialerProxy": "frag" });
+    freedom_frag["outbounds"].as_array_mut().unwrap().push(serde_json::json!({
+        "tag": "frag",
+        "protocol": "freedom",
+        "settings": { "fragment": { "packets": "tlshello", "length": "10-20", "interval": "10-20" } }
+    }));
+    let mut xhttp = happ_profile("vless");
+    xhttp["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("xhttp");
+    xhttp["outbounds"][0]["streamSettings"]["xhttpSettings"] = serde_json::json!({
+        "path": "/xhttp", "host": "cdn.example", "mode": "auto"
+    });
+    let mut ws = happ_profile("trojan");
+    ws["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("ws");
+    ws["outbounds"][0]["streamSettings"]["wsSettings"] = serde_json::json!({
+        "path": "/ws", "headers": { "Host": "ws.example" }
+    });
+    let mut grpc = happ_profile("vless");
+    grpc["outbounds"][0]["streamSettings"]["network"] = serde_json::json!("grpc");
+    grpc["outbounds"][0]["streamSettings"]["grpcSettings"] = serde_json::json!({ "serviceName": "svc" });
+
+    let cfg = serde_json::to_string(&[frag, rec_frag, freedom_frag, xhttp, ws, grpc]).unwrap();
+    let (servers, skipped) = super::parse_body(&cfg).unwrap();
+    assert_eq!((servers.len(), skipped), (6, 0));
+
+    let out_frag = crate::build_singbox_outbound(&servers[0], "proxy", "192.0.2.1");
+    assert_eq!(out_frag["tls"]["fragment"], true);
+    assert_eq!(out_frag["tls"]["fragment_fallback_delay"], "500ms");
+    assert!(out_frag["tls"].get("record_fragment").is_none());
+    assert_eq!(out_frag["tls"]["reality"]["support_x25519mlkem768"], true);
+
+    let out_rec = crate::build_singbox_outbound(&servers[1], "proxy", "192.0.2.1");
+    assert_eq!(out_rec["tls"]["fragment"], true);
+    assert_eq!(out_rec["tls"]["record_fragment"], true);
+
+    let out_freedom = crate::build_singbox_outbound(&servers[2], "proxy", "192.0.2.1");
+    assert_eq!(out_freedom["tls"]["fragment"], true);
+
+    let out_xhttp = crate::build_singbox_outbound(&servers[3], "proxy", "192.0.2.1");
+    assert_eq!(out_xhttp["transport"]["type"], "xhttp");
+    assert_eq!(out_xhttp["transport"]["path"], "/xhttp");
+    assert_eq!(out_xhttp["transport"]["host"], "cdn.example");
+    assert_eq!(out_xhttp["transport"]["mode"], "auto");
+
+    let out_ws = crate::build_singbox_outbound(&servers[4], "proxy", "192.0.2.1");
+    assert_eq!(out_ws["transport"]["type"], "ws");
+    assert_eq!(out_ws["transport"]["path"], "/ws");
+    assert_eq!(out_ws["transport"]["headers"]["Host"], "ws.example");
+
+    let out_grpc = crate::build_singbox_outbound(&servers[5], "proxy", "192.0.2.1");
+    assert_eq!(out_grpc["transport"]["type"], "grpc");
+    assert_eq!(out_grpc["transport"]["service_name"], "svc");
 }
 
 #[test]

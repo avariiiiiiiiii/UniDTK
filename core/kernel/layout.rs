@@ -20,15 +20,11 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, GetKeyboardLayoutList, HKL,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, HKL};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, CLSID_TF_LangBarMgr, GUID_TFCAT_TIP_KEYBOARD,
-    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfLangBarEventSink,
-    ITfLangBarEventSink_Impl, ITfLangBarMgr, ITfLanguageProfileNotifySink,
-    ITfLanguageProfileNotifySink_Impl, ITfSource, TF_INPUTPROCESSORPROFILE,
-    TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
+    CLSID_TF_InputProcessorProfiles, CLSID_TF_LangBarMgr, ITfInputProcessorProfiles,
+    ITfLangBarEventSink, ITfLangBarEventSink_Impl, ITfLangBarMgr, ITfLanguageProfileNotifySink,
+    ITfLanguageProfileNotifySink_Impl, ITfSource,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer,
@@ -40,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_APP_REFRESH: u32 = WM_APP + 0x21;
 const RECHECK_FAST_MS: u32 = 25;
 const RECHECK_SETTLE_MS: u32 = 100;
+const RECHECK_LATE_MS: u32 = 260;
 
 static START_ONCE: Once = Once::new();
 static WORKER_TID: AtomicU32 = AtomicU32::new(0);
@@ -150,6 +147,34 @@ fn observe_progman_hkl(hkl: isize, per_window: bool) -> bool {
     changed
 }
 
+/// Seeds `LAST_PROGMAN_HKL` from the live desktop thread when a click lands on the desk,
+/// so the very first `Alt+Shift` or `Win+Space` switch before any typed character registers
+/// as a real delta instead of a cold initialization.
+pub fn seed_desktop_baseline(desktop_hwnd: HWND) {
+    if HWND::is_invalid(&desktop_hwnd) {
+        return;
+    }
+    // SAFETY: `GetWindowThreadProcessId` and `GetKeyboardLayout` read kernel state without blocking.
+    let prog_hkl = unsafe {
+        let tid = GetWindowThreadProcessId(desktop_hwnd, None);
+        if tid != 0 {
+            GetKeyboardLayout(tid).0 as isize
+        } else {
+            0
+        }
+    };
+    if prog_hkl == 0 {
+        return;
+    }
+    let _ = observe_progman_hkl(prog_hkl, is_per_window_layout());
+    let _ = DESKTOP_HKL.compare_exchange(0, prog_hkl, Ordering::AcqRel, Ordering::Acquire);
+    if !is_per_window_layout() {
+        if ACTIVE_HKL.compare_exchange(0, prog_hkl, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            crate::log_line(format!("layout: active hkl 0x00000000 -> 0x{prog_hkl:08X} (desktop-init)"));
+        }
+    }
+}
+
 /// Resolves the HKL to use when translating keys over the desktop (`ForegroundClass::Desktop`).
 /// Runs inside `WH_KEYBOARD_LL`: strictly lock-free and free of COM/RPC calls.
 pub fn current_hkl_for_desktop(desktop_hwnd: HWND) -> HKL {
@@ -225,36 +250,6 @@ pub(crate) fn resolve_desktop_hkl(
         .unwrap_or(fallback_hkl)
 }
 
-/// Maps a TSF `TF_INPUTPROCESSORPROFILE` to a Win32 `HKL` for `ToUnicodeEx`.
-pub(crate) fn hkl_from_tsf_profile(
-    profile_type: u32,
-    langid: u16,
-    hkl: isize,
-    hkl_substitute: isize,
-    installed: &[isize],
-) -> Option<isize> {
-    if profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT && hkl != 0 {
-        return Some(hkl);
-    }
-    if profile_type == TF_PROFILETYPE_INPUTPROCESSOR {
-        if hkl_substitute != 0 {
-            return Some(hkl_substitute);
-        }
-        if hkl != 0 {
-            return Some(hkl);
-        }
-        if langid != 0 {
-            if let Some(&matched) = installed
-                .iter()
-                .find(|&&item| (item as usize & 0xFFFF) as u16 == langid)
-            {
-                return Some(matched);
-            }
-        }
-    }
-    None
-}
-
 fn read_per_window_setting() -> bool {
     let mut per_window = BOOL(0);
     // SAFETY: `SPI_GETTHREADLOCALINPUTSETTINGS` writes a single `BOOL`.
@@ -270,50 +265,10 @@ fn read_per_window_setting() -> bool {
     ok && per_window.as_bool()
 }
 
-fn installed_hkls() -> Vec<isize> {
-    // SAFETY: standard two-step `GetKeyboardLayoutList` query.
-    unsafe {
-        let count = GetKeyboardLayoutList(None);
-        if count <= 0 {
-            return Vec::new();
-        }
-        let mut list = vec![HKL::default(); count as usize];
-        let filled = GetKeyboardLayoutList(Some(&mut list));
-        if filled <= 0 {
-            return Vec::new();
-        }
-        list.truncate(filled as usize);
-        list.into_iter().map(|h| h.0 as isize).filter(|&h| h != 0).collect()
-    }
-}
-
-fn query_tsf_hkl(lang_bar: &ITfLangBarMgr, tid: u32, installed: &[isize]) -> Option<isize> {
-    let mut profiles: Option<ITfInputProcessorProfiles> = None;
-    let mut resolved_tid = 0u32;
-    // SAFETY: called only on the STA thread that created `lang_bar`.
-    unsafe {
-        lang_bar
-            .GetInputProcessorProfiles(tid, &mut profiles, &mut resolved_tid)
-            .ok()?;
-    }
-    let profiles = profiles?;
-    let mgr: ITfInputProcessorProfileMgr = profiles.cast().ok()?;
-    let mut prof = TF_INPUTPROCESSORPROFILE::default();
-    // SAFETY: `prof` is stack-allocated and zero-initialized for `GetActiveProfile`.
-    unsafe {
-        mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut prof)
-            .ok()?;
-    }
-    hkl_from_tsf_profile(
-        prof.dwProfileType,
-        prof.langid,
-        prof.hkl.0 as isize,
-        prof.hklSubstitute.0 as isize,
-        installed,
-    )
-}
-
-fn refresh_now(lang_bar: Option<&ITfLangBarMgr>, tid_hint: u32) {
+/// Samples the real foreground window's Win32 thread layout without ever reading our own
+/// hidden STA thread's frozen TSF profile (`ITfInputProcessorProfileMgr::GetActiveProfile`
+/// always queries the calling thread and used to revert every switch back to boot HKL).
+fn refresh_now() {
     // Do not snapshot a pre-switch layout while the user is holding Win inside Win+Space.
     if crate::hotkeys::is_win_space_held() {
         return;
@@ -323,52 +278,42 @@ fn refresh_now(lang_bar: Option<&ITfLangBarMgr>, tid_hint: u32) {
     PER_WINDOW_LAYOUT.store(per_window, Ordering::Release);
 
     // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` inspect foreground state without blocking.
-    let (fg_hwnd, fg_tid, fg_is_desktop, fg_is_shell) = unsafe {
+    let (fg_hwnd, fg_tid, fg_is_desktop, fg_is_shell, fg_is_switcher) = unsafe {
         let fg = GetForegroundWindow();
         if HWND::is_invalid(&fg) {
-            (HWND::default(), 0, false, false)
+            (HWND::default(), 0, false, false, false)
         } else {
             let mut pid = 0u32;
             let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
             let is_shell = pid == std::process::id() || crate::hotkeys::is_host_pid(pid);
-            let is_desktop = !is_shell && crate::input::is_desktop_class(fg);
-            (fg, tid, is_desktop, is_shell)
+            let is_switcher = !is_shell && crate::input::is_input_switch_class(fg);
+            let is_desktop = !is_shell && !is_switcher && crate::input::is_desktop_class(fg);
+            (fg, tid, is_desktop, is_shell, is_switcher)
         }
     };
+
+    // Wait for Windows' transient Win+Space popup to close before sampling.
+    if fg_is_switcher {
+        return;
+    }
 
     if fg_is_desktop && fg_tid != 0 {
         // SAFETY: kernel HKL query on the foreground desktop thread.
         let prog_hkl = unsafe { GetKeyboardLayout(fg_tid).0 as isize };
-        if observe_progman_hkl(prog_hkl, per_window) {
-            // A direct switch is stronger evidence than this pass's older TSF snapshot.
-            return;
-        }
-    }
-
-    let installed = installed_hkls();
-    if let Some(lb) = lang_bar {
-        if fg_is_desktop && fg_tid != 0 {
-            if let Some(hkl) = query_tsf_hkl(lb, fg_tid, &installed) {
-                DESKTOP_HKL.store(hkl, Ordering::Release);
+        if prog_hkl != 0 {
+            let _ = observe_progman_hkl(prog_hkl, per_window);
+            let _ = DESKTOP_HKL.compare_exchange(0, prog_hkl, Ordering::AcqRel, Ordering::Acquire);
+            if !per_window
+                && ACTIVE_HKL
+                    .compare_exchange(0, prog_hkl, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                crate::log_line(format!(
+                    "layout: active hkl 0x00000000 -> 0x{prog_hkl:08X} (desktop-init)"
+                ));
             }
         }
-        if !per_window {
-            let tsf_hkl = if !fg_is_desktop && !fg_is_shell && fg_tid != 0 {
-                query_tsf_hkl(lb, fg_tid, &installed)
-                    .or_else(|| (tid_hint != 0 && tid_hint != fg_tid).then(|| query_tsf_hkl(lb, tid_hint, &installed)).flatten())
-                    .or_else(|| query_tsf_hkl(lb, 0, &installed))
-            } else {
-                (tid_hint != 0)
-                    .then(|| query_tsf_hkl(lb, tid_hint, &installed))
-                    .flatten()
-                    .or_else(|| query_tsf_hkl(lb, 0, &installed))
-                    .or_else(|| (fg_tid != 0 && fg_tid != tid_hint).then(|| query_tsf_hkl(lb, fg_tid, &installed)).flatten())
-            };
-            if let Some(hkl) = tsf_hkl {
-                publish_active_hkl(hkl, "tsf");
-                return;
-            }
-        }
+        return;
     }
 
     if !fg_is_desktop && !fg_is_shell && !HWND::is_invalid(&fg_hwnd) && fg_tid != 0 {
@@ -377,7 +322,7 @@ fn refresh_now(lang_bar: Option<&ITfLangBarMgr>, tid_hint: u32) {
         if hkl != 0 {
             FOREIGN_HKL.store(hkl, Ordering::Release);
             if !per_window {
-                publish_active_hkl(hkl, "fg-fallback");
+                publish_active_hkl(hkl, "foreign-fg");
             }
         }
     }
@@ -538,7 +483,7 @@ fn run_watcher() {
         )
     };
 
-    refresh_now(lang_bar.as_ref(), 0);
+    refresh_now();
     crate::log_line(format!(
         "layout: watcher ready per_window={} tsf={} langbar_sink={} profile_sink={} winevent={} active_hkl=0x{:08X}",
         is_per_window_layout(),
@@ -551,6 +496,7 @@ fn run_watcher() {
 
     let mut timer_fast: usize = 0;
     let mut timer_settle: usize = 0;
+    let mut timer_late: usize = 0;
     let mut msg = MSG::default();
     // SAFETY: pumps Win32 messages and timers belonging strictly to this thread until `WM_QUIT`.
     unsafe {
@@ -564,18 +510,19 @@ fn run_watcher() {
                     &mut source,
                     &mut profile_cookie,
                 );
-                let tid_hint = msg.lParam.0.max(0) as u32;
-                refresh_now(lang_bar.as_ref(), tid_hint);
+                refresh_now();
                 if msg.wParam.0 != 0 {
                     timer_fast = SetTimer(None, timer_fast, RECHECK_FAST_MS, None);
                     timer_settle = SetTimer(None, timer_settle, RECHECK_SETTLE_MS, None);
+                    timer_late = SetTimer(None, timer_late, RECHECK_LATE_MS, None);
                 }
                 continue;
             }
             if msg.hwnd.0.is_null()
                 && msg.message == WM_TIMER
                 && ((timer_fast != 0 && msg.wParam.0 == timer_fast)
-                    || (timer_settle != 0 && msg.wParam.0 == timer_settle))
+                    || (timer_settle != 0 && msg.wParam.0 == timer_settle)
+                    || (timer_late != 0 && msg.wParam.0 == timer_late))
             {
                 let id = msg.wParam.0;
                 let _ = KillTimer(None, id);
@@ -583,8 +530,10 @@ fn run_watcher() {
                     timer_fast = 0;
                 } else if id == timer_settle {
                     timer_settle = 0;
+                } else if id == timer_late {
+                    timer_late = 0;
                 }
-                refresh_now(lang_bar.as_ref(), 0);
+                refresh_now();
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -596,6 +545,9 @@ fn run_watcher() {
         }
         if timer_settle != 0 {
             let _ = KillTimer(None, timer_settle);
+        }
+        if timer_late != 0 {
+            let _ = KillTimer(None, timer_late);
         }
         if !fg_hook.is_invalid() {
             let _ = UnhookWinEvent(fg_hook);
@@ -622,10 +574,7 @@ fn run_watcher() {
 
 #[cfg(test)]
 mod tests {
-    use super::{hkl_from_tsf_profile, resolve_desktop_hkl};
-    use windows::Win32::UI::TextServices::{
-        TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
-    };
+    use super::resolve_desktop_hkl;
 
     #[test]
     fn watcher_first_direct_desktop_change_survives_the_next_key() {
@@ -643,8 +592,36 @@ mod tests {
     }
 
     #[test]
-    fn desktop_resolution_prefers_tsf_when_progman_is_stale_and_honors_progman_changes() {
-        // Real observed state: Progman is stale on EN (0x0409) while TSF/session is RU (0x0419).
+    fn desktop_resolution_preserves_progman_switch_on_subsequent_settle_rechecks() {
+        use super::note_desktop_sample;
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        const RU: isize = 0x0419_0419;
+        const EN: isize = 0x0409_0409;
+        let previous = AtomicIsize::new(0);
+        let desktop = AtomicIsize::new(0);
+        // Baseline seeded on click before switching.
+        assert!(!note_desktop_sample(&previous, &desktop, RU));
+        // User switches RU -> EN: progman changes.
+        assert!(note_desktop_sample(&previous, &desktop, EN));
+        // Settle timer 100 ms later sees the same EN: no revert to RU!
+        assert!(!note_desktop_sample(&previous, &desktop, EN));
+        assert_eq!(
+            resolve_desktop_hkl(
+                false,
+                Some(EN),
+                false,
+                Some(desktop.load(Ordering::Acquire)),
+                Some(EN),
+                Some(RU),
+                RU,
+            ),
+            EN
+        );
+    }
+
+    #[test]
+    fn desktop_resolution_prefers_active_when_progman_is_stale_and_honors_progman_changes() {
+        // Real observed state: Progman is stale on EN (0x0409) while session is RU (0x0419).
         assert_eq!(
             resolve_desktop_hkl(
                 false,
@@ -684,27 +661,6 @@ mod tests {
                 0x0419_0419,
             ),
             0x0409_0409
-        );
-    }
-
-    #[test]
-    fn tsf_profile_maps_keyboard_layouts_and_ime_substitutes() {
-        let installed = [0x0419_0419, 0x0409_0409];
-        assert_eq!(
-            hkl_from_tsf_profile(TF_PROFILETYPE_KEYBOARDLAYOUT, 0x0419, 0x0419_0419, 0, &installed),
-            Some(0x0419_0419)
-        );
-        assert_eq!(
-            hkl_from_tsf_profile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0409, 0, 0x0409_0409, &installed),
-            Some(0x0409_0409)
-        );
-        assert_eq!(
-            hkl_from_tsf_profile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0419, 0, 0, &installed),
-            Some(0x0419_0419)
-        );
-        assert_eq!(
-            hkl_from_tsf_profile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0411, 0, 0, &installed),
-            None
         );
     }
 }

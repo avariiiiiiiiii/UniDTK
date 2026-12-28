@@ -598,17 +598,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
                 .into(),
         );
     }
-    // A clean checkout must fetch the pinned engine before a build: never
-    // interrupt a running VPN just to discover that its replacement is absent.
     let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let xr_name = unidtk_api::paths::XRAY_CORE_EXE_NAME;
-    let xr_source = root.join("opt/singbox").join(xr_name);
-    let expected = "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185";
-    if !root.join("opt/singbox/LICENSE.xray").is_file()
-        || !sha256_of(&xr_source).is_ok_and(|h| h.eq_ignore_ascii_case(expected))
-    {
-        return Err("Missing or unexpected Xray dependency. Run opt/singbox/fetch-xray.ps1 first.".into());
-    }
     // 0. stop the running app so its DLLs unlock; a build that cannot stop it
     // would fail later with an opaque "os error 32"
     stop_cmd().map_err(|e| format!("cannot start the build: {e}"))?;
@@ -624,6 +614,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     let release_dir = root.join("target/release");
     let _ = std::fs::create_dir_all(&release_dir);
     let _ = std::fs::remove_file(release_dir.join("libmpv-2.dll"));
+    let _ = std::fs::remove_file(release_dir.join("unidtk-xray-core.exe"));
     let ort_src = root.join("opt/onnxruntime/onnxruntime.dll");
     if ort_src.exists() {
         let ort_dst = release_dir.join("onnxruntime.dll");
@@ -645,13 +636,6 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
         }
     } else if !release_dir.join("wintun.dll").exists() {
         return Err(format!("{} is missing and target/release has no copy", wintun_src.display()));
-    }
-    let xr_target = release_dir.join(xr_name);
-    if !sha256_of(&xr_source).is_ok_and(|h| h.eq_ignore_ascii_case(expected)) {
-        return Err("Missing or unexpected Xray dependency. Run opt/singbox/fetch-xray.ps1 first.".into());
-    }
-    if !sha256_of(&xr_target).is_ok_and(|h| h.eq_ignore_ascii_case(expected)) {
-        std::fs::copy(&xr_source, &xr_target).map_err(|e| format!("cannot stage Xray: {e}"))?;
     }
     let vpn_core_src = root.join("opt/singbox/sing-box.exe");
     if vpn_core_src.exists() {
@@ -854,7 +838,6 @@ fn run_installer_and_verify(
         "onnxruntime.dll",
         "wintun.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
-        unidtk_api::paths::XRAY_CORE_EXE_NAME,
     ] {
         let (a, b) = (
             sha256_of(&install.join(name)).unwrap_or_default(),

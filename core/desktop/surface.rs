@@ -67,7 +67,7 @@ pub fn clip_el(key: impl Into<String>, frame: Placement, pose: Pose, content: El
     // Morph windows are driven frame by frame by `Morph::pose`; their size must jump with
     // the pose, never run Rune's layout spring (which would lag or cut the clipped content).
     let mut out = el()
-        .key(key)
+        .key(key.into())
         .instant_changes()
         .absolute(frame.x + window.x, frame.y + window.y)
         .size(window.w, window.h)
@@ -600,10 +600,11 @@ mod tests {
             ask: bool,
             started: bool,
         }
+        rune::ensure_headless_hooks();
         let mut rt = rune::Runtime::new(
             Desk { ask, started: false },
             |_: &Desk, _: &mut rune::Cx<Desk>| {
-                rune::el().size(100.0, 100.0).on_press_tx(|desk: &mut Desk, tx: &mut Tx| {
+                rune::el().size(100.0, 100.0).on_press(|desk: &mut Desk, tx: &mut Tx| {
                     desk.started = true;
                     tx.instant();
                     if desk.ask {
@@ -629,7 +630,9 @@ mod tests {
 
     #[test]
     fn a_press_that_starts_a_morph_keeps_the_frames_coming() {
-        assert_eq!(wake_after_a_press_that_starts_a_morph(false), None, "poll runs before the press, so nothing else asks for a frame");
+        // Upstream Rune now runs a follow-up `poll` after input handlers in the same frame,
+        // and `keep_frames` still explicitly arms a wake as belt-and-suspenders.
+        assert!(wake_after_a_press_that_starts_a_morph(false).is_some(), "post-input poll asks for the next frame");
         assert!(wake_after_a_press_that_starts_a_morph(true).is_some(), "keep_frames arms the wake that runs poll again");
     }
 

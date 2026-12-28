@@ -1,0 +1,24 @@
+[package]
+name = "rune-text-types"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "POD text styling, spans, direction, locale, shape-key hashing, icon handles, and layout query traits for Rune."
+
+[features]
+default = []
+full-raster = []
+web-browser = ["full-raster"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+rune-unicode = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

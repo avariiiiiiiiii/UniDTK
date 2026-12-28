@@ -92,6 +92,8 @@ pub struct Theme {
     pub font_display: &'static str,
     pub font_body: &'static str,
     pub font_mono: &'static str,
+    /// Whether opened desktop folders tint real app/game icons to theme monochrome (`"mono"`).
+    pub folder_icons_mono: bool,
     palette: BTreeMap<String, Color>,
     tint_map: BTreeMap<String, String>,
     sizes: BTreeMap<String, (f32, f32)>,
@@ -154,6 +156,7 @@ impl Theme {
             font_display: "'Ndot', monospace",
             font_body: "'Geist', sans-serif",
             font_mono: "'Consolas', 'Courier New', monospace",
+            folder_icons_mono: true,
             palette: SEA_PALETTE.iter().map(|(slot, value)| (slot.to_string(), color(value))).collect(),
             tint_map: [("panel", "lilac"), ("folder", "mint")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             sizes: PRESET_GEOMETRY.iter().map(|(id, w, h)| (id.to_string(), (*w, *h))).collect(),
@@ -199,6 +202,7 @@ impl Theme {
             font_display: "'Ndot', monospace",
             font_body: "'Segoe UI', 'Geist', sans-serif",
             font_mono: "'Consolas', 'Courier New', monospace",
+            folder_icons_mono: false,
             look_options: [
                 ("mgLayout".to_string(), Value::String("pills".into())),
                 ("avatarColor".to_string(), Value::Bool(true)),
@@ -312,6 +316,11 @@ impl Theme {
         match field("cardColorMode").as_str() {
             Some("single") => self.card_color_mode = CardColorMode::Single,
             Some("palette") => self.card_color_mode = CardColorMode::Palette,
+            _ => {}
+        }
+        match field("folderIcons").as_str() {
+            Some("mono") => self.folder_icons_mono = true,
+            Some("color") => self.folder_icons_mono = false,
             _ => {}
         }
         if migrate_v4 {

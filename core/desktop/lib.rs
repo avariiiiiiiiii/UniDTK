@@ -15,6 +15,8 @@
 //! Without arguments the host runs: the same window under the desktop, kept, with its
 //! inspector door (`inspector.rs`), which `udtk host ...` talks to.
 
+#![recursion_limit = "256"]
+
 mod arrange;
 pub mod card;
 mod catalog;
@@ -114,19 +116,19 @@ fn probe_transparency(report: std::path::PathBuf) {
     desktop_host::ensure_dpi_awareness();
     let (width, height) = desktop_host::primary_size();
 
+    rune::ensure_el_hooks();
     let spec = AppSpec::new("UniDTK desktop", (width as f32, height as f32), || Probe, view);
-    let mut app = App::new(spec).window_options(WindowOptions {
-        transparent: true,
-        borderless: true,
-        visible: false,
-        skip_taskbar: true,
-        click_through: true,
-        resizable: false,
-        no_redirection_bitmap: true,
-        physical_size: Some((width as u32, height as u32)),
-        position: Some((0, 0)),
-        ..Default::default()
-    });
+    let mut app = App::new(spec).window_options(
+        WindowOptions::default()
+            .transparent(true)
+            .borderless(true)
+            .visible(false)
+            .click_through(true)
+            .resizable(false)
+            .physical_size((width as u32, height as u32))
+            .position((0, 0))
+            .windows(|w| w.skip_taskbar(true)),
+    );
     let handle = app.handle();
     let on_ready_attached = attached.clone();
     // At creation, not `on_ready`: that one waits for a first frame, and the window is

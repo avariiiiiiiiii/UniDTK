@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Unload the idle TDLib worker 5 minutes after the panel and open chat are closed,
+/// Unload the idle TDLib worker 90 seconds after the panel and open chat are closed,
 /// returning all TDLib / SQLite / OpenSSL Private Commit back to Windows.
-const WORKER_IDLE_UNLOAD: Duration = Duration::from_secs(300);
+const WORKER_IDLE_UNLOAD: Duration = Duration::from_secs(90);
 /// Cooldown after an unexpected worker crash so a broken `tdjson.dll` cannot fork-bomb.
 const CRASH_COOLDOWN: Duration = Duration::from_secs(3);
 /// Startup handshake deadline (`init` -> `ready`).

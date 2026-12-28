@@ -435,7 +435,7 @@ fn arrange_controls(
         .items_center()
         .justify_center()
         .child(v.svg(glyphs::STYLE_SWITCHER_SVG, 15.0, look.fg))
-        .on_press_tx(v.on::<Micrographics>(|mg, act| mg.cycle_style(act)));
+        .on_press(v.on::<Micrographics>(|mg, act| mg.cycle_style(act)));
     tools.push(style_btn);
 
     // Location permission button ("Определить место")
@@ -457,7 +457,7 @@ fn arrange_controls(
             .opacity(if loc_busy { 0.6 } else { 1.0 })
             .child(text(label).font(mono_style(theme, 12.0, 400.0)).color(look.fg).single_line());
         if !loc_busy {
-            loc_btn = loc_btn.on_press_tx(v.on::<Micrographics>(|mg, act| mg.request_location(act)));
+            loc_btn = loc_btn.on_press(v.on::<Micrographics>(|mg, act| mg.request_location(act)));
         }
         tools.push(loc_btn);
     }
@@ -479,7 +479,7 @@ fn arrange_controls(
         .items_center()
         .justify_center()
         .child(el().size(12.0, 12.0).shape(controls::glyph(&cross, look.fg.alpha(0.88), 2.4)))
-        .on_press_tx(v.on::<Micrographics>(|_mg, act| act.hide()));
+        .on_press(v.on::<Micrographics>(|_mg, act| act.hide()));
     tools.push(remove_btn);
 
     // Scale handle at bottom-right of the last atom (or overflow box)

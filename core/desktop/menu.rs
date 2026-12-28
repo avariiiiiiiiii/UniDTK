@@ -51,9 +51,33 @@ pub trait MenuHost: Sized + 'static {
     fn grain(&self) -> (&rune::Pixels, (f32, f32));
     /// The Windows icon of a shortcut target, once the kernel has sent it; asking for one
     /// the host does not have queues the request.
-    fn shortcut_icon(&self, target: &str) -> Option<rune::Pixels>;
+    fn shortcut_icon(&self, target: &str, icon: &str) -> Option<rune::Pixels>;
     /// The system colour dialog, on a worker; `then` runs on the UI thread with the choice.
     fn pick_color(&mut self, initial: [u8; 3], then: Box<dyn FnOnce(&mut Self, [u8; 3], &mut Tx) + Send>);
+    /// Picks a local file or folder through the shell's in-app picker widget (falling back to
+    /// the kernel OS dialog if no picker widget is mounted).
+    fn pick_file(
+        &mut self,
+        _title: &str,
+        folder: bool,
+        then: Box<dyn FnOnce(&mut Self, Result<Option<String>, String>, &mut Tx) + Send>,
+        _tx: &mut Tx,
+    ) {
+        self.call_long(
+            "pick_shortcut_target",
+            serde_json::json!({ "folder": folder }),
+            std::time::Duration::from_secs(300),
+            Box::new(move |state: &mut Self, result, tx: &mut Tx| {
+                let mapped = result.map(|val| {
+                    val.get("target")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                then(state, mapped, tx);
+            }),
+        );
+    }
     fn canvas(&self) -> (f32, f32);
     /// The widgets' canvas (`#widgets`), which records are relative to.
     fn desk_size(&self) -> (f32, f32);
@@ -199,7 +223,7 @@ impl Default for Menu {
             rects: std::collections::HashMap::new(),
             fine_open: false,
             theme_rename: None,
-            rename_scratch: TextEdit::new("").max_chars(32),
+            rename_scratch: TextEdit::new("").with_input_budget(rune::InputBudget::chars(32).user_input_only()),
             theme_menu: None,
             variant_menu: None,
             strip_scroll: Default::default(),
@@ -211,7 +235,7 @@ impl Default for Menu {
             folders: Loaded::Loading,
             missing: HashSet::new(),
             creating_folder: false,
-            new_folder_name: TextEdit::new("").max_chars(40),
+            new_folder_name: TextEdit::new("").with_input_budget(rune::InputBudget::chars(40).user_input_only()),
             new_folder_icon: "folder",
             start_for: None,
             start_list: Loaded::Loading,
@@ -678,7 +702,7 @@ pub fn opener<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Opti
                     .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.45), 2.0)))
                     .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.85), 2.0)).group_opacity(0.0, 1.0)),
             )
-            .on_press_tx(|state: &mut S, tx: &mut Tx| toggle(state, tx)),
+            .on_press(|state: &mut S, tx: &mut Tx| toggle(state, tx)),
     )
 }
 
@@ -756,7 +780,7 @@ pub fn panel<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Optio
         );
     shell = panel_outer_shadow(shell, theme, &look, false);
     if pose.open {
-        shell = shell.on_press_tx(|state: &mut S, tx: &mut Tx| {
+        shell = shell.on_press(|state: &mut S, tx: &mut Tx| {
             close_theme_menu(state, tx);
             close_variant_menu(state, tx);
             if state.menu_ref().theme_rename.is_some() {

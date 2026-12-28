@@ -1,0 +1,34 @@
+[package]
+name = "rune-media-surface"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, Linux dmabufs, AHardwareBuffer, web external textures), refcounted video frame handles, and rational time primitives for Rune."
+
+[features]
+default = ["rune-gpu/default"]
+metal-backend = ["rune-gpu/metal-backend"]
+web-surface = []
+web-video = ["web-surface"]
+wgsl-compiler = ["rune-gpu/wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
+wgpu-metal-fallback = []
+test-hooks = []
+
+[dependencies]
+bytemuck = { workspace = true }
+rune-core = { workspace = true }
+rune-gpu = { workspace = true }
+rune-image = { workspace = true }
+rune-staging = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

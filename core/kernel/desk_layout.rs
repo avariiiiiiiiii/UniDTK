@@ -692,8 +692,15 @@ mod tests {
         assert!(!migrate(&mut old), "idempotent");
     }
 
+    /// The revision counter is process-wide; tests that read or move it must not overlap.
+    fn lock_test_rev() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_REV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TEST_REV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn a_change_from_a_stale_revision_is_refused() {
+        let _rev = lock_test_rev();
         let dir = std::env::temp_dir().join(format!("test_desk_apply_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -763,6 +770,7 @@ mod tests {
 
     #[test]
     fn an_old_whole_layout_save_cannot_erase_a_new_variant_binding() {
+        let _rev = lock_test_rev();
         let dir = std::env::temp_dir().join(format!("test_variant_save_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -777,6 +785,7 @@ mod tests {
 
     #[test]
     fn a_save_and_a_merge_are_one_ordered_history_with_a_snapshot_at_the_end() {
+        let _rev = lock_test_rev();
         let dir = std::env::temp_dir().join(format!("test_desk_layout_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

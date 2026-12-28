@@ -1,0 +1,57 @@
+[package]
+name = "rune-runtime"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Retained UI tree, commit/layout/paint/scroll/input/selection runtime, and platform-free accessibility tree builder for Rune."
+
+[features]
+default = ["a11y-tree", "accessibility", "desktop-shell", "media", "retained-paint", "text-edit", "text-full", "text-selection", "virtual-list"]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree"]
+accessibility = ["a11y-tree", "rune-el/accessibility"]
+dbus = ["rune-el/dbus"]
+desktop-shell = ["rune-el/desktop-shell"]
+devtools = ["headless", "json", "rune-el/devtools"]
+frame-profile = ["rune-el/frame-profile", "rune-render-core/frame-profile"]
+headless = ["static-html-snapshot", "rune-el/headless"]
+hot = ["devtools"]
+hunspell = ["spellcheck"]
+json = ["rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
+media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]
+retained-paint = []
+spellcheck = ["rune-el/spellcheck"]
+static-html-snapshot = ["rune-el/static-html-snapshot"]
+test-helpers = ["a11y-tree", "devtools", "headless", "retained-paint", "test-support", "text-selection", "virtual-list", "rune-el/test-helpers", "rune-layout/test-helpers"]
+test-support = ["rune-el/test-support"]
+text-edit = ["text-selection", "dep:rune-edit", "rune-el/text-edit"]
+text-full = ["rune-text/text-full"]
+text-selection = []
+tooling = ["devtools", "headless", "rune-el/tooling"]
+virtual-list = []
+web-video = ["media", "rune-media-surface?/web-video"]
+windows-system-material = ["desktop-shell"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-edit = { workspace = true, optional = true }
+rune-el = { workspace = true }
+rune-image = { workspace = true }
+rune-layout = { workspace = true }
+rune-media-surface = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+rune-transfer = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

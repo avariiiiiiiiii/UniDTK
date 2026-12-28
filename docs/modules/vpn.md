@@ -1,6 +1,6 @@
 # The VPN Module: From a Subscription Link to a Running Tunnel
 
-This chapter explains the `vpn` module step by step. It shows how a subscription link selects the bundled sing-box or Xray engine, why an elevated helper process is needed, how the app waits for the old tunnel to disappear before it starts a new one, and what happens at shutdown. The last part keeps the earlier guide for the third-party Happ Desktop client, because this module has to coexist with Happ.
+This chapter explains the `vpn` module step by step. It shows how a subscription link or Xray JSON profile is translated into a bundled `sing-box` outbound, why an elevated helper process is needed, how the app waits for the old tunnel to disappear before it starts a new one, and what happens at shutdown. The last part keeps the earlier guide for the third-party Happ Desktop client, because this module has to coexist with Happ.
 
 Every mechanism here is taken from the code. Line numbers refer to the files as they are in this repository.
 
@@ -17,11 +17,10 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | File | Role |
 | :--- | :--- |
 | [modules/vpn/rust/vpn.rs](../../modules/vpn/rust/vpn.rs) | The module: subscription, configuration, connect, disconnect, status, shutdown. |
-| [subscription_xray.rs](../../modules/vpn/rust/subscription_xray.rs) | Decode Xray profiles; use the compact sing-box representation only when lossless. |
-| [xray_core.rs](../../modules/vpn/rust/xray_core.rs) | Validate native graphs, substitute pre-resolved IPv4 dial literals (`unidtk-xray-v2`), generate app-owned listeners and split routing/DNS, check the pinned executable, and test the configuration. |
+| [subscription_xray.rs](../../modules/vpn/rust/subscription_xray.rs) | Decode Xray JSON profiles (VLESS/Trojan, TLS/REALITY, `finalmask` / `freedom` fragmentation, `ws`, `grpc`, `xhttp`) directly into native `sing-box` outbounds. |
 | [ru_routing.rs](../../modules/vpn/rust/ru_routing.rs) | Shared Russian direct-routing policy and embedded `ru_ipv4.bin` (collapsed RIPE NCC `RU` IPv4 CIDRs, regenerated with `opt/singbox/update-ru-cidrs.ps1`). |
-| [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache. |
-| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops either bundled VPN engine with the rights of its scheduled task. |
+| [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache (including automatic on-load upgrade of pre-migration cached Xray entries). |
+| [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops `unidtk-vpn-core.exe` with the rights of its scheduled task. |
 | [modules/vpn/native/lib.rs](../../modules/vpn/native/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
 | [modules/vpn/native/settings.rs](../../modules/vpn/native/settings.rs) | The native menu pane for the subscription, auto-connect, and the home server. |
 | [scheduler-tasks/UniDTKSingboxTask.xml](../../scheduler-tasks/UniDTKSingboxTask.xml) | Task `UniDTKSingbox`, which runs `vpn-helper.exe start`. |
@@ -37,15 +36,15 @@ The Rune panel reads `subscription_revision` from `vpn_status` on open and on it
 
 The server picker popup is drawn through the shell's local popup morph (`r[shell.one-morph](../reference/shell.md#r-shell.one-morph)`): its target frame and list height are measured on the panel draw, it opens as a patch projected from the drawn picker button, and it folds back into that button when the picker toggles, a server is chosen, subscription data refreshes, or Escape/outside closes it.
 
-Binaries live next to the program (`unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
+Binaries live next to the program (`unidtk-vpn-core.exe`, `vpn-helper.exe`), in the install directory returned by `paths::install_dir()`. Bundling sing-box under `unidtk-vpn-core.exe` keeps it isolated from third-party VPN daemons (such as Happ's `happd.exe`) that terminate stock `sing-box.exe` processes by filename at logon. Mutable state lives in the data directory, `%LOCALAPPDATA%\UniDTK`:
 
 | State file | Written by | Meaning |
 | :--- | :--- | :--- |
 | `vpn_settings.json` | legacy import | Subscription URL, auto-connect flag, last server tag and home-server settings. Its subscription, auto-connect and home server move into the settings contract at start-up (`migrate_settings`), the rest into the module's record; the file is removed after commit. |
 | `vpn_servers.json` | legacy import | Cache of the parsed server list. An explicit empty redb list supersedes this file after a subscription change. |
-| `singbox_config.json` | the module | The sing-box config or versioned `unidtk-xray-v2` plan the elevated helper runs. |
-| `singbox.log` | active VPN core | Rotated log file of the running `unidtk-vpn-core.exe` or `unidtk-xray-core.exe` (warnings and errors only). |
-| `vpn_core.pid` | the helper | PID of the running `unidtk-vpn-core.exe` or `unidtk-xray-core.exe`. |
+| `singbox_config.json` | the module | The `sing-box` config the elevated helper runs. |
+| `singbox.log` | active VPN core | Rotated log file of the running `unidtk-vpn-core.exe` (warnings and errors only). |
+| `vpn_core.pid` | the helper | PID of the running `unidtk-vpn-core.exe`. |
 | `vpn_stop.cutoff` | the module | The stop request: a nonce on line 1. |
 | `vpn_stop.done` | the helper | The nonce of the stop that has finished. |
 | `logs/vpn_helper.log` | the helper | Log of helper actions, one timestamped line each; moved to `.1` past 1 MB. |
@@ -107,9 +106,9 @@ The answer is split into servers and the provider's notes (`subscription::Notes`
 
 ### 2.2 Decoding: plain text or base64
 
-The decoder recognizes an Xray JSON object or array, also after base64 decoding. Each element is one profile, not one row per outbound. It keeps the title and subscription order. A profile containing a chain, custom DNS or routing stays a single selectable server.
+The decoder recognizes an Xray JSON object or array, also after base64 decoding. Each element is one profile, keeping the title and subscription order.
 
-The compact path handles single VLESS or Trojan TCP profiles, including TLS and REALITY. The native path keeps Hysteria 2, finalMask fragmentation, xHTTP, WebSocket, gRPC and supported dialer chains as structured Xray data. It does not silently remove routing or weaken TLS. The graph stays in the private module cache, not the list IPC. Remote listeners and log destinations are not reused. Unsupported or unsafe profiles count as skipped.
+The decoder translates VLESS and Trojan profiles (TLS and REALITY, `tcp`/`raw`, `ws`, `grpc`, `xhttp`/`splithttp`, plus Xray `finalmask` / `freedom` dialer fragmentation mapped to native `sing-box` `tls.fragment` and `tls.record_fragment`) directly into `VpnServer` entries run by the single bundled `sing-box 1.14.6-extended` binary (`unidtk-vpn-core.exe`). Profiles with custom routing, custom DNS, `allowInsecure: true`, multi-hop proxy chains, or unsupported protocols are skipped rather than silently weakened. Cached legacy `xray` entries from older installs upgrade automatically on load in `settings.rs`.
 
 The list and status carry a server generation as well as a subscription revision. Replacing an old cache with a fresh response advances the generation even when the saved URL stays the same. The native picker discards older replies and reloads on its next visible poll.
 
@@ -153,15 +152,9 @@ The parsed list is kept in the module's store (`servers_cache`), so a restart do
 
 ---
 
-## Step 3: Choosing the engine
+## Step 3: The sing-box configuration
 
-Native profiles use the Xray version pinned by executable SHA-256. Before stopping a previous tunnel, the module runs the engine in configuration-test mode (`preflight`) and resolves the server hostname to an IPv4 literal in parallel (`resolve_ipv4`). The helper accepts only the versioned `unidtk-xray-v2` plan carrying a validated private `/30` TUN address and a non-loopback IPv4 `dial` literal, validates it again, substitutes `dial` into the primary outbound while preserving implicit `tlsSettings.serverName`, `wsSettings.host`, and `xhttpSettings.host`, generates its own IPv4-only TUN (`autoSystemRoutingTable: ["0.0.0.0/0"]` so `misconfigtun` WFP-blocks IPv6 cleanly) and loopback SOCKS inbounds, redirects Xray's `warning`-level log (`access: "none"`) to the rotated `singbox.log`, ensures the Windows Firewall inbound allow rule for `unidtk-xray-core.exe`, and writes the resulting JSON to the child process on stdin. Substituting the pre-resolved IPv4 `dial` avoids a Windows bootstrap deadlock where Xray's `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]` blocks its own initial hostname lookup.
-
-When a native profile supplies its own DNS and routing graph, that graph takes precedence; single-outbound native profiles without routing receive the same shared policy as sing-box (`ru_routing.rs`): split TCP DNS (`tcp://8.8.8.8` + `1.1.1.1` via proxy; domestic `tcp+local://77.88.8.8` + `77.88.8.1` with `skipFallback: true` for Russian domains), `domainStrategy: "IPIfNonMatch"`, multicast/broadcast dropped, private LAN direct, Russian domains (`.ru`, `.xn--p1ai`, `.su`, and major Russian CDNs) plus the embedded RIPE NCC `RU` IPv4 table (`ru_ipv4.bin`, ~8,700 collapsed CIDRs) routed direct, and `udp:443` (QUIC) blocked on TCP-based protocols (VLESS/Trojan) while left open for Hysteria 2. Direct IPv4 matching is necessary because many Russian sites load `.com`/`.net` assets hosted on Russian clouds whose IPs foreign VPN exits drop; blocking UDP/443 prevents Chromium QUIC stalls against VLESS `xtls-rprx-vision` rejections. The two engines share the lifecycle, PID marker, and readiness checks. Adoption requires a matching engine and, for Xray, the same saved graph.
-
-A latency check (`vpn_ping_all`) is different from a connection. It resolves distinct hosts once for both engines (`resolve_dials`), uses only ephemeral loopback SOCKS inbounds, and launches independent Xray instances for graphs with custom DNS or routing so probes cannot interfere with each other. The module bounds that fan-out. A successful configuration check proves format support, not remote reachability.
-
-### The sing-box configuration
+All supported servers run on the single bundled, stripped `sing-box` binary (`unidtk-vpn-core.exe`, ~10–14 MB Working Set). A latency check (`vpn_ping_all`) resolves distinct hosts once (`resolve_dials`) and probes all servers in parallel through a single throwaway `sing-box` process with ephemeral loopback SOCKS inbounds.
 
 `build_singbox_config` builds one JSON document. Each part does one job, and the order of the rules matters, because sing-box checks rules from the first to the last.
 
@@ -196,7 +189,7 @@ The TUN address is not a constant any more (#538). `172.19.0.1/30` was the addre
 
 ### 3.2 Outbounds
 
-The `proxy` outbound comes from `build_singbox_outbound`. It maps the subscription's transport to sing-box's transport: `tcp` means no transport, `ws` and `grpc` map directly, and `xhttp` or `splithttp` map to the `xhttp` transport of the bundled sing-box fork, which requires a padding range.
+The `proxy` outbound comes from `build_singbox_outbound`. It maps the subscription's transport to sing-box's transport: `tcp` means no transport, `ws` and `grpc` map directly, and `xhttp` or `splithttp` map to the `xhttp` transport of the bundled sing-box fork, which requires a padding range. Xray `finalmask` and `freedom` fragment profiles enable native `tls.fragment: true` (`fragment_fallback_delay: "500ms"`) and, when non-`tlshello` packets are requested, `tls.record_fragment: true`. REALITY outbounds also set `support_x25519mlkem768: true`; without it sing-box strips the post-quantum X25519MLKEM768 key share and Xray 26 servers answer with `reality verification failed`.
 
 Its `server` is an IPv4 literal, resolved once per connect by `resolve_ipv4` (a 4-second bound on a thread of its own, alongside the stop). The domain stays in `tls.server_name` and in the ws `Host` header, so REALITY and SNI still see the name the link asked for. The reason is in 3.3. A host that does not resolve is an honest error, and no configuration is written.
 
@@ -218,18 +211,18 @@ Both engines use split DNS over TCP (`ipv4_only` / `UseIPv4`):
 }
 ```
 
-Foreign names resolve over TCP through `proxy`: plain UDP DNS to `8.8.8.8` is often blocked or hijacked on restricted networks, and UDP-over-VLESS relay is slower to warm up than TCP. Russian domains resolve directly over TCP via domestic DNS (`77.88.8.8`, plus `77.88.8.1` fallback in Xray with `skipFallback: true` so foreign names never leak to domestic DNS) for low latency and Russian GeoDNS answers.
+Foreign names resolve over TCP through `proxy`: plain UDP DNS to `8.8.8.8` is often blocked or hijacked on restricted networks, and UDP-over-VLESS relay is slower to warm up than TCP. Russian domains resolve directly over TCP via domestic DNS (`77.88.8.8`) for low latency and Russian GeoDNS answers; foreign names never fall back to domestic DNS.
 
-This server handles only the user's traffic. Because the proxy outbound's `server` is already the pre-resolved IPv4 literal `dial`, neither engine ever forms a DNS bootstrap loop (`#538`) or hits its own WFP DNS leak filter while dialling the proxy.
+This server handles only the user's traffic. Because the proxy outbound's `server` is already the pre-resolved IPv4 literal `dial`, the engine never forms a DNS bootstrap loop (`#538`).
 
 ### 3.4 Route rules
 
-The sing-box rules are checked in this order (and single-outbound Xray profiles apply the same policy):
+The sing-box rules are checked in this order:
 
 1. `action: sniff` reads the domain name from the connection, so that domain rules work.
 2. `action: hijack-dns` takes DNS queries into the core's split TCP DNS.
 3. Multicast and broadcast (`224.0.0.0/4`, `255.255.255.255/32`) are rejected/dropped before hitting the tunnel.
-4. `udp:443` (QUIC/HTTP3) is rejected on TCP-based proxies (sing-box VLESS/Trojan and Xray non-Hysteria profiles) so Chromium falls back cleanly to TCP/HTTPS instead of stalling on `xtls-rprx-vision` UDP/443 rejections.
+4. `udp:443` (QUIC/HTTP3) is rejected on TCP-based proxies (VLESS/Trojan) so Chromium falls back cleanly to TCP/HTTPS instead of stalling on `xtls-rprx-vision` UDP/443 rejections.
 5. `ip_is_private: true` (RFC1918/link-local LAN ranges) goes to `direct`.
 6. Russian domains (`ru_routing::singbox_domain_suffixes()`) and the embedded RIPE NCC `RU` IPv4 CIDR slice (`ru_routing::ipv4_cidrs()`) go to `direct`.
 
@@ -239,7 +232,7 @@ Everything else goes to `final: "proxy"`.
 
 ### 3.5 Validation before use
 
-The module writes the selected plan to `singbox_config.json`. The sing-box branch runs `sing-box check -c <file>` for diagnostics if the tunnel fails to start and the process exited early or emitted a new log entry. The Xray branch instead validates the generated configuration before changing the current tunnel.
+The module writes the configuration to `singbox_config.json` and runs `sing-box check -c <file>` for diagnostics if the tunnel fails to start and the process exited early or emitted a new log entry.
 
 ---
 
@@ -313,7 +306,7 @@ If the epoch is unchanged, `connect()`:
 
 `bring_up()` runs these steps in order:
 
-1. `ensure_binaries_present()` checks that the required engine binary (`unidtk-vpn-core.exe` or `unidtk-xray-core.exe`) and `vpn-helper.exe` exist.
+1. `ensure_binaries_present()` checks that the single engine binary (`unidtk-vpn-core.exe`) and `vpn-helper.exe` exist.
 2. A thread reads the current public IP without the tunnel. This is the baseline for later comparison. It runs in parallel with everything below. The proxy's own hostname is resolved to an IPv4 literal on a second thread beside it (`resolve_ipv4`, 4-second bound) for both engines; if a prior dead tunnel was stopped during `bring_up()`, one clean retry runs after `wait_until_stopped()` before failing.
 3. `perform_stop()` fires the stop protocol (skipped on a clean cold state), and `wait_until_stopped` waits for it, at most 10 s of the budget. If the wait times out, the connect fails with `previous VPN processes did not shut down in time`.
 4. `active_happ_tun_present()` refuses to continue if a Happ tunnel is active (Step 7).
@@ -352,7 +345,7 @@ With this attribute Windows does not create a console window for the process, so
 
 ### 6.1 `start`
 
-A native Xray plan takes the validated stdin path described in Step 3. This example shows the sing-box branch only.
+The helper only starts the single bundled `sing-box` engine from the validated `singbox_config.json`. A stale pre-upgrade `unidtk-xray-v2` plan is rejected so the module can reconnect and regenerate a native sing-box configuration.
 
 ```rust
 match Command::new(&exe)

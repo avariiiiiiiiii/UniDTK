@@ -70,11 +70,6 @@ pub fn models_dir() -> PathBuf {
 /// (such as Happ's `happd.exe`, which terminates stock `sing-box.exe` processes by
 /// filename at logon) cannot kill UniDTK's tunnel.
 pub const VPN_CORE_EXE_NAME: &str = "unidtk-vpn-core.exe";
-/// The app's pinned, independent native Xray runtime. No lookup in another VPN.
-pub const XRAY_CORE_EXE_NAME: &str = "unidtk-xray-core.exe";
-pub fn xray_exe() -> PathBuf {
-    install_dir().join(XRAY_CORE_EXE_NAME)
-}
 
 /// The bundled sing-box binary: **only** next to the program.
 ///

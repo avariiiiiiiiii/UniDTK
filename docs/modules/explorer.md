@@ -134,6 +134,8 @@ The status bar shows `N objects`, and with a selection `selected: N (bytes)`, wh
 
 Double-click or `Enter` opens the focused item: a folder navigates, and a file calls `open_path_default`, which uses `ShellExecuteW` with the `open` verb. A failure becomes an error toast.
 
+When the shell asks for a file or folder picker (`Widget::can_pick_files` / `Widget::start_file_pick`), the Explorer opens the same canvas overlay in picker mode with a bottom bar (`explorer-picker-bar`, `hit:exp-pick-confirm`, `hit:exp-pick-cancel`). A single click selects; double-click or `Enter` confirms a file, a folder picker can confirm a selected folder or the current folder, and non-folder rows are dimmed. Escape, outside press and the close button cancel, and the result returns through `Act::complete_file_pick`. Opening a file path selects and scrolls that file into view (`pending_reveal_file`).
+
 `open_terminal` opens the folder of the item (or the current folder) with Windows Terminal `wt -d`, then PowerShell, then `cmd /K`:
 
 - PowerShell receives the folder through the environment variable `UNIDTK_TERM_DIR` instead of interpolating it into a command string (#135);

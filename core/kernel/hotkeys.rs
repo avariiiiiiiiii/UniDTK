@@ -55,7 +55,7 @@ impl HotkeyScope {
     fn admits(self, foreground: ForegroundClass) -> bool {
         match self {
             HotkeyScope::Global => true,
-            HotkeyScope::Desktop => !matches!(foreground, ForegroundClass::Foreign),
+            HotkeyScope::Desktop => matches!(foreground, ForegroundClass::Desktop | ForegroundClass::Shell),
         }
     }
 }
@@ -183,7 +183,7 @@ struct LayoutSwitchTracker {
 }
 
 impl LayoutSwitchTracker {
-    const GRACE: std::time::Duration = std::time::Duration::from_millis(220);
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(350);
 
     fn reset_win_space(&mut self) {
         self.win_space_active = false;
@@ -550,6 +550,9 @@ enum ForegroundClass {
     /// Desktop: our wallpaper window is a child of WorkerW, so it does not
     /// receive the foreground; only the hook delivers keyboard input. This is the normal shell context.
     Desktop,
+    /// Windows' transient `Win+Space` input-language switcher overlay: keys stay with Windows,
+    /// and UniDTK's focused text field is NOT blurred.
+    InputSwitcher,
     /// Another application: the user has left the shell.
     Foreign,
 }
@@ -559,14 +562,17 @@ impl ForegroundClass {
         match self {
             ForegroundClass::Shell => "shell",
             ForegroundClass::Desktop => "desktop",
+            ForegroundClass::InputSwitcher => "input-switcher",
             ForegroundClass::Foreign => "foreign",
         }
     }
 }
 
-fn classify_foreground_pid(pid: u32, desktop_class: bool) -> ForegroundClass {
+fn classify_foreground_pid(pid: u32, desktop_class: bool, input_switcher_class: bool) -> ForegroundClass {
     if pid == std::process::id() || is_host_pid(pid) {
         ForegroundClass::Shell
+    } else if input_switcher_class {
+        ForegroundClass::InputSwitcher
     } else if desktop_class {
         ForegroundClass::Desktop
     } else {
@@ -585,7 +591,11 @@ fn foreground_class() -> ForegroundClass {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32));
-        classify_foreground_pid(pid, crate::input::is_desktop_class(fg))
+        classify_foreground_pid(
+            pid,
+            crate::input::is_desktop_class(fg),
+            crate::input::is_input_switch_class(fg),
+        )
     }
 }
 
@@ -1264,6 +1274,7 @@ mod input_safety_tests {
     // records. No physical keys are synthesized and no hook is installed.
     #[test]
     fn foreign_input_and_system_pairs_are_never_stolen() {
+        let _guard = crate::host_supervisor::test_lock();
         TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::Foreign)));
         let callback = |vk, msg| unsafe {
             let record = KBDLLHOOKSTRUCT { vkCode: vk, scanCode: 28, ..Default::default() };
@@ -1305,6 +1316,7 @@ mod input_safety_tests {
     // session 138): consumed, one action, the Start menu masked, the release kept.
     #[test]
     fn win_e_opens_the_shell_explorer_over_every_window() {
+        let _guard = crate::host_supervisor::test_lock();
         // Win+E is the Explorer module's, not the kernel's.
         let explorer = unidtk_mod_explorer::create_module();
         register_module_hotkeys(explorer.hotkeys());
@@ -1333,9 +1345,11 @@ mod input_safety_tests {
 
     #[test]
     fn hotkeys_treat_host_pid_as_shell_and_forward_lossless_keys_via_try_send() {
+        let _guard = crate::host_supervisor::test_lock();
         set_host_pid(55555);
         assert!(is_host_pid(55555));
-        assert!(matches!(classify_foreground_pid(55555, true), ForegroundClass::Shell));
+        assert!(matches!(classify_foreground_pid(55555, true, false), ForegroundClass::Shell));
+        assert!(matches!(classify_foreground_pid(99999, false, true), ForegroundClass::InputSwitcher));
         clear_host_pid(55555);
         assert!(!is_host_pid(55555));
 
@@ -1569,10 +1583,29 @@ mod input_safety_tests {
             0x20,
             false,
             Modifiers::default(),
-            t0 + std::time::Duration::from_millis(300),
+            t0 + std::time::Duration::from_millis(400),
             true,
         );
         assert!(!s6.suppress_foreign_blur);
+    }
+
+    #[test]
+    fn input_switcher_foreground_preserves_input_focus_without_blur() {
+        let _guard = crate::host_supervisor::test_lock();
+        KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
+        reset_input_focus("test");
+        INPUT_FOCUSED.store(true, Ordering::SeqCst);
+        TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::InputSwitcher)));
+        let callback = |vk, msg| unsafe {
+            let record = KBDLLHOOKSTRUCT { vkCode: vk, scanCode: 0, ..Default::default() };
+            keyboard_hook_proc(0, WPARAM(msg as usize), LPARAM(&record as *const _ as isize)).0
+        };
+        assert_ne!(callback(0x20, WM_KEYDOWN), 1, "keys stay with Windows switcher");
+        assert!(INPUT_FOCUSED.load(Ordering::SeqCst), "Windows input switcher must not blur desk field");
+        assert_ne!(callback(0x20, WM_KEYUP), 1);
+        assert!(INPUT_FOCUSED.load(Ordering::SeqCst));
+        TEST_FOREGROUND.with(|slot| slot.set(None));
+        reset_input_focus("test");
     }
 
     #[test]

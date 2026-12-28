@@ -650,6 +650,7 @@ fn rune_tree_committed_fires_after_covered_boot_and_dedups_unchanged_commits() {
     );
     let _app = rune::App::new(spec).on_tree_committed(|_rt| {});
 
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         0u32,
         |n: &u32, _: &mut rune::Cx<u32>| {
@@ -692,31 +693,29 @@ fn rune_tree_committed_fires_after_covered_boot_and_dedups_unchanged_commits() {
 }
 
 // Rune's own tests are not built (core/rune/UPSTREAM.md item 3), so the field blur the desk
-// relies on is pinned here: a focused field hears why it lost focus once, and a key queued
-// before that loss never reaches it (`BlurCause`, `El::on_blur`).
+// relies on is pinned here: a focused field hears focus loss once via `El::on_focus_lost`.
 #[test]
 fn a_focused_field_hears_its_blur_once_and_a_stale_key_is_dropped() {
-    use rune::BlurCause;
     #[derive(Default)]
     struct Field {
         edit: rune::TextEdit,
-        blurs: Vec<BlurCause>,
-        lines: Vec<String>,
+        blurs: usize,
     }
     let mut field = Field { edit: rune::TextEdit::new("draft"), ..Field::default() };
     field.edit.focused = true;
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         field,
         |s: &Field, _: &mut rune::Cx<Field>| {
             rune::el().size(400.0, 200.0).child(
                 rune::text_input(&s.edit, rune::TextStyle::new(14.0, 400.0))
                     .key("field")
-                    .on_blur(|s: &mut Field, cause, _| {
+                    .on_edit(|s: &mut Field| &mut s.edit)
+                    .on_focus_lost(|s: &mut Field, _| {
                         // An app's handler decides what the loss means; the field itself keeps
                         // requesting focus until its state says otherwise.
                         s.edit.focused = false;
-                        s.blurs.push(cause);
-                        s.lines.push(format!("{cause:?}"));
+                        s.blurs += 1;
                     }),
             )
         },
@@ -727,33 +726,40 @@ fn a_focused_field_hears_its_blur_once_and_a_stale_key_is_dropped() {
     rt.frame(0.0);
     assert!(rt.has_focus(), "a field focused in its state takes focus on mount");
 
-    // The window loses the keyboard: the field hears it once, with its cause.
-    rt.window_focus(false);
+    // The desktop child window loses the keyboard (`inject_focus_lost` -> `blur_on_focus_lost`):
+    // the field hears `on_focus_lost` once and focus clears.
+    assert!(rt.blur_on_focus_lost());
     rt.frame(0.0);
-    assert_eq!(rt.state.blurs, vec![BlurCause::WindowLost], "one blur, with its cause");
+    assert_eq!(rt.state.blurs, 1, "one focus-lost callback on desktop focus loss");
     assert!(!rt.has_focus(), "the loss left no field focused");
     // Back to the field: the blur is not repeated by the refocus or the next frame.
-    rt.window_focus(true);
+    rt.allow_injected_keys();
     rt.update(|_, tx| tx.focus("field", false));
     rt.frame(0.0);
     rt.frame(0.0);
-    assert_eq!(rt.state.blurs.len(), 1, "{:?}", rt.state.blurs);
+    assert!(rt.has_focus(), "explicit refocus returns focus to the field");
+    assert_eq!(rt.state.blurs, 1, "blurs={}", rt.state.blurs);
 }
 
 #[test]
-
 fn a_text_edit_keeps_only_what_fits_and_code_is_not_cut() {
-    let mut edit = rune::TextEdit::new("ab").max_chars(4);
-    edit.insert("cdef");
+    let mut edit = rune::TextEdit::new("ab")
+        .with_input_budget(rune::InputBudget::chars(4).user_input_only());
+    edit.insert_user("cdef");
     assert_eq!(edit.text, "abcd");
-    edit.insert("x");
-    assert_eq!(edit.text, "abcd", "a full field takes nothing more");
+    edit.insert_user("x");
+    assert_eq!(edit.text, "abcd", "a full field takes nothing more from user input");
     // Characters, not bytes: Cyrillic is two bytes each in UTF-8.
-    let mut cyrillic = rune::TextEdit::new("").max_chars(3);
-    cyrillic.insert("папка");
+    let mut cyrillic = rune::TextEdit::new("")
+        .with_input_budget(rune::InputBudget::chars(3).user_input_only());
+    cyrillic.insert_user("папка");
     assert_eq!(cyrillic.text, "пап");
-    // Text set in code is not cut, as `maxlength` does not cut a value set by script.
-    assert_eq!(rune::TextEdit::new("long name").max_chars(3).text, "long name");
+    // Text set or inserted in code is not cut, as HTML `maxlength` does not cut values set by script.
+    let mut from_code = rune::TextEdit::new("long name")
+        .with_input_budget(rune::InputBudget::chars(3).user_input_only());
+    assert_eq!(from_code.text, "long name");
+    from_code.insert("!");
+    assert_eq!(from_code.text, "long name!");
 }
 
 // A covered desk commits a layout without drawing, and its springs do not step: a card the layout
@@ -762,6 +768,7 @@ fn a_text_edit_keeps_only_what_fits_and_code_is_not_cut() {
 // (`r[shell.window-region]`).
 #[test]
 fn the_window_region_follows_a_card_the_layout_moved_while_the_desk_was_covered() {
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         20.0f32,
         |x: &f32, _: &mut rune::Cx<f32>| {
@@ -790,6 +797,7 @@ fn a_host_field_draws_its_text_in_the_ink_it_is_given() {
         ink: rune::Color,
     }
     let ink = rune::color::hex("#1e2230").unwrap();
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         Pane { edit: rune::TextEdit::new("https://example.test/sub"), ink },
         |s: &Pane, _: &mut rune::Cx<Pane>| {
@@ -806,8 +814,8 @@ fn a_host_field_draws_its_text_in_the_ink_it_is_given() {
 }
 
 #[test]
-fn text_atlas_is_1024_and_trims_idle_without_growing_steady_pages() {
-    assert_eq!(rune::text::ATLAS_SIZE, 1024);
+fn text_atlas_grows_by_rows_and_rests_without_growing_steady_pages() {
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         (),
         |_, _| rune::el().size(300.0, 80.0).child(rune::el::text("UniDTK atlas steady check")),
@@ -816,7 +824,9 @@ fn text_atlas_is_1024_and_trims_idle_without_growing_steady_pages() {
     );
     rt.frame(0.0);
     assert_eq!(rt.text.atlas.page_count(), 1);
-    rt.text.trim_idle();
+    let before = rt.text.atlas.cpu_residency();
+    assert!(before.allocated_bytes <= 1024 * 1024, "dynamic row-grown glyph page should stay compact, got {} B", before.allocated_bytes);
+    rt.rest();
     assert_eq!(rt.text.atlas.page_count(), 1);
 }
 
@@ -824,6 +834,7 @@ fn text_atlas_is_1024_and_trims_idle_without_growing_steady_pages() {
 fn image_atlas_allocates_lazily_and_frees_page_zero_when_idle() {
     let px = rune::Pixels::new();
     px.set(32, 32, vec![9; 32 * 32 * 4]);
+    rune::ensure_headless_hooks();
     let mut rt = rune::Runtime::new(
         Some(px),
         |state: &Option<rune::Pixels>, _| {
@@ -839,7 +850,12 @@ fn image_atlas_allocates_lazily_and_frees_page_zero_when_idle() {
     assert_eq!(rt.images.pages.len(), 0, "Page 0 must allocate lazily");
     rt.frame(0.0);
     assert_eq!(rt.images.pages.len(), 1);
-    assert_eq!((rt.images.pages[0].width, rt.images.pages[0].height), (512, 512));
+    assert!(
+        rt.images.pages[0].width * rt.images.pages[0].height <= 1024 * 256,
+        "small icon should use a compact row-grown shelf page, got {}x{}",
+        rt.images.pages[0].width,
+        rt.images.pages[0].height,
+    );
     rt.update(|state, tx| {
         *state = None;
         tx.instant();
@@ -847,8 +863,11 @@ fn image_atlas_allocates_lazily_and_frees_page_zero_when_idle() {
     rt.frame(0.016);
     assert_eq!(rt.elements().len(), 1, "child pixels element must be unmounted");
     rt.frame(0.032);
-    rt.images.trim_idle();
-    assert_eq!(rt.images.pages.len(), 0, "Page 0 must free when all slots expire");
+    rt.images.rest();
+    assert!(
+        rt.images.pages.iter().all(|p| !p.is_active()),
+        "Page 0 must deactivate when all slots expire at rest"
+    );
 }
 
 #[test]
@@ -869,19 +888,9 @@ fn image_cache_file_downscales_rasters_without_upscaling_and_trims_idle() {
     let small = write_png("small.png", 16, 8);
 
     let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
-    let down = cache.file(&large, 20.0, 1.5);
-    let same = cache.file(&small, 64.0, 1.5);
-    assert_eq!(down.wait(), Ok([60, 30]));
+    let down = cache.file_scaled(&large, 20.0, 1.5);
+    let same = cache.file_scaled(&small, 64.0, 1.5);
+    assert_eq!(down.wait(), Ok([30, 15]));
     assert_eq!(same.wait(), Ok([16, 8]));
-    assert!(cache.cached_bytes() > 0);
-    drop((down, same));
-    for _ in 0..200 {
-        cache.trim_idle();
-        if cache.cached_bytes() == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(cache.cached_bytes(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

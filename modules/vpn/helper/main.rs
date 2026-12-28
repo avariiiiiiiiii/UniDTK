@@ -193,7 +193,9 @@ fn start_in(dir: &Path) -> i32 {
 }
 
 fn is_our_core(path: &str) -> bool {
-    [singbox_exe(), unidtk_api::paths::xray_exe()].iter()
+    let legacy_xray = unidtk_api::paths::install_dir().join("unidtk-xray-core.exe");
+    [singbox_exe(), legacy_xray]
+        .iter()
         .any(|exe| path.eq_ignore_ascii_case(&exe.to_string_lossy()))
 }
 
@@ -211,45 +213,24 @@ fn start_in_locked(dir: &Path, logs: &Path) -> i32 {
         }
     }
 
-    // No executable, listeners or log path are taken from the profile. Read
-    // the plan once, then validate it again and send the generated JSON on stdin.
+    // Refuse symlinks/oversized files and stale pre-upgrade legacy Xray plan wrappers.
     use std::os::windows::fs::MetadataExt;
-    if !std::fs::symlink_metadata(&config).is_ok_and(|m|
-        m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 2 * 1024 * 1024) {
-        helper_log_in(dir,"start: invalid VPN plan file");
+    if !std::fs::symlink_metadata(&config).is_ok_and(|m| {
+        m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 2 * 1024 * 1024
+    }) {
+        helper_log_in(dir, "start: invalid VPN config file");
         return 1;
     }
-    let Some(plan) = std::fs::read(&config).ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-        helper_log_in(dir,"start: invalid VPN plan JSON");
+    let Some(plan) = std::fs::read(&config)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        helper_log_in(dir, "start: invalid VPN config JSON");
         return 1;
     };
     if plan.get("engine").is_some() {
-        let xray = unidtk_api::paths::xray_exe();
-        if !xray.exists() {
-            helper_log_in(dir, &format!("start: Xray not found at {}", xray.display()));
-            return 1;
-        }
-        let core_log = dir.join("singbox.log");
-        rotate(&core_log, CORE_LOG_LIMIT);
-        ensure_firewall_rule(dir, &xray);
-        let flags = CREATE_NO_WINDOW | DETACHED_PROCESS | NORMAL_PRIORITY_CLASS;
-        return match unidtk_mod_vpn::xray_core::start_plan_with_log(&plan, flags, Some(&core_log)) {
-            Ok(mut child) => {
-                if std::fs::write(dir.join("vpn_core.pid"), child.id().to_string()).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    helper_log_in(dir,"start: native VPN PID write failed; child stopped");
-                    return 1;
-                }
-                helper_log_in(dir,&format!("start: spawned Xray pid {}", child.id()));
-                0
-            }
-            Err(err) => {
-                helper_log_in(dir, &format!("start: Xray launch or validation failed: {err}"));
-                1
-            }
-        };
+        helper_log_in(dir, "start: legacy Xray plan rejected; reconnect to generate sing-box config");
+        return 1;
     }
 
     let exe = singbox_exe();
@@ -592,7 +573,7 @@ fn sweep_orphaned_cores(data: &Path) -> usize {
             // Narrow the candidate list before opening process handles. The
             // full installed path is still verified on the opened handle.
             let candidate = name.eq_ignore_ascii_case(unidtk_api::paths::VPN_CORE_EXE_NAME)
-                || name.eq_ignore_ascii_case(unidtk_api::paths::XRAY_CORE_EXE_NAME);
+                || name.eq_ignore_ascii_case("unidtk-xray-core.exe");
             if candidate && pid != 0 && pid != std::process::id() {
                 match terminate_matching_process(pid, is_our_core) {
                     Ok(TerminateOutcome::Terminated) => swept += 1,

@@ -1,0 +1,45 @@
+[package]
+name = "rune-shell"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Desktop and platform shell integrations (clipboard, credentials, desktop pointer, drag-out, file dialogs, handoff, jump lists, login items, message dialogs, native menus, hosted native views, open path/URL, anchored popups, popup menus, power, printing, session lock, share sheets, global shortcuts, Spotlight, system materials, taskbar, and system tray) for Rune."
+
+[features]
+default = ["desktop-shell", "png", "text-edit"]
+dbus = ["rune-el/dbus", "rune-host/dbus"]
+desktop-shell = ["rune-el/desktop-shell", "rune-host/desktop-shell"]
+devtools = ["json", "rune-el/devtools", "rune-host/devtools"]
+hot = ["devtools", "rune-host/hot"]
+json = ["rune-core/json", "rune-el/json", "rune-host/json"]
+macos-backdrop = ["desktop-shell"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog"]
+png = ["rune-image/png", "rune-transfer/png", "rune-host/png"]
+test-hooks = ["rune-el/test-helpers", "rune-host/test-hooks"]
+text-edit = ["rune-el/text-edit", "rune-host/text-edit"]
+tooling = ["devtools", "rune-el/tooling", "rune-host/tooling"]
+windows-system-material = ["desktop-shell", "rune-host/windows-system-material"]
+x11 = ["rune-window/x11", "rune-transfer/x11", "rune-host/x11"]
+
+[dependencies]
+raw-window-handle = { workspace = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-gpu = { workspace = true }
+rune-host = { workspace = true }
+rune-image = { workspace = true }
+rune-motion = { workspace = true }
+rune-staging = { workspace = true }
+rune-transfer = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+rune-window = { workspace = true, features = ["windows"] }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+doctest = false
+test = false

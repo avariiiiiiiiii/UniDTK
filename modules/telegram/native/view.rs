@@ -104,7 +104,7 @@ pub(crate) fn strip(v: &View<'_>, model: &Rc<RefCell<Model>>) -> El {
                 .justify_center()
                 .fill(accent.alpha(0.22))
                 .child(text("TG").font(TextStyle::new(15.0, 700.0).family(family(v.theme))).color(v.ink))
-                .on_press_tx(v.on::<Telegram>(|_t, act| act.open())),
+                .on_press(v.on::<Telegram>(|_t, act| act.open())),
         );
     }
     bar
@@ -123,7 +123,7 @@ fn strip_avatar(v: &View<'_>, model: &Model, chat: &Chat, side: f32) -> El {
         .hover_fill(v.ink.alpha(0.10))
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .on_drawn_layout_tx(track_layout(v, strip_key))
-        .on_press_tx(v.on::<Telegram>(move |t, act| {
+        .on_press(v.on::<Telegram>(move |t, act| {
             t.menu_anchor.forget(&format!("telegram-chat:{id}"));
             t.open_chat(id.clone(), title.clone(), act);
             act.open();
@@ -220,7 +220,7 @@ pub(crate) fn panel(v: &View<'_>, widget: &Telegram) -> El {
         .drawn_rect_into(&widget.menu_anchor.drawn)
         .absolute(0.0, 0.0)
         .size(v.frame.w, v.frame.h)
-        .on_press_tx(v.on::<Telegram>(|t, act| {
+        .on_press(v.on::<Telegram>(|t, act| {
             if t.model.borrow().show_accounts {
                 t.dismiss_accounts(act);
             } else if t.model.borrow().chat_menu_for.is_some() {
@@ -333,7 +333,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                 .truncate(),
         )
         .on_drawn_layout_tx(track_key(v, "telegram-account-btn"))
-        .on_press_tx(v.on::<Telegram>(|t, act| {
+        .on_press(v.on::<Telegram>(|t, act| {
             if t.model.borrow().show_accounts {
                 t.dismiss_accounts(act);
                 return;
@@ -418,20 +418,18 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                 .hover_fill(ink.alpha(0.12))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text("×").font(TextStyle::new(13.0, 500.0).family(body)).color(ink.alpha(0.65)))
-                .on_press_tx(v.on::<Telegram>(|t, act| {
+                .on_press(v.on::<Telegram>(|t, act| {
                     t.search.replace_text("");
                     t.on_sidebar_search_changed("", act);
                 })),
         );
     }
 
-    let mut tabs = row()
-        .key("telegram-folder-tabs")
-        .w_full()
+    let mut tab_strip = row()
         .px(8.0)
-        .py(6.0)
-        .gap(3.0)
-        .flex_wrap();
+        .py(5.0)
+        .gap(4.0)
+        .items_center();
     let accent = v.accent_ink();
     for (title, tab, unread) in model.ordered_tabs() {
         let active = model.active_tab == tab;
@@ -445,10 +443,11 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         } else {
             title
         };
-        tabs = tabs.child(
+        tab_strip = tab_strip.child(
             el().key(tab_key.clone())
-                .px(7.0)
-                .py(3.0)
+                .shrink_by(0.0)
+                .px(8.0)
+                .py(3.5)
                 .radius(7.0)
                 .max_w(140.0)
                 .fill(if active { accent.alpha(0.20) } else { ink.alpha(0.05) })
@@ -462,9 +461,32 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
                         .single_line()
                         .truncate(),
                 )
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.set_tab(tab, act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.set_tab(tab, act))),
         );
     }
+    let tabs_scroll = widget.tabs_scroll.clone();
+    let tabs = el()
+        .key("telegram-folder-tabs")
+        .w_full()
+        .h(34.0)
+        .shrink_by(0.0)
+        .scroll_x()
+        .on_scroll_offset(move |at: rune::ScrollPos| tabs_scroll.set((at.offset[0], at.max[0])))
+        .on_wheel(v.on_wheel::<Telegram>(|t, ev, act| {
+            let (cur, max) = t.tabs_scroll.get();
+            if max <= 0.5 {
+                return false;
+            }
+            let delta = if ev.dx.abs() > ev.dy.abs() { -ev.dx } else { -ev.dy };
+            if delta.abs() < 0.01 {
+                return false;
+            }
+            let next = (cur + delta).clamp(0.0, max);
+            t.tabs_scroll.set((next, max));
+            act.tx.scroll_to("telegram-folder-tabs", next, 0.0);
+            true
+        }))
+        .child(tab_strip);
 
     let chat = chat_list(model, &widget.chat_offset, &widget.search, body, ink)
         .on_drawn_layout_tx(track_key(v, "telegram-chat-scroll"));
@@ -684,7 +706,7 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
             .child(av)
             .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom))
             .on_drawn_layout_tx(track_layout(v, row_key.clone()))
-            .on_press_tx(v.on::<Telegram>(move |t, act| {
+            .on_press(v.on::<Telegram>(move |t, act| {
                 t.open_chat(id.clone(), open_title.clone(), act);
             }))
             .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, pt, act| {
@@ -777,7 +799,7 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .label("К последним сообщениям")
                 .child(text("↓").font(TextStyle::new(15.0, 600.0).family(body)).color(ink))
-                .on_press_tx(v.on::<Telegram>(|t, act| t.scroll_to_latest(act))),
+                .on_press(v.on::<Telegram>(|t, act| t.scroll_to_latest(act))),
         );
     }
     pane = pane.child(thread_wrap);
@@ -848,7 +870,7 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
                     .color(v.theme.status_error).grow(1.0).min_w(0.0).single_line().truncate())
                 .child(text("×").font(TextStyle::new(13.0, 600.0).family(body))
                     .color(v.theme.status_error))
-                .on_press_tx(v.on::<Telegram>(|t, act| {
+                .on_press(v.on::<Telegram>(|t, act| {
                     t.model.borrow_mut().error = None;
                     act.redraw();
                 })));
@@ -992,7 +1014,7 @@ fn empty_thread(v: &View<'_>, body: Family, ink: Color) -> El {
                 .hover_fill(v.accent_ink().alpha(0.24))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text("★ Открыть Избранное").font(TextStyle::new(12.0, 500.0).family(body)).color(v.accent_ink()).single_line())
-                .on_press_tx(v.on::<Telegram>(|t, act| t.open_saved_messages(act))),
+                .on_press(v.on::<Telegram>(|t, act| t.open_saved_messages(act))),
         )
 }
 
@@ -1082,7 +1104,7 @@ fn topic_row(v: &View<'_>, topic: &ForumTopic, body: Family, ink: Color) -> El {
                 .child(text(topic.unread.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(v.theme.on_accent).single_line()),
         );
     }
-    r.on_press_tx(v.on::<Telegram>(move |t, act| t.open_topic(chosen.clone(), act)))
+    r.on_press(v.on::<Telegram>(move |t, act| t.open_topic(chosen.clone(), act)))
 }
 
 fn in_chat_search_bar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
@@ -1145,7 +1167,7 @@ fn pin_bar(v: &View<'_>, pinned: &Message, body: Family) -> El {
     text(format!("Закреплено · {preview}")).key("telegram-pin-bar")
         .font(TextStyle::new(11.0, 500.0).family(body)).color(v.accent_ink())
         .single_line().truncate().label("Перейти к закреплённому сообщению")
-        .on_press_tx(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)))
+        .on_press(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)))
 }
 
 fn thread_view(
@@ -1217,15 +1239,19 @@ fn thread_view(
                     ),
             );
         if !model.loading_older {
-            load_btn = load_btn.on_press_tx(v.on::<Telegram>(|t, act| t.load_older(act)));
+            load_btn = load_btn.on_press(v.on::<Telegram>(|t, act| t.load_older(act)));
         }
         viewport = viewport.child(load_btn);
     }
 
     let viewport = read.viewport(viewport);
     let can_export = model.find_chat(chat_id).is_some_and(|chat| !chat.protected);
-    let last_read = model.find_chat(chat_id).and_then(|c| c.last_read_inbox_id.as_deref())
-        .and_then(|id| id.parse::<u64>().ok());
+    let last_read = model.find_chat(chat_id).and_then(|c| {
+        c.last_read_inbox_id
+            .as_deref()
+            .and_then(|id| id.parse::<u64>().ok())
+            .or((c.unread > 0).then_some(0))
+    });
     let first = model.first_unread.clone();
     let show_sender = model.find_chat(chat_id).is_some_and(|c| c.kind != "private");
     let last_read_outbox = model.find_chat(chat_id).and_then(|c| c.last_read_outbox_id.clone());
@@ -1375,7 +1401,7 @@ fn media_tile(v: &View<'_>, msg: &Message, side: f32, body: Family, ink: Color) 
     };
     let media_track = format!("telegram-media:{}", msg.id);
     cell.on_drawn_layout_tx(track_layout(v, media_track))
-        .on_press_tx(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)))
+        .on_press(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)))
         .on_secondary_press_local(v.on_secondary::<Telegram>(
             move |t, pt, act| t.open_message_menu(&menu_id, pt, act)))
 }
@@ -1468,7 +1494,7 @@ fn message_row(
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text(sender.to_string()).font(TextStyle::new(10.5, 600.0).family(body)).color(accent).single_line().truncate())
                 .child(text(quote.to_string()).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.68)).single_line().truncate())
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.jump_to_message(jump_id.clone(), act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.jump_to_message(jump_id.clone(), act))),
         );
     }
 
@@ -1554,7 +1580,7 @@ fn message_text(v: &View<'_>, message: &Message, reveal_spoilers: bool, can_expo
                     .font(TextStyle::new(10.5, 500.0).family(body))
                     .color(accent.alpha(0.85))
                     .single_line()
-                    .on_press_tx(v.on::<Telegram>(move |t, act| {
+                    .on_press(v.on::<Telegram>(move |t, act| {
                         let mut m = t.model.borrow_mut();
                         m.revealed_spoilers.insert(sid.clone());
                         m.revision += 1;
@@ -1589,7 +1615,7 @@ fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: 
         let mut surface = el().key(format!("telegram-media:{}", msg.id)).size(w, h)
             .instant_changes().radius(9.0).items_center().justify_center()
             .fill(ink.alpha(0.055))
-            .on_press_tx(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)));
+            .on_press(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)));
         for path in [msg.attachment_path.as_deref(), msg.thumbnail_path.as_deref()].into_iter().flatten() {
             if let Some(img) = v.image_file(path, w) {
                 if img.error().is_none() {
@@ -1659,7 +1685,7 @@ fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: 
                 .child(text(primary).font(TextStyle::new(12.0, 500.0).family(body)).color(ink).single_line().truncate())
                 .child(text(meta_parts.join(" · ")).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.58)).single_line().truncate()),
         )
-        .on_press_tx(v.on::<Telegram>(move |t, act| {
+        .on_press(v.on::<Telegram>(move |t, act| {
             t.activate_media(mid.clone(), act);
         }));
 
@@ -1673,7 +1699,7 @@ fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: 
                 .hover_fill(ink.alpha(0.14))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text("↗").font(TextStyle::new(12.0, 600.0).family(body)).color(ink.alpha(0.7)))
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.reveal_local_file(p.clone(), act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.reveal_local_file(p.clone(), act))),
         );
     }
     card
@@ -1706,7 +1732,7 @@ fn message_footer(v: &View<'_>, msg: &Message, is_read: bool, body: Family, ink:
             let id = msg.id.clone();
             foot = foot.child(text("Повторить").key(format!("telegram-retry:{}", msg.id))
                 .font(TextStyle::new(10.5, 600.0).family(body)).color(v.theme.status_error).single_line()
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.retry_failed(id.clone(), act))));
+                .on_press(v.on::<Telegram>(move |t, act| t.retry_failed(id.clone(), act))));
         }
         let (tick, color) = match msg.sending_state.as_deref() {
             Some("pending") => ("◷", ink.alpha(0.5)),
@@ -1743,7 +1769,7 @@ fn reaction_chip(v: &View<'_>, message_id: &str, reaction: &Reaction, body: Fami
                 .color(if reaction.chosen { accent } else { ink.alpha(0.78) })
                 .single_line(),
         )
-        .on_press_tx(v.on::<Telegram>(move |t, act| t.toggle_reaction(mid.clone(), item.clone(), act)))
+        .on_press(v.on::<Telegram>(move |t, act| t.toggle_reaction(mid.clone(), item.clone(), act)))
 }
 
 fn inline_keyboard(v: &View<'_>, message_id: &str, rows: &[Vec<InlineButton>], body: Family, ink: Color) -> El {
@@ -1767,7 +1793,7 @@ fn inline_keyboard(v: &View<'_>, message_id: &str, rows: &[Vec<InlineButton>], b
                     .hover_fill(ink.alpha(0.16))
                     .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                     .child(text(label).font(TextStyle::new(11.5, 500.0).family(body)).color(ink.alpha(0.9)).single_line().truncate())
-                    .on_press_tx(v.on::<Telegram>(move |t, act| {
+                    .on_press(v.on::<Telegram>(move |t, act| {
                         if let Some(u) = &url {
                             t.open_link(u, act);
                         } else if let Some(d) = &data {
@@ -1803,7 +1829,7 @@ fn mention_popup(v: &View<'_>, members: &[Member], frame: Placement, pose: Morph
                 .hover_fill(ink.alpha(0.09)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text(member.name.clone()).font(TextStyle::new(12.0, 500.0).family(body)).color(ink).single_line().truncate())
                 .child(text(sub).font(TextStyle::new(11.0, 400.0).family(body)).color(ink.alpha(0.5)).single_line().truncate())
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.insert_mention(pick.clone(), act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.insert_mention(pick.clone(), act))),
         );
     }
     unidtk_shell::surface::clip_el("telegram-mention-clip", frame, pose, list)
@@ -1903,7 +1929,7 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
                 .font(TextStyle::new(14.5, 600.0).family(body))
                 .color(if can_send { v.theme.on_accent } else { ink.alpha(0.42) }),
         )
-        .on_press_tx(v.on::<Telegram>(|t, act| t.send(act)));
+        .on_press(v.on::<Telegram>(|t, act| t.send(act)));
 
     wrap.child(
         row().key("telegram-composer-row").w_full().gap(7.0).items_end()
@@ -1943,7 +1969,7 @@ fn composer_chip(
                 .child(text(flat).font(TextStyle::new(11.0, 400.0).family(body)).color(ink.alpha(0.72)).single_line().truncate()),
         )
         .child(text("×").font(TextStyle::new(14.0, 500.0).family(body)).color(ink.alpha(0.6)))
-        .on_press_tx(on_clear)
+        .on_press(on_clear)
 }
 
 fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPose, body: Family, ink: Color) -> El {
@@ -1974,7 +2000,7 @@ fn account_popover(v: &View<'_>, model: &Model, frame: Placement, pose: MorphPos
                         .child(text(sub).font(TextStyle::new(10.5, 400.0).family(body)).color(ink.alpha(0.55)).single_line().truncate()),
                 )
                 .child(text(if active { "✓" } else { "" }).font(TextStyle::new(12.0, 700.0).family(body)).color(pop_accent))
-                .on_press_tx(v.on::<Telegram>(move |t, act| {
+                .on_press(v.on::<Telegram>(move |t, act| {
                     if !active {
                         t.switch_account(id.clone(), act);
                     } else {
@@ -2079,7 +2105,7 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame:
                 .fill(if chosen { pop_accent.alpha(0.20) } else { Color::TRANSPARENT })
                 .hover_fill(ink.alpha(0.11)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text(emoji).font(TextStyle::new(15.5, 400.0).family(body)))
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.react_emoji(id_c.clone(), em.clone(), chosen, act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.react_emoji(id_c.clone(), em.clone(), chosen, act))),
         );
     }
 
@@ -2192,7 +2218,7 @@ fn forward_picker(v: &View<'_>, widget: &Telegram, message_id: &str, model: &Mod
                 .hover_fill(ink.alpha(0.08)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(avatar_el(v, chat, 26.0, false, saved))
                 .child(text(label).font(TextStyle::new(12.5, 500.0).family(body)).color(ink).single_line().truncate().grow(1.0).min_w(0.0))
-                .on_press_tx(v.on::<Telegram>(move |t, act| t.confirm_forward(msg_id.clone(), to_id.clone(), act))),
+                .on_press(v.on::<Telegram>(move |t, act| t.confirm_forward(msg_id.clone(), to_id.clone(), act))),
         );
         count += 1;
     }
@@ -2322,7 +2348,7 @@ fn lightbox_overlay(v: &View<'_>, lb: &Lightbox, export: bool, frame: Placement,
         .h(frame.h)
         .fill(Color::BLACK.alpha(0.84))
         .child(inner)
-        .on_press_tx(v.on::<Telegram>(|t, act| t.dismiss_lightbox(act)));
+        .on_press(v.on::<Telegram>(|t, act| t.dismiss_lightbox(act)));
     unidtk_shell::surface::clip_el("telegram-lightbox-clip", frame, pose, surface)
 }
 
@@ -2577,7 +2603,7 @@ fn banner(v: &View<'_>, word: &str, color: Color, dismissible: bool, body: Famil
             el().size(20.0, 20.0).radius(6.0).items_center().justify_center()
                 .hover_fill(color.alpha(0.18)).hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .child(text("×").font(TextStyle::new(13.0, 600.0).family(body)).color(color))
-                .on_press_tx(v.on::<Telegram>(|t, act| {
+                .on_press(v.on::<Telegram>(|t, act| {
                     t.model.borrow_mut().error = None;
                     act.redraw();
                 })),
@@ -2610,7 +2636,7 @@ fn icon_btn(
                 .color(if active { accent } else { v.ink.alpha(0.84) })
                 .single_line(),
         )
-        .on_press_tx(on_press);
+        .on_press(on_press);
     b = if wide { b.px(8.0) } else { b.w(28.0) };
     b
 }
@@ -2629,7 +2655,7 @@ fn action_pill(
         .hover_fill(bg.alpha((bg.a + 0.08).min(1.0)))
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(text(label.to_string()).font(TextStyle::new(11.5, 500.0).family(body)).color(fg).single_line())
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 fn menu_item(
@@ -2649,5 +2675,5 @@ fn menu_item(
         .hover_fill(ink.alpha(0.09))
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(text(label.to_string()).font(TextStyle::new(12.2, 400.0).family(family(v.theme))).color(fg).single_line())
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }

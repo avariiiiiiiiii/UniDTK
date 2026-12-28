@@ -209,6 +209,8 @@ Context menus use the panel's drawn rectangle and the pointer's window coordinat
 
 A background download never opens a file. Only the current explicit request can open a photo or the Rune player. The player runs above the thread and stops on close or navigation. Decoder support depends on the Windows runtime. A protected attachment is not passed to Explorer or an external player. Documents require a fresh click after download, and unknown or executable file types are not launched through file associations.
 
+Sending a local attachment picks the file through the shell's in-shell picker (`Act::pick_file`) and wraps it in TDLib 1.8.67's nested `inputPhoto` / `inputAnimation` / `inputDocument` objects; WebP is sent as a document. Revealing a downloaded file asks the kernel's `open_explorer` command instead of launching a system Explorer window. History fetching pages `getChatHistory` until it has enough messages or reaches the end, read receipts also update the cached chat list, and the idle worker unloads after 90 seconds.
+
 ## Step 8: The verification record
 
 Use the release unit suites for `unidtk-mod-telegram` and `unidtk-native-telegram`. The `test-fixtures` development feature constructs an isolated Rune host with a synthetic account. It does not open the inspector listener, production desktop or TDLib. The optional ignored `capture_synthetic_widget` test takes `UNIDTK_FIXTURE_PNG_DIR` pointing to an empty scratch directory. Rune snapshots are not live `udtk shot --host` captures.

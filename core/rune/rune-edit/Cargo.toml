@@ -1,0 +1,22 @@
+[package]
+name = "rune-edit"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Single and rich text-field editing, undo history, IME composition, HTML import/export, and key events for Rune."
+
+[features]
+default = []
+json = []
+
+[dependencies]
+rune-core = { workspace = true }
+rune-text-types = { workspace = true }
+
+[lints]
+workspace = true
+
+# UniDTK: Rune's tests were not imported (see core/rune/UPSTREAM.md).
+[lib]
+test = false
+doctest = false

@@ -102,7 +102,7 @@ pub fn view<S: 'static>(look: &Look, toasts: &Toasts<S>, canvas: (f32, f32), on_
             col().key(format!("hit:toast-action:{}", toast.serial)).min_h(32.0).px(12.0).py(4.0).radius(9.0)
                 .fill(look.elev.alpha(0.14)).items_center().justify_center()
                 .child(text(label.clone()).font(look.font(13.0, 600.0)).color(look.fg).single_line())
-                .on_press_tx(on_action),
+                .on_press(on_action),
         );
     }
     host.child(body)

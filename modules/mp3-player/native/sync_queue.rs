@@ -518,7 +518,7 @@ fn queue_button(
                 .color(v.ink)
                 .single_line(),
         )
-        .on_press_tx(v.on::<Player>(handler))
+        .on_press(v.on::<Player>(handler))
 }
 
 fn font(v: &View<'_>, size: f32, weight: f32) -> TextStyle {

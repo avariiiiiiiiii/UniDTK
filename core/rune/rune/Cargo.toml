@@ -3,112 +3,142 @@ name = "rune"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
+description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
 
 [features]
-default = ["accessibility", "embedded-fonts", "svg"]
-# On web, bundle Inter (Regular, Medium, SemiBold) and IBM Plex Mono as built-in fallback fonts.
-# Disable when AppSpec::fonts supplies the app's own fonts to omit the bytes from the wasm.
-# Native builds always bundle Inter.
-embedded-fonts = []
-# Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl"]
-# Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["dep:procwatch"]
-# Native Open, Save and folder dialogs: rfd on macOS and Windows, the XDG desktop portal over zbus on Linux.
-native-file-dialog = ["dep:rfd"]
-hot = ["dep:subsecond", "dep:dioxus-devtools"]
-# macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
-# `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
-# `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
-# reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
-# cursor shows only while its app is frontmost.
-macos-background-cursor = []
-# SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
-# scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
-svg = ["dep:resvg"]
-# AVIF images (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a Rust port of
-# dav1d; an animated AVIF shows its first frame. Building it for x86 needs NASM on the PATH for
-# rav1d's assembly. Off, AVIF bytes resolve to `Image::error`. No effect on web, where the
-# browser decodes AVIF.
-avif = ["dep:avif-decode"]
-# Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
-# UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux (README, "Accessibility").
-# Nothing is built until an assistive client asks. Off, the platform adapters aren't compiled;
-# `Runtime::accessibility_tree` and `--tree` still report the tree.
-accessibility = ["dep:accesskit_windows"]
-# Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
-baseline-taffy = ["rune-taffy/baseline-taffy"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "css-grid", "desktop-shell", "embedded-fonts", "full-runtime", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "media", "memory-inspect", "partial-damage", "png", "retained-paint", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "webp", "windows-media", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+json = ["full-runtime", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-runtime-a11y/json", "rune-runtime-paint/json", "rune-host/json", "rune-shell/json", "rune-vector/json"]
+cpu-boot = ["full-runtime", "rune-host/cpu-boot"]
+retained-paint = ["full-runtime", "rune-runtime/retained-paint", "rune-runtime-paint/retained-paint", "rune-host/retained-paint"]
+partial-damage = ["full-runtime", "rune-render-core/partial-damage", "rune-host/partial-damage"]
+text-full = ["full-runtime", "rune-text/text-full", "rune-runtime/text-full", "rune-host/text-full"]
+flat-core = ["text-system-core", "dep:rune-layout", "dep:rune-motion"]
+full-runtime = ["dep:procwatch", "dep:raw-window-handle", "dep:rune-el", "dep:rune-host", "dep:rune-image", "dep:rune-layout", "dep:rune-motion", "dep:rune-present", "dep:rune-render-core", "dep:rune-runtime", "dep:rune-runtime-a11y", "dep:rune-runtime-paint", "dep:rune-shape", "dep:rune-shell", "dep:rune-staging", "dep:rune-transfer", "dep:rune-vector", "rune-text/lite-api"]
+text-system-core = ["rune-text/text-system-core"]
+text-system = ["rune-text/text-system"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
+embedded-sans = ["text-full", "rune-text/embedded-sans"]
+embedded-inter = ["embedded-sans"]
+embedded-mono = ["text-full", "rune-text/embedded-mono"]
+aat = ["text-full", "rune-text/aat"]
+autohint = ["text-full", "rune-text/autohint"]
+tt-hinting = ["text-full", "rune-text/tt-hinting"]
+jspi = ["rune-core/jspi"]
+webgl = []
+static-html-snapshot = ["full-runtime", "rune-el/static-html-snapshot", "rune-runtime/static-html-snapshot", "rune-runtime-a11y/static-html-snapshot"]
+headless = ["full-runtime", "static-html-snapshot", "uber-shaders", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless"]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools", "rune-shell/devtools"]
+tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling"]
+keys-overlay = ["tooling", "rune-host/keys-overlay"]
+segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
+frame-profile = ["full-runtime", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile"]
+alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core?/alloc-sites", "rune-render-fx?/alloc-sites", "rune-host?/alloc-sites"]
+desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
+hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot"]
+macos-background-cursor = ["desktop-shell", "rune-host/macos-background-cursor"]
+macos-backdrop = ["desktop-shell", "rune-shell/macos-backdrop"]
+apple-private-apis = ["rune-text/apple-private-apis", "rune-window/apple-private-apis"]
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material", "rune-runtime-paint/windows-system-material", "rune-host/windows-system-material", "rune-shell/windows-system-material"]
+native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface"]
+media = ["native-surface", "dep:rune-media-av", "rune-host/media"]
+audio-decode = ["media", "rune-media-av?/audio-decode"]
+macos-media = ["media", "rune-media-av?/macos-media"]
+macos-standard-menus = ["desktop-shell", "rune-host/macos-standard-menus"]
+windows-media = ["media", "rune-media-av?/windows-media"]
+ogg-audio = ["macos-media", "rune-media-av?/ogg-audio"]
+woff2 = ["text-full", "rune-text/woff2"]
+web-browser = ["text-full", "icons", "uber-shaders", "rune-image/web-browser", "rune-text/web-browser"]
+web-audio = ["media", "rune-media-av?/web-audio"]
+web-surface = ["native-surface", "rune-media-surface?/web-surface", "rune-host/web-surface"]
+web-video = ["web-audio", "web-surface", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]
+animated = ["rune-image?/animated"]
+png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png"]
+jpeg = ["rune-image?/jpeg"]
+jpeg-encode = ["rune-image?/jpeg-encode"]
+gif = ["rune-image?/gif"]
+webp = ["rune-image?/webp"]
+bmp = ["rune-image?/bmp"]
+ico = ["rune-image?/ico"]
+icc = ["rune-image?/icc"]
+pdf-preview = ["rune-image?/pdf-preview"]
+icons = ["text-full", "rune-text/icons", "rune-runtime-paint/icons"]
+animated-icons = ["icons", "rune-runtime-paint/animated-icons"]
+app-drag = ["full-runtime", "rune-runtime-paint/app-drag"]
+css-grid = ["full-runtime", "rune-layout/css-grid"]
+terminal-grid = ["full-runtime", "rune-runtime-paint/terminal-grid"]
+memory-inspect = ["full-runtime"]
+svg = ["text-full", "icons", "rune-image/svg", "rune-text/svg"]
+svg-raster = ["svg", "rune-image/svg-raster"]
+svg-text = ["svg", "rune-image/svg-text", "rune-host?/svg-text"]
+avif = ["rune-image?/avif"]
+jxl = ["rune-image?/jxl"]
+exr = ["rune-image?/exr"]
+heif = ["rune-image?/heif"]
+speech = []
+split = []
+hunspell = ["spellcheck", "rune-runtime/hunspell", "rune-runtime-paint/hunspell"]
+spellcheck = ["full-runtime", "rune-el/spellcheck", "rune-runtime/spellcheck", "rune-runtime-paint/spellcheck"]
+text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit", "rune-runtime-a11y/text-edit", "rune-runtime-paint/text-edit", "rune-host/text-edit", "rune-shell/text-edit"]
+text-selection = ["full-runtime", "rune-runtime/text-selection", "rune-runtime-paint/text-selection", "rune-host/text-selection"]
+virtual-list = ["full-runtime", "rune-runtime/virtual-list", "rune-host/virtual-list"]
+wayland-csd-frame = []
+wayland-csd-title = ["wayland-csd-frame"]
+wayland-hdr10 = ["full-runtime", "native-surface", "rune-gpu/effects-shaders", "rune-host/wayland-hdr10"]
+dbus = ["rune-el?/dbus", "rune-runtime?/dbus", "rune-host?/dbus", "rune-shell?/dbus"]
+x11 = ["rune-window/x11", "rune-transfer?/x11", "rune-host?/x11", "rune-shell?/x11"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core?/metal-backend", "rune-render-fx?/metal-backend", "rune-host?/metal-backend"]
+direct-metal = ["metal-backend", "rune-render-core?/direct-metal", "rune-render-fx?/direct-metal"]
+direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-render-fx?/direct-dx12"]
+direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "rune-render-fx?/direct-vulkan"]
+wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render-core?/wgsl-compiler", "rune-render-fx?/wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-media-surface?/metal-wgsl-compiler", "rune-media-av?/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-fx/uber-shaders", "rune-host/layer-effects"]
+uber-shaders = ["full-runtime", "rune-gpu/uber-shaders", "rune-render-core/uber-shaders", "rune-render-fx?/uber-shaders"]
+gles = []
+metal-ray-query = []
+wgpu-metal-fallback = ["rune-host?/wgpu-metal-fallback"]
+a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree", "rune-runtime-a11y/a11y-tree", "rune-runtime-paint/a11y-tree", "rune-host/a11y-tree"]
+accessibility = ["a11y-tree", "rune-a11y?/windows", "rune-el/accessibility", "rune-runtime/accessibility", "rune-runtime-a11y/accessibility", "rune-host/accessibility"]
+test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-support"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core?/test-gpu-counters", "rune-render-fx?/test-gpu-counters"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core?/test-gpu-noop", "rune-render-fx?/test-gpu-noop", "rune-host?/test-gpu-noop"]
+test-hooks = ["rune-text/test-hooks"]
+text-compare = ["png", "json", "rune-host/text-compare"]
 
 [dependencies]
-# The accessibility tree's types; the platform adapters below come with `accessibility`.
-accesskit = "0.25.2"
-procwatch = { path = "../procwatch", optional = true }
-subsecond = { version = "=0.7.10", optional = true }
-dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-motion = { path = "../rune-motion" }
-rune-staging = { path = "../rune-staging" }
-rune-taffy = { path = "../rune-taffy" }
-# Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "metal", "wgsl", "counters"] }
-# Keep Wayland client-side frames/buttons without the title font's ab_glyph/ttf-parser.
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
-taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
-# `complex-scripts`: ICU4X's word and line dictionaries, as a browser's ICU has them. Chinese and
-# Japanese words (2.0 MB) and Thai, Lao, Khmer and Burmese words and line breaks (1.8 MB); without
-# them a Thai phrase never wraps and every CJK line logs a missing segmentation model.
-parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
-swash = "0.2.10"
-skrifa = "0.44"
-bytemuck = { version = "1.25", features = ["derive"] }
-png = "0.18"
-serde = "1"
-serde_json = "1"
-portable-atomic = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
-blake3 = "1"
-rustc-hash = "2"
-zeroize = "1.8"
-half = "2"
-unicode-segmentation = "1.13"
-# Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
-icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# Words for a double-click, with the dictionaries Parley's `complex-scripts` links.
-icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
-resvg = { version = "0.45", default-features = false, optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = "1"
-# JPEG, GIF, WebP, BMP and ICO decoding; a web build hands them to the browser's codecs instead.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
-avif-decode = { version = "3", optional = true }
-# Installed fonts by family name (`text::system_fonts::installed_family_files`): fontique's
-# DirectWrite, CoreText and fontconfig backends, in a collection apart from the app's, which
-# keeps system fonts off. Fontconfig opens at run time, so a build needs no headers for it.
-fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
-
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
-
-# Pasted images on Windows and Linux; macOS reads the pasteboard's PNG or TIFF itself.
-[target.'cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-rfd = { version = "0.17", optional = true, default-features = false }
+rune-a11y = { workspace = true, optional = true }
+procwatch = { workspace = true, optional = true }
+rune-core = { workspace = true }
+rune-edit = { workspace = true, optional = true }
+rune-el = { workspace = true, optional = true }
+rune-gpu = { workspace = true }
+rune-host = { workspace = true, optional = true }
+rune-image = { workspace = true, optional = true }
+rune-media-av = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
+rune-motion = { workspace = true, optional = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false, optional = true }
+rune-render-core = { workspace = true, default-features = false, optional = true }
+rune-render-fx = { workspace = true, default-features = false, optional = true }
+rune-runtime = { workspace = true, optional = true }
+rune-runtime-a11y = { workspace = true, optional = true }
+rune-runtime-paint = { workspace = true, optional = true }
+rune-shape = { workspace = true, optional = true }
+rune-shell = { workspace = true, optional = true }
+rune-staging = { workspace = true, optional = true }
+rune-layout = { workspace = true, optional = true }
+rune-text = { workspace = true, default-features = false }
+rune-transfer = { workspace = true, optional = true }
+rune-vector = { workspace = true, optional = true }
+raw-window-handle = { workspace = true, optional = true }
+bytemuck = { workspace = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# D3D12 shared textures for `NativeSurface` (`native_surface::windows`), on wgpu-hal's version.
-# Media Foundation, D3D11 and WASAPI for video playback (`video::windows`): COM interfaces only;
-# their DLLs load on the first clip, through `GetProcAddress`, so the import table gains nothing.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
-# `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
-windows-core = "0.62"
-accesskit_windows = { version = "0.35.2", optional = true }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Time"] }
-wgpu = { version = "30", default-features = false, features = ["dx12"] }
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+rune-window = { workspace = true, features = ["windows"] }
+rune-win32 = { workspace = true }
 
 [lints]
 workspace = true

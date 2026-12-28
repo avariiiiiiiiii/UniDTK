@@ -146,7 +146,7 @@ impl Widget for Clock {
             .transition(fade)
             .items_center().justify_center()
             .child(el().size(14.0, 14.0).shape(icon))
-            .on_press_tx(v.on(move |clock: &mut Clock, act: &mut Act<'_>| {
+            .on_press(v.on(move |clock: &mut Clock, act: &mut Act<'_>| {
                 let previous = clock.face;
                 let next = next_face(&json!(face_name(clock.face)));
                 clock.face = Face::parse(next);

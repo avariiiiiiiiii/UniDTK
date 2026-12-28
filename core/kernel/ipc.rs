@@ -861,7 +861,8 @@ fn handle_describe_shortcut_target(_server: &IpcServer, args: &Args) -> Result<s
 
 fn handle_shortcut_icon(_server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let size = args.get("size").and_then(|v| v.as_u64()).map_or(48, |s| s.clamp(16, 256) as u32);
-    to_json(crate::start_menu::icon(string_arg(args, "target")?.to_string(), size)?)
+    let icon = args.get("icon").and_then(|v| v.as_str()).map(str::to_string);
+    to_json(crate::start_menu::icon(string_arg(args, "target")?.to_string(), icon, size)?)
 }
 
 fn handle_start_menu_list(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
@@ -876,7 +877,7 @@ fn handle_launch_shortcut(_server: &IpcServer, args: &Args) -> Result<serde_json
 
 fn handle_open_explorer(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
     let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
-    crate::open_explorer_at(&server.app, path);
+    crate::open_explorer_at(&server.app, &server.db, path);
     Ok(serde_json::Value::Null)
 }
 
