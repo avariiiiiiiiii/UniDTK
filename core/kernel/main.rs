@@ -23,6 +23,7 @@ mod module_settings;
 mod module_store;
 mod panic_hook;
 pub mod registry;
+mod cli_bridge;
 mod command_inventory;
 mod desk_layout;
 mod module_table;
@@ -33,6 +34,8 @@ mod unidtk_db;
 mod shell_db;
 mod shutdown;
 mod start_menu;
+mod ota_manifest;
+mod updater;
 
 pub use kernel_app::KernelHandle;
 
@@ -552,6 +555,9 @@ fn main() {
     load_env_into_process();
 
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli_bridge::try_handle_cli_flag(&args) {
+        std::process::exit(code);
+    }
     let _single_instance = match kernel_app::acquire_single_instance(&args) {
         Ok(Some(guard)) => guard,
         Ok(None) => return,
@@ -672,6 +678,7 @@ fn main() {
     };
     let mut state_events = registry.state_events();
     state_events.push(desk_layout::EVENT);
+    state_events.push(updater::EVENT);
     if let Err(err) = events::declare_state_events(state_events) {
         log_line(format!("startup: state events init failed: {err}"));
         return;
@@ -721,8 +728,16 @@ fn main() {
                         )),
                         Err(e) => log_line(format!("setup: shortcut copy migration failed: {e}")),
                     }
+                    match start_menu::repair_msi_shortcuts(&shortcuts_db) {
+                        Ok(0) => {}
+                        Ok(n) => log_line(format!(
+                            "setup: repaired {n} MSI advertised folder shortcuts"
+                        )),
+                        Err(e) => log_line(format!("setup: MSI shortcut repair failed: {e}")),
+                    }
                 });
-                app.set_db(arc);
+                app.set_db(arc.clone());
+                updater::init_from_db(&arc);
                 log_line(format!(
                     "setup: redb data store ready ({})",
                     db_path.display()
@@ -778,6 +793,8 @@ fn main() {
     if let Err(err) = host_supervisor::start_host(ws::port(), ws::token()) {
         log_line(format!("setup: native host start failed: {err}"));
     }
+
+    updater::start_background_checker(app.clone());
 
     log_line("setup: done");
     log_line(format!(

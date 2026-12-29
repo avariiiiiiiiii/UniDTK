@@ -1,7 +1,7 @@
 ﻿# Linker override: rust-lld instead of MSVC link.exe (not guaranteed on PATH).
 # target-dir is automatic here (workspace root = this directory's parent).
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "linker=rust-lld.exe"]
+rustflags = ["-C", "linker=rust-lld.exe", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
 
 # Release builds on this 15.7 GB machine: default cargo jobs (8) OOMs thin-LTO

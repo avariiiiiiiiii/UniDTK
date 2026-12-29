@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Hard cap on indexed paths. Past it the oldest entries are evicted first.
-pub const MAX_INDEX_ENTRIES: usize = 20_000;
+pub const MAX_INDEX_ENTRIES: usize = 8_000;
 /// Folder levels below the indexed root that a crawl descends into.
 pub const SEARCH_MAX_DEPTH: usize = 4;
 

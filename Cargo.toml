@@ -66,6 +66,7 @@ license = "MIT"
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 procwatch = { path = "core/rune/procwatch" }
 raw-window-handle = "0.6"
+rune = { path = "core/rune/rune", default-features = false, features = ["unidtk-desktop"] }
 rune-a11y = { path = "core/rune/rune-a11y" }
 rune-alloc = { path = "core/rune/rune-alloc" }
 rune-codecs = { path = "core/rune/rune-codecs" }
@@ -151,16 +152,14 @@ wrong_self_convention = "allow"
 # `music`) are now the crate `unidtk-mod-mp3-player`.
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
-codegen-units = 16
+codegen-units = 8
 strip = true
 panic = "unwind"
 incremental = false
 
-# Keep hot rendering, layout, vector, text rasterization, and image decode crates at full speed.
-[profile.release.package.rune-gpu]
-opt-level = 3
+# Keep only genuinely hot per-pixel/per-frame inner-loop crates at opt-level = 3.
 [profile.release.package.rune-render-core]
 opt-level = 3
 [profile.release.package.rune-render-fx]
@@ -168,14 +167,6 @@ opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-text-raster]
-opt-level = 3
-[profile.release.package.rune-image]
-opt-level = 3
-[profile.release.package.rune-layout]
-opt-level = 3
-[profile.release.package.rune-vector]
-opt-level = 3
-[profile.release.package.rune-svg]
 opt-level = 3
 
 [profile.dev]

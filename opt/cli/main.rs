@@ -23,14 +23,92 @@ mod splash_art;
 /// background work is invisible (r[install.native-tasks]).
 const NO_WINDOW: u32 = 0x0800_0000;
 
-// The CLI reads only the factory list and the modules' command tables; `Registry`,
-// which starts and stops the modules of a run, is the kernel's.
-#[path = "../../core/kernel/registry.rs"]
-#[allow(dead_code)]
-mod registry;
-
 #[path = "../../core/kernel/command_inventory.rs"]
 mod command_inventory;
+
+#[path = "../../core/kernel/ota_manifest.rs"]
+mod ota_manifest;
+
+#[derive(serde::Deserialize, Clone, Debug)]
+struct KernelCliManifest {
+    #[serde(default)]
+    commands: Vec<serde_json::Value>,
+    #[serde(default)]
+    dependencies: Vec<KernelDepEntry>,
+}
+
+#[derive(serde::Deserialize, Clone, Debug)]
+struct KernelDepEntry {
+    module: String,
+    id: String,
+    description: String,
+    severity: String,
+    kind: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    companions: Vec<String>,
+    #[serde(default)]
+    relative_path: Option<String>,
+    #[serde(default)]
+    companion_files: Vec<(String, u64)>,
+    #[serde(default)]
+    task_name: Option<String>,
+}
+
+fn find_sibling_unidtk() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("unidtk.exe");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            // In `cargo test`, the test binary lives in `target/<profile>/deps/`.
+            if let Some(parent) = dir.parent() {
+                let up = parent.join("unidtk.exe");
+                if up.is_file() {
+                    return Some(up);
+                }
+            }
+        }
+    }
+    if let Some(root) = find_repo_root() {
+        for sub in ["target/release/unidtk.exe", "target/debug/unidtk.exe"] {
+            let p = root.join(sub);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let installed = program_files_install_dir().join("unidtk.exe");
+    installed.is_file().then_some(installed)
+}
+
+/// Loads the application's single-source-of-truth command and dependency manifest
+/// from the sibling `unidtk.exe --cli-manifest`, so `udtk.exe` never duplicates
+/// the compiled module crates (~10 MiB).
+fn kernel_cli_manifest() -> &'static KernelCliManifest {
+    static MANIFEST: std::sync::OnceLock<KernelCliManifest> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        if let Some(unidtk) = find_sibling_unidtk() {
+            if let Ok(out) = std::process::Command::new(&unidtk)
+                .arg("--cli-manifest")
+                .creation_flags(NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(parsed) = serde_json::from_slice::<KernelCliManifest>(&out.stdout) {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        KernelCliManifest {
+            commands: command_inventory::kernel_manifest_json(),
+            dependencies: Vec::new(),
+        }
+    })
+}
 
 const IPC: &str = "127.0.0.1:26540";
 
@@ -56,6 +134,7 @@ fn main() {
         "tasks" => tasks_cmd(&args).map_err(|e| (1, e)),
         "prewarm" => prewarm_cmd(&args).map_err(|e| (1, e)),
         "path" => path_cmd(&args).map_err(|e| (1, e)),
+        "ota" => ota_cmd(&args).map_err(|e| (1, e)),
         "doc" => doc_cmd(&args).map_err(|e| (1, e)),
         "help" => help_cmd(&args).map_err(|e| (1, e)),
         _ => {
@@ -438,34 +517,10 @@ fn shot_cmd(args: &[String]) -> Result<String, String> {
     host::shot(args)
 }
 
-/// The application's own command surface, taken from the very same inventory file and
-/// module tables the kernel compiles — so `help --json` describes it correctly even when
-/// the app is not running, and a name cannot drift between the two binaries.
+/// The application's own command surface, queried from `unidtk.exe --cli-manifest`
+/// (with offline kernel fallback) — single source of truth without linking modules into `udtk.exe`.
 fn app_command_manifest() -> Vec<serde_json::Value> {
-    command_inventory::manifest()
-        .into_iter()
-        .map(|spec| {
-            serde_json::json!({
-                "name": spec.name,
-                "args": spec.args,
-                "summary": spec.summary,
-                "access": match spec.access {
-                    unidtk_api::commands::Access::ReadOnly => "read_only",
-                    unidtk_api::commands::Access::Write => "write",
-                },
-                "retry_safe": spec.is_retry_safe(),
-                "long": spec.long,
-                "doors": spec
-                    .doors
-                    .iter()
-                    .map(|door| match door {
-                        unidtk_api::commands::Door::Socket => "socket",
-                        unidtk_api::commands::Door::Ui => "ui",
-                    })
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect()
+    kernel_cli_manifest().commands.clone()
 }
 
 fn cli_commands() -> serde_json::Value {
@@ -481,6 +536,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "tasks", "args": "[status|register [name]|unregister <name>|cleanup-old]", "desc": "Manage Windows Task Scheduler tasks" },
                 { "name": "prewarm", "args": "[--data <dir>]", "desc": "Sequentially warm UniDTK binaries, DX12/Intel driver DLLs, and redb files into the OS page cache" },
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
+                { "name": "ota", "args": "[status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]", "desc": "Inspect OTA status, sign a GitHub Release ota-manifest.json with Ed25519, or verify a manifest" },
                 { "name": "doc", "args": "[--check]", "desc": "Render the project book and open it in the browser; --check finds what rotted in it" },
                 { "name": "build", "args": "[-j N]", "desc": "Build the release, make the installer, install and verify (stops and restarts the app)" },
                 { "name": "stop", "desc": "Stop the running app (graceful quit, then force) so its files can be replaced" },
@@ -615,17 +671,8 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     let _ = std::fs::create_dir_all(&release_dir);
     let _ = std::fs::remove_file(release_dir.join("libmpv-2.dll"));
     let _ = std::fs::remove_file(release_dir.join("unidtk-xray-core.exe"));
-    let ort_src = root.join("opt/onnxruntime/onnxruntime.dll");
-    if ort_src.exists() {
-        let ort_dst = release_dir.join("onnxruntime.dll");
-        let unchanged = matches!((sha256_of(&ort_dst), sha256_of(&ort_src)), (Ok(a), Ok(b)) if a == b);
-        if !unchanged {
-            std::fs::copy(&ort_src, &ort_dst)
-                .map_err(|e| format!("cannot copy {}: {e}", ort_src.display()))?;
-        }
-    } else if !release_dir.join("onnxruntime.dll").exists() {
-        return Err(format!("{} is missing and target/release has no copy", ort_src.display()));
-    }
+    let _ = std::fs::remove_file(release_dir.join("onnxruntime.dll"));
+    let _ = std::fs::remove_dir_all(release_dir.join("models"));
     let wintun_src = root.join("opt/singbox/wintun.dll");
     if wintun_src.exists() {
         let wintun_dst = release_dir.join("wintun.dll");
@@ -647,19 +694,6 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
         }
     }
     prune_stale_resources(&root, &release_dir);
-    let model_src = root.join("opt/models/discogs-maest-129e");
-    if model_src.is_dir() {
-        let target_model_dir = release_dir.join("models/discogs-maest-129e");
-        std::fs::create_dir_all(&target_model_dir)
-            .map_err(|e| format!("cannot create {}: {e}", target_model_dir.display()))?;
-        for file in ["model.onnx", "model.onnx.data"] {
-            let src = model_src.join(file);
-            if src.exists() {
-                std::fs::copy(&src, target_model_dir.join(file))
-                    .map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
-            }
-        }
-    }
     // 2. package standalone NSIS installer
     run_makensis(&root)?;
     // 3. install silently and prove by hashes
@@ -835,7 +869,6 @@ fn run_installer_and_verify(
         "vpn-helper.exe",
         "unidtk-desktop.exe",
         unidtk_api::paths::TG_WORKER_EXE_NAME,
-        "onnxruntime.dll",
         "wintun.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
     ] {
@@ -1151,9 +1184,10 @@ fn run_makensis(root: &std::path::Path) -> Result<String, String> {
     let bundle_dir = root.join("target").join("release").join("bundle").join("nsis");
     std::fs::create_dir_all(&bundle_dir)
         .map_err(|e| format!("cannot create {}: {e}", bundle_dir.display()))?;
+    let ver_define = format!("/DPRODUCT_VERSION={}", env!("CARGO_PKG_VERSION"));
     let status = std::process::Command::new(&makensis)
         .current_dir(&windows_dir)
-        .args(["/V2", "installer.nsi"])
+        .args(["/V2", &ver_define, "installer.nsi"])
         .creation_flags(NO_WINDOW)
         .status()
         .map_err(|e| format!("failed to execute {}: {e}", makensis.display()))?;
@@ -1889,34 +1923,36 @@ const ALLOWED_DOCTOR_FLAGS: &[&str] = &[
 /// `-modules` phase (PE validation, smoke probes), which reads the same
 /// manifest. Returns the failure count plus the report text.
 fn run_env_section() -> (usize, String) {
-    use unidtk_api::manifest::{DependencyKind, DependencySeverity};
+    let manifest = kernel_cli_manifest();
     let mut out = String::new();
     let mut failures = 0usize;
     out.push_str("dependencies & DLLs:\n");
-    for module in registry::all_modules() {
-        for dep in module.dependencies() {
-            let check = format!("{}:dep:{}", module.id(), dep.id);
-            match &dep.kind {
-                DependencyKind::DynamicLibrary {
-                    file_name,
-                    companions,
-                    ..
-                } => match unidtk_api::paths::resolve_binary(file_name) {
+    for dep in &manifest.dependencies {
+        let check = format!("{}:dep:{}", dep.module, dep.id);
+        let mandatory = dep.severity == "mandatory";
+        match dep.kind.as_str() {
+            "dll" => {
+                let file_name = dep.file_name.as_deref().unwrap_or("");
+                match unidtk_api::paths::resolve_binary(file_name) {
                     Some(path) => {
-                        let missing: Vec<&&str> = companions
+                        let missing: Vec<&str> = dep
+                            .companions
                             .iter()
+                            .map(String::as_str)
                             .filter(|c| unidtk_api::paths::resolve_binary(c).is_none())
                             .collect();
                         if missing.is_empty() {
-                            out.push_str(&format!("  {check}: OK ({} at {})\n", file_name, path.display()));
+                            out.push_str(&format!(
+                                "  {check}: OK ({} at {})\n",
+                                file_name,
+                                path.display()
+                            ));
                         } else {
-                            let names: Vec<String> =
-                                missing.iter().map(|c| c.to_string()).collect();
                             let msg = format!(
                                 "{check}: present, but companions missing: {}",
-                                names.join(", ")
+                                missing.join(", ")
                             );
-                            if dep.severity == DependencySeverity::Mandatory {
+                            if mandatory {
                                 out.push_str(&format!("  [FAIL] {msg}\n"));
                                 failures += 1;
                             } else {
@@ -1926,44 +1962,43 @@ fn run_env_section() -> (usize, String) {
                     }
                     None => {
                         let msg = format!("{check}: MISSING ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
+                        if mandatory {
                             out.push_str(&format!("  [FAIL] {msg}\n"));
                             failures += 1;
                         } else {
                             out.push_str(&format!("  [WARN] {msg}\n"));
                         }
                     }
-                },
-                DependencyKind::Executable { file_name, .. } => {
-                    match unidtk_api::paths::resolve_binary(file_name) {
-                        Some(path) => out.push_str(&format!(
-                            "  {check}: OK ({} at {})\n",
-                            file_name,
-                            path.display()
-                        )),
-                        None => {
-                            let msg = format!("{check}: MISSING ({})", dep.description);
-                            if dep.severity == DependencySeverity::Mandatory {
-                                out.push_str(&format!("  [FAIL] {msg}\n"));
-                                failures += 1;
-                            } else {
-                                out.push_str(&format!("  [WARN] {msg}\n"));
-                            }
+                }
+            }
+            "exe" => {
+                let file_name = dep.file_name.as_deref().unwrap_or("");
+                match unidtk_api::paths::resolve_binary(file_name) {
+                    Some(path) => out.push_str(&format!(
+                        "  {check}: OK ({} at {})\n",
+                        file_name,
+                        path.display()
+                    )),
+                    None => {
+                        let msg = format!("{check}: MISSING ({})", dep.description);
+                        if mandatory {
+                            out.push_str(&format!("  [FAIL] {msg}\n"));
+                            failures += 1;
+                        } else {
+                            out.push_str(&format!("  [WARN] {msg}\n"));
                         }
                     }
                 }
-                DependencyKind::ModelAsset {
-                    relative_path,
-                    companion_files,
-                    ..
-                } => match unidtk_api::paths::resolve_asset(relative_path) {
+            }
+            "model" => {
+                let relative_path = dep.relative_path.as_deref().unwrap_or("");
+                match unidtk_api::paths::resolve_asset(relative_path) {
                     Some(path) => {
                         let mut bad: Vec<String> = Vec::new();
-                        for (comp, c_min) in *companion_files {
+                        for (comp, c_min) in &dep.companion_files {
                             match unidtk_api::paths::resolve_asset(comp) {
                                 Some(cp) => {
-                                    let size =
-                                        std::fs::metadata(&cp).map(|m| m.len()).unwrap_or(0);
+                                    let size = std::fs::metadata(&cp).map(|m| m.len()).unwrap_or(0);
                                     if size < *c_min {
                                         bad.push(format!("{comp} (size {size} < {c_min})"));
                                     }
@@ -1978,9 +2013,11 @@ fn run_env_section() -> (usize, String) {
                                 path.display()
                             ));
                         } else {
-                            let msg =
-                                format!("{check}: present, but companions invalid: {}", bad.join(", "));
-                            if dep.severity == DependencySeverity::Mandatory {
+                            let msg = format!(
+                                "{check}: present, but companions invalid: {}",
+                                bad.join(", ")
+                            );
+                            if mandatory {
                                 out.push_str(&format!("  [FAIL] {msg}\n"));
                                 failures += 1;
                             } else {
@@ -1990,28 +2027,28 @@ fn run_env_section() -> (usize, String) {
                     }
                     None => {
                         let msg = format!("{check}: MISSING ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
+                        if mandatory {
                             out.push_str(&format!("  [FAIL] {msg}\n"));
                             failures += 1;
                         } else {
                             out.push_str(&format!("  [WARN] {msg}\n"));
                         }
                     }
-                },
-                DependencyKind::WindowsTask { task_name, .. } => {
-                    // Presence here; the `scheduled tasks` block below renders
-                    // the managed-task view with descriptions and UAC notes.
-                    let mark = if is_task_registered(task_name) {
-                        "OK"
-                    } else if dep.severity == DependencySeverity::Mandatory {
-                        failures += 1;
-                        "FAIL"
-                    } else {
-                        "WARN"
-                    };
-                    out.push_str(&format!("  [{mark}] {check}: task '{task_name}'\n"));
                 }
             }
+            "task" => {
+                let task_name = dep.task_name.as_deref().unwrap_or("");
+                let mark = if is_task_registered(task_name) {
+                    "OK"
+                } else if mandatory {
+                    failures += 1;
+                    "FAIL"
+                } else {
+                    "WARN"
+                };
+                out.push_str(&format!("  [{mark}] {check}: task '{task_name}'\n"));
+            }
+            _ => {}
         }
     }
     out.push('\n');
@@ -2034,15 +2071,13 @@ fn run_env_section() -> (usize, String) {
         let mark = if reg { "OK" } else { "MISSING" };
         out.push_str(&format!("  {}: {} ({})\n", def.name, mark, def.description));
     }
-    // A module-declared task the CLI does not manage would silently drift:
-    // registration XML, UAC elevation and cleanup would never cover it.
-    for module in registry::all_modules() {
-        for dep in module.dependencies() {
-            if let DependencyKind::WindowsTask { task_name, .. } = &dep.kind {
-                if !SCHEDULER_TASKS.iter().any(|def| def.name == *task_name) {
+    for dep in &manifest.dependencies {
+        if dep.kind == "task" {
+            if let Some(task_name) = dep.task_name.as_deref() {
+                if !SCHEDULER_TASKS.iter().any(|def| def.name == task_name) {
                     out.push_str(&format!(
                         "  [WARN] task '{task_name}' declared by module '{}' is not managed by 'udtk tasks'\n",
-                        module.id()
+                        dep.module
                     ));
                 }
             }
@@ -2186,417 +2221,72 @@ fn run_kernel_checks() -> (bool, Vec<unidtk_api::CheckResult>) {
     (all_ok, results)
 }
 
-fn validate_pe_x64(path: &std::path::Path, min_bytes: u64) -> Result<u64, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len < min_bytes {
-        return Err(format!("file size {len} bytes is below minimum required {min_bytes} bytes"));
-    }
-    let mut mz = [0u8; 2];
-    file.read_exact(&mut mz).map_err(|e| format!("read error: {e}"))?;
-    if &mz != b"MZ" {
-        return Err("not a valid PE file (missing MZ signature)".to_string());
-    }
-    file.seek(SeekFrom::Start(0x3C)).map_err(|e| e.to_string())?;
-    let mut pe_offset_bytes = [0u8; 4];
-    file.read_exact(&mut pe_offset_bytes).map_err(|e| e.to_string())?;
-    let pe_offset = u32::from_le_bytes(pe_offset_bytes) as u64;
-    file.seek(SeekFrom::Start(pe_offset)).map_err(|e| e.to_string())?;
-    let mut pe_sig = [0u8; 4];
-    file.read_exact(&mut pe_sig).map_err(|e| e.to_string())?;
-    if &pe_sig != b"PE\0\0" {
-        return Err("corrupt PE header (missing PE signature)".to_string());
-    }
-    let mut machine_bytes = [0u8; 2];
-    file.read_exact(&mut machine_bytes).map_err(|e| e.to_string())?;
-    let machine = u16::from_le_bytes(machine_bytes);
-    if machine != 0x8664 {
-        return Err(format!("architecture mismatch: expected x86_64 (0x8664), found 0x{machine:04X}"));
-    }
-    Ok(len)
-}
-
-fn run_executable_probe(exe_path: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(exe_path);
-    cmd.args(args);
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn probe: {e}"))?;
-    let start = std::time::Instant::now();
-    let timeout = Duration::from_millis(1500);
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut output = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut output);
-                }
-                if status.success() {
-                    let summary = output.lines().next().unwrap_or("OK").trim();
-                    return Ok(if summary.is_empty() { "OK".to_string() } else { summary.to_string() });
-                } else {
-                    return Err(format!("probe exited with code {status}"));
-                }
-            }
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    return Err("probe timed out after 1500ms".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("error waiting for child process: {e}"));
-            }
-        }
-    }
+#[derive(serde::Deserialize)]
+struct DoctorModulesPayload {
+    all_ok: bool,
+    modules: Vec<(String, Vec<unidtk_api::CheckResult>)>,
 }
 
 fn run_module_checks() -> (bool, Vec<(String, Vec<unidtk_api::CheckResult>)>) {
-    use unidtk_api::manifest::{DependencyKind, DependencySeverity};
-    use std::sync::Arc;
-
-    let modules = registry::all_modules();
-    let mut all_ok = true;
-    let mut module_results = Vec::new();
-    let mut active_modules = Vec::new();
-
-    for module in modules {
-        let mod_id = module.id().to_string();
-        let mut checks = Vec::new();
-
-        // Phase 1: Declarative Dependencies
-        for dep in module.dependencies() {
-            let check_name = format!("{mod_id}:dep:{}", dep.id);
-            match &dep.kind {
-                DependencyKind::DynamicLibrary {
-                    file_name,
-                    companions,
-                    min_bytes,
-                } => match unidtk_api::paths::resolve_binary(file_name) {
-                    Some(dll_path) => match validate_pe_x64(&dll_path, *min_bytes) {
-                        Ok(size) => {
-                            let mut companions_ok = true;
-                            let mut missing_comp = Vec::new();
-                            for comp in *companions {
-                                if unidtk_api::paths::resolve_binary(comp).is_none() {
-                                    companions_ok = false;
-                                    missing_comp.push(*comp);
-                                }
-                            }
-                            if companions_ok {
-                                checks.push(unidtk_api::CheckResult::pass(
-                                    check_name,
-                                    format!("{file_name} valid x64 PE ({size} bytes, {} companions OK)", companions.len()),
-                                ));
-                            } else {
-                                let msg = format!("{file_name} present, but companions missing: {}", missing_comp.join(", "));
-                                if dep.severity == DependencySeverity::Mandatory {
-                                    checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                                } else {
-                                    checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format!("{file_name} PE validation error: {err}");
-                            if dep.severity == DependencySeverity::Mandatory {
-                                checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                            } else {
-                                checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                            }
-                        }
-                    },
-                    None => {
-                        let msg = format!("{file_name} missing ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
-                            checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                        } else {
-                            checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                        }
-                    }
-                },
-                DependencyKind::Executable {
-                    file_name,
-                    probe_args,
-                } => match unidtk_api::paths::resolve_binary(file_name) {
-                    Some(exe_path) => match probe_args {
-                        Some(args) => match run_executable_probe(&exe_path, args) {
-                            Ok(summary) => {
-                                checks.push(unidtk_api::CheckResult::pass(
-                                    check_name,
-                                    format!("{file_name} OK (probe: {summary})"),
-                                ));
-                            }
-                            Err(err) => {
-                                let msg = format!("{file_name} probe failed: {err}");
-                                if dep.severity == DependencySeverity::Mandatory {
-                                    checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                                } else {
-                                    checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                                }
-                            }
-                        },
-                        None => {
-                            checks.push(unidtk_api::CheckResult::pass(
-                                check_name,
-                                format!("{file_name} present at {}", exe_path.display()),
-                            ));
-                        }
-                    },
-                    None => {
-                        let msg = format!("{file_name} missing ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
-                            checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                        } else {
-                            checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                        }
-                    }
-                },
-                DependencyKind::ModelAsset {
-                    relative_path,
-                    min_bytes,
-                    companion_files,
-                } => match unidtk_api::paths::resolve_asset(relative_path) {
-                    Some(asset_path) => {
-                        let size = std::fs::metadata(&asset_path).map(|m| m.len()).unwrap_or(0);
-                        if size < *min_bytes {
-                            let msg = format!("{relative_path} size {size} below minimum {min_bytes}");
-                            if dep.severity == DependencySeverity::Mandatory {
-                                checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                            } else {
-                                checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                            }
-                        } else {
-                            let mut comp_ok = true;
-                            let mut missing_comp = Vec::new();
-                            for (comp, c_min) in *companion_files {
-                                match unidtk_api::paths::resolve_asset(comp) {
-                                    Some(cp) => {
-                                        let c_size = std::fs::metadata(&cp).map(|m| m.len()).unwrap_or(0);
-                                        if c_size < *c_min {
-                                            comp_ok = false;
-                                            missing_comp.push(format!("{comp} (size {c_size} < {c_min})"));
-                                        }
-                                    }
-                                    None => {
-                                        comp_ok = false;
-                                        missing_comp.push(format!("{comp} (missing)"));
-                                    }
-                                }
-                            }
-                            if comp_ok {
-                                checks.push(unidtk_api::CheckResult::pass(
-                                    check_name,
-                                    format!("{relative_path} valid ({size} bytes, {} companions OK)", companion_files.len()),
-                                ));
-                            } else {
-                                let msg = format!("{relative_path} present, but companions invalid: {}", missing_comp.join(", "));
-                                if dep.severity == DependencySeverity::Mandatory {
-                                    checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                                } else {
-                                    checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let msg = format!("{relative_path} missing ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
-                            checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                        } else {
-                            checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                        }
-                    }
-                },
-                DependencyKind::WindowsTask {
-                    task_name,
-                    require_elevated: _,
-                } => {
-                    if is_task_registered(task_name) {
-                        checks.push(unidtk_api::CheckResult::pass(
-                            check_name,
-                            format!("task '{task_name}' registered in Task Scheduler"),
-                        ));
-                    } else {
-                        let msg = format!("task '{task_name}' missing ({})", dep.description);
-                        if dep.severity == DependencySeverity::Mandatory {
-                            checks.push(unidtk_api::CheckResult::fail(check_name, msg));
-                        } else {
-                            checks.push(unidtk_api::CheckResult::warn(check_name, msg));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Lifecycle Dry-Run Init
-        let db = Arc::new(unidtk_api::InMemoryModuleDb::new());
-        let ctx = unidtk_api::ModuleContext::new_diagnostic(&mod_id, db);
-
-        let module_arc = Arc::new(module);
-        let mod_for_init = module_arc.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
-
-        let thread_handle = std::thread::spawn(move || {
-            let res = unidtk_api::capture_logs_unwind(|| {
-                mod_for_init.init(ctx)
-            });
-            let _ = sender.send(res);
-        });
-
-        let init_res = match receiver.recv_timeout(Duration::from_millis(2000)) {
-            Ok((call_res, logs)) => {
-                let _ = thread_handle.join();
-                match call_res {
-                    Ok(Ok(())) => {
-                        active_modules.push((mod_id.clone(), module_arc.clone()));
-                        let mut r = unidtk_api::CheckResult::pass(
-                            format!("{mod_id}:init"),
-                            "dry-run initialization OK (in-memory isolated)",
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                    Ok(Err(err)) => {
-                        let mut r = unidtk_api::CheckResult::fail(
-                            format!("{mod_id}:init"),
-                            format!("initialization failed: {err}"),
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                    Err(panic_payload) => {
-                        let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                            s.to_string()
-                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "unknown panic".to_string()
-                        };
-                        let mut r = unidtk_api::CheckResult::fail(
-                            format!("{mod_id}:init"),
-                            format!("panicked during init: {panic_msg}"),
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                }
-            }
-            Err(_) => {
-                unidtk_api::CheckResult::fail(
-                    format!("{mod_id}:init"),
-                    "timed out after 2000ms (potential deadlock or blocking I/O)",
-                )
-            }
-        };
-        checks.push(init_res);
-
-        if checks.iter().any(|r| r.status == unidtk_api::CheckStatus::Fail) {
-            all_ok = false;
-        }
-
-        module_results.push((mod_id, checks));
-    }
-
-    // Phase 3: Lifecycle Shutdown in Reverse LIFO order
-    for (mod_id, module_arc) in active_modules.into_iter().rev() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mod_for_shut = module_arc.clone();
-        let thread_handle = std::thread::spawn(move || {
-            let res = unidtk_api::capture_logs_unwind(|| {
-                mod_for_shut.shutdown(Duration::from_millis(1500))
-            });
-            let _ = sender.send(res);
-        });
-
-        let shut_res = match receiver.recv_timeout(Duration::from_millis(1500)) {
-            Ok((call_res, logs)) => {
-                let _ = thread_handle.join();
-                match call_res {
-                    Ok(Ok(())) => {
-                        let mut r = unidtk_api::CheckResult::pass(
-                            format!("{mod_id}:shutdown"),
-                            "clean shutdown OK",
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                    Ok(Err(err)) => {
-                        let mut r = unidtk_api::CheckResult::fail(
-                            format!("{mod_id}:shutdown"),
-                            format!("shutdown failed: {err}"),
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                    Err(panic_payload) => {
-                        let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                            s.to_string()
-                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "unknown panic".to_string()
-                        };
-                        let mut r = unidtk_api::CheckResult::fail(
-                            format!("{mod_id}:shutdown"),
-                            format!("panicked during shutdown: {panic_msg}"),
-                        );
-                        r.logs = logs;
-                        r
-                    }
-                }
-            }
-            Err(_) => {
-                unidtk_api::CheckResult::fail(
-                    format!("{mod_id}:shutdown"),
-                    "timed out after 1500ms during shutdown",
-                )
-            }
-        };
-
-        if shut_res.status == unidtk_api::CheckStatus::Fail {
-            all_ok = false;
-        }
-
-        if let Some((_, list)) = module_results.iter_mut().find(|(id, _)| id == &mod_id) {
-            list.push(shut_res);
-        }
-    }
-
-    // Phase 4: Disk vs Registry Cross-Check
+    let Some(unidtk) = find_sibling_unidtk() else {
+        return (
+            false,
+            vec![(
+                "kernel".into(),
+                vec![unidtk_api::CheckResult::fail(
+                    "kernel:binary",
+                    "unidtk.exe not found next to udtk.exe (build or install first)",
+                )],
+            )],
+        );
+    };
+    let mut cmd = std::process::Command::new(&unidtk);
+    cmd.arg("--doctor-modules");
     if let Some(repo_root) = find_repo_root() {
-        let modules_dir = repo_root.join("modules");
-        if let Ok(entries) = std::fs::read_dir(modules_dir) {
-            let active_ids: std::collections::HashSet<String> =
-                module_results.iter().map(|(id, _)| id.clone()).collect();
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join("rust").join("Cargo.toml").is_file() {
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if !active_ids.contains(name) {
-                            all_ok = false;
-                            module_results.push((
-                                name.to_string(),
-                                vec![unidtk_api::CheckResult::fail(
-                                    format!("{name}:inventory"),
-                                    format!("orphan Rust module at {} missing from registry!", p.display()),
-                                )],
-                            ));
-                        }
-                    }
-                }
+        cmd.arg("--repo-root").arg(repo_root);
+    }
+    cmd.creation_flags(NO_WINDOW);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            match serde_json::from_slice::<DoctorModulesPayload>(&out.stdout) {
+                Ok(parsed) => (parsed.all_ok, parsed.modules),
+                Err(e) => (
+                    false,
+                    vec![(
+                        "kernel".into(),
+                        vec![unidtk_api::CheckResult::fail(
+                            "kernel:doctor_modules",
+                            format!("invalid --doctor-modules JSON: {e}"),
+                        )],
+                    )],
+                ),
             }
         }
+        Ok(out) => (
+            false,
+            vec![(
+                "kernel".into(),
+                vec![unidtk_api::CheckResult::fail(
+                    "kernel:doctor_modules",
+                    format!(
+                        "unidtk.exe --doctor-modules exited {:?}: {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                )],
+            )],
+        ),
+        Err(e) => (
+            false,
+            vec![(
+                "kernel".into(),
+                vec![unidtk_api::CheckResult::fail(
+                    "kernel:doctor_modules",
+                    format!("failed to run {}: {e}", unidtk.display()),
+                )],
+            )],
+        ),
     }
-
-    (all_ok, module_results)
 }
 
 
@@ -2991,8 +2681,152 @@ USAGE:
   udtk prewarm [--data <dir>]             Warm binaries, DX12/Intel DLLs, and redb into OS page cache
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
+  udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]
   udtk build [-j N] | stop | run [args...]"
         .to_string()
+}
+
+fn default_ota_key_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or_else(|| "cannot resolve user home directory".to_string())?;
+    Ok(home.join(".unidtk").join("ota-signing.key"))
+}
+
+fn ota_cmd(args: &[String]) -> Result<String, String> {
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => ipc(json!({ "cmd": command_inventory::OTA_STATUS.name })),
+        "verify" => {
+            let path = args
+                .get(2)
+                .ok_or_else(|| "usage: udtk ota verify <ota-manifest.json>".to_string())?;
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {path}: {e}"))?;
+            let manifest: ota_manifest::OtaManifest = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid manifest JSON: {e}"))?;
+            ota_manifest::verify_manifest(&manifest)?;
+            Ok(format!(
+                "manifest OK: v{} ({}, {} bytes, sha256={}, Ed25519 verified)",
+                manifest.version,
+                manifest.installer.filename,
+                manifest.installer.size,
+                manifest.installer.sha256
+            ))
+        }
+        "sign" => {
+            let installer_arg = args.get(2).ok_or_else(|| {
+                "usage: udtk ota sign <installer.exe> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]"
+                    .to_string()
+            })?;
+            let installer_path = PathBuf::from(installer_arg);
+            if !installer_path.is_file() {
+                return Err(format!("installer not found: {}", installer_path.display()));
+            }
+            let filename = installer_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "invalid installer filename".to_string())?
+                .to_string();
+            let mut version = env!("CARGO_PKG_VERSION").to_string();
+            let mut notes = String::new();
+            let mut out_path = installer_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("ota-manifest.json");
+            let mut key_path = default_ota_key_path()?;
+
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--version" => {
+                        i += 1;
+                        version = args
+                            .get(i)
+                            .ok_or_else(|| "--version requires a value".to_string())?
+                            .trim()
+                            .trim_start_matches('v')
+                            .to_string();
+                    }
+                    "--notes" => {
+                        i += 1;
+                        notes = args
+                            .get(i)
+                            .ok_or_else(|| "--notes requires a value".to_string())?
+                            .clone();
+                    }
+                    "--out" => {
+                        i += 1;
+                        out_path = PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| "--out requires a value".to_string())?,
+                        );
+                    }
+                    "--key" => {
+                        i += 1;
+                        key_path = PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| "--key requires a value".to_string())?,
+                        );
+                    }
+                    other => return Err(format!("unknown flag for udtk ota sign: {other}")),
+                }
+                i += 1;
+            }
+
+            let raw_key = std::fs::read_to_string(&key_path).map_err(|e| {
+                format!("cannot read signing key {}: {e}", key_path.display())
+            })?;
+            use base64::Engine as _;
+            let seed_bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw_key.trim())
+                .map_err(|e| format!("invalid base64 signing key: {e}"))?;
+            let seed: [u8; 32] = seed_bytes
+                .try_into()
+                .map_err(|_| "signing key must decode to a 32-byte Ed25519 seed".to_string())?;
+
+            let size = std::fs::metadata(&installer_path)
+                .map_err(|e| format!("stat {}: {e}", installer_path.display()))?
+                .len();
+            let sha256 = sha256_of(&installer_path)?;
+            let tag = format!("v{version}");
+            let url = format!(
+                "https://github.com/avariiiiiiiiii/UniDTK/releases/download/{tag}/{filename}"
+            );
+            let published_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut manifest = ota_manifest::OtaManifest {
+                version,
+                tag,
+                published_at,
+                notes,
+                installer: ota_manifest::OtaInstallerAsset {
+                    filename,
+                    url,
+                    size,
+                    sha256,
+                },
+                signature: String::new(),
+            };
+            ota_manifest::sign_manifest_with_seed(&mut manifest, &seed)?;
+            // Prove the signing key matches the compiled-in public key before emitting.
+            ota_manifest::verify_manifest(&manifest).map_err(|e| {
+                format!("signed manifest failed verification against compiled-in OTA_PUBLIC_KEY: {e}")
+            })?;
+            let json_text = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| format!("serialize manifest: {e}"))?;
+            std::fs::write(&out_path, format!("{json_text}\n"))
+                .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+            Ok(format!(
+                "signed OTA manifest written to {}\n  version: v{}\n  installer: {} ({} bytes)\n  sha256: {}",
+                out_path.display(),
+                manifest.version,
+                manifest.installer.filename,
+                manifest.installer.size,
+                manifest.installer.sha256
+            ))
+        }
+        other => Err(format!(
+            "unknown ota subcommand '{other}' (expected status | sign | verify)"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -3154,18 +2988,15 @@ mod tests {
 
     #[test]
     fn env_section_lists_manifest_dependencies() {
-        // `-env` is presence-only rendering of `Module::dependencies()`: every
-        // dependency a module declares must appear in the report, with no
-        // hard-coded names of its own.
+        // `-env` is presence-only rendering of `Module::dependencies()` via
+        // `unidtk.exe --cli-manifest`: every declared dependency must appear.
         let (_, out) = run_env_section();
-        for module in registry::all_modules() {
-            for dep in module.dependencies() {
-                let check = format!("{}:dep:{}", module.id(), dep.id);
-                assert!(
-                    out.contains(&check),
-                    "-env report is missing manifest dependency '{check}'"
-                );
-            }
+        for dep in &kernel_cli_manifest().dependencies {
+            let check = format!("{}:dep:{}", dep.module, dep.id);
+            assert!(
+                out.contains(&check),
+                "-env report is missing manifest dependency '{check}'"
+            );
         }
         assert!(out.contains(".env"), "-env report lost the .env line");
         assert!(

@@ -1599,6 +1599,9 @@ impl Host {
     /// full-screen window and a redraw presents all of it (`r[shell.redraw-on-change]`).
     pub(crate) fn deliver_event(&mut self, event: &str, payload: &Value, snapshot: bool, tx: &mut Tx) -> bool {
         self.sticky.insert(event.to_string(), payload.clone());
+        if event == "ota-state" {
+            return crate::menu::accept_ota_state(self, payload, tx);
+        }
         if matches!(event, "network-changed" | "vpn") {
             crate::desktop_host::refresh_online_async();
         }
@@ -1757,6 +1760,18 @@ impl Host {
         } else if !self.probe_forced {
             // An unforced probe must never keep a covered desk awake. It is not resumed automatically.
             self.stop_redraw_probe();
+            // Release transient tinted icon / SVG caches while the desk is covered off-screen.
+            let mut mono = self.mono_icons.borrow_mut();
+            if !mono.is_empty() {
+                mono.clear();
+                mono.shrink_to_fit();
+            }
+            drop(mono);
+            let mut svgs = self.svgs.borrow_mut();
+            if svgs.len() > 64 {
+                svgs.clear();
+                svgs.shrink_to_fit();
+            }
         }
     }
 
@@ -1917,8 +1932,9 @@ impl MenuHost for Host {
         let mut svgs = self.svgs.borrow_mut();
         // Every colour a theme preview passes through is a new entry: the cache is emptied
         // when it grows past what one desk draws, so dragging a slider cannot grow it forever.
-        if svgs.len() >= 128 && !svgs.contains_key(&key) {
+        if svgs.len() >= 96 && !svgs.contains_key(&key) {
             svgs.clear();
+            svgs.shrink_to_fit();
         }
         let image = svgs.entry(key).or_insert_with(|| images.svg(tinted.into_bytes(), size, self.scale));
         Some(image.pixels().clone())
@@ -1933,9 +1949,12 @@ impl MenuHost for Host {
             return cached.as_ref().map(|c| c.color.clone());
         }
         let mut icons = self.icons.borrow_mut();
-        if icons.len() >= 192 && !icons.contains_key(&key) {
+        if icons.len() >= 128 && !icons.contains_key(&key) {
             icons.clear();
-            self.mono_icons.borrow_mut().clear();
+            icons.shrink_to_fit();
+            let mut mono = self.mono_icons.borrow_mut();
+            mono.clear();
+            mono.shrink_to_fit();
         }
         icons.insert(key, None);
         self.wanted_icons

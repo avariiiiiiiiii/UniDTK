@@ -884,7 +884,13 @@ fn chat_update_emit_worker() {
             if let Some(inner) = TELEGRAM_RUNTIME_INNER.get() {
                 let snap = {
                     let mut g = inner.lock().unwrap();
-                    if g.authorized && g.chats_cache_dirty && !g.chats.is_empty() {
+                    // Never persist a partially reconciled cache snapshot while unconfirmed
+                    // `cached_only_ids` remain, so stale/foreign chats cannot re-poison redb.
+                    if g.authorized
+                        && g.chats_cache_dirty
+                        && !g.chats.is_empty()
+                        && g.cached_only_ids.is_empty()
+                    {
                         g.chats_cache_dirty = false;
                         Some((g.active_account_id.clone(), g.chats.values().cloned().collect::<Vec<_>>()))
                     } else {
@@ -2461,6 +2467,38 @@ impl TelegramInner {
                     "@type": "getMe",
                     "@extra": EXTRA_MY_USER
                 }));
+                // Periodically cap TDLib's on-disk media cache (once per 6h per account)
+                // so `%LOCALAPPDATA%\UniDTK\tdlib` does not balloon toward gigabytes.
+                {
+                    use std::collections::HashMap;
+                    use std::sync::{Mutex, OnceLock};
+                    static LAST_OPT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+                    let map = LAST_OPT.get_or_init(|| Mutex::new(HashMap::new()));
+                    let due = if let Ok(mut guard) = map.lock() {
+                        let now = Instant::now();
+                        let should = guard
+                            .get(&self.active_account_id)
+                            .map(|prev| now.duration_since(*prev) >= Duration::from_secs(6 * 3600))
+                            .unwrap_or(true);
+                        if should {
+                            guard.insert(self.active_account_id.clone(), now);
+                        }
+                        should
+                    } else {
+                        false
+                    };
+                    if due {
+                        let _ = self.send(json!({
+                            "@type": "optimizeStorage",
+                            "size": 134_217_728_i64,
+                            "ttl": 604_800_i32,
+                            "count": 1000_i32,
+                            "immunity_delay": 86_400_i32,
+                            "return_deleted_file_statistics": false,
+                            "chat_limit": 50_i32
+                        }));
+                    }
+                }
                 self.emit("telegram-status-update", self.status());
                 "Authorized.".into()
             }
@@ -3095,11 +3133,16 @@ impl TelegramInner {
 /// only place that calls `td.receive`. Responses with a matching `@extra` are
 /// routed to `pending`; everything else is handled as an update under a brief
 /// inner-mutex lock (must not call `td_request` from handle_update).
+///
+/// `client_epoch` fences every update to the account generation that spawned
+/// this client so a late update from a retiring client can never mutate or
+/// poison another account's state or `redb` cache.
 fn receiver_loop(
     td: Arc<TdJson>,
     inner: Arc<Mutex<TelegramInner>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     shutdown: Arc<AtomicBool>,
+    client_epoch: u64,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         let text = match td.receive(0.5) {
@@ -3130,12 +3173,19 @@ fn receiver_loop(
                 continue;
             }
         }
-        let emit_chat = if let Ok(mut locked) = inner.lock() {
-            locked.handle_update(value);
-            std::mem::take(&mut locked.pending_chat_emit)
+        let (stale_epoch, emit_chat) = if let Ok(mut locked) = inner.lock() {
+            if locked.account_epoch != client_epoch {
+                (true, false)
+            } else {
+                locked.handle_update(value);
+                (false, std::mem::take(&mut locked.pending_chat_emit))
+            }
         } else {
-            false
+            (false, false)
         };
+        if stale_epoch {
+            break;
+        }
         if emit_chat {
             schedule_chat_update_emit(&inner);
         }
@@ -3198,8 +3248,19 @@ fn ensure_started(inner: &Arc<Mutex<TelegramInner>>) -> Result<TelegramStatus, S
     }
 
     // One loader at a time: a second long command waits for the first instead of creating a
-    // second TDLib client and dropping it.
+    // second TDLib client and dropping it — and account switches hold this same lock across
+    // shutdown -> account_id swap -> start so a concurrent RPC cannot resurrect the old account.
     let _load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_started_locked(inner, &_load_guard)
+}
+
+fn ensure_started_locked(
+    inner: &Arc<Mutex<TelegramInner>>,
+    _load_guard: &std::sync::MutexGuard<'_, ()>,
+) -> Result<TelegramStatus, String> {
+    if SUSPENDED.load(Ordering::SeqCst) {
+        return Err("the Telegram module is switched off".into());
+    }
     {
         let g = inner.lock().unwrap();
         if g.td.is_some() {
@@ -3281,8 +3342,9 @@ fn ensure_started(inner: &Arc<Mutex<TelegramInner>>) -> Result<TelegramStatus, S
             &json!({"@type": "setLogVerbosityLevel", "new_verbosity_level": verbosity})
                 .to_string(),
         );
+        let client_epoch = g.account_epoch;
         g.receiver_handle = Some(std::thread::spawn(move || {
-            receiver_loop(td_thread, inner_thread, pending, shutdown);
+            receiver_loop(td_thread, inner_thread, pending, shutdown, client_epoch);
         }));
         g.send(json!({"@type": "getAuthorizationState"}))?;
     }
@@ -3588,6 +3650,30 @@ fn parse_added_proxy(value: &Value) -> Option<(i32, String)> {
     Some((id, proxy_endpoint_key(kind, username, server, port)))
 }
 
+/// Drops any chats that were restored solely from `redb` cache (`cached_only_ids`)
+/// and never confirmed by a live TDLib update for the active account. Must be called
+/// once live `loadChats` + `getChats` has populated the account's real main list so
+/// stale or cross-account cached entries cannot linger when `loadChats` caps at 300+.
+fn prune_unconfirmed_cached_chats(g: &mut TelegramInner) -> usize {
+    if g.cached_only_ids.is_empty() {
+        return 0;
+    }
+    let stale: Vec<String> = g.cached_only_ids.drain().collect();
+    let mut removed = 0usize;
+    for id in stale {
+        if g.chats.remove(&id).is_some() {
+            removed += 1;
+        }
+        if let Ok(num) = id.parse::<i64>() {
+            g.chat_titles_by_id.remove(&num);
+        }
+    }
+    if removed > 0 {
+        g.chats_cache_dirty = true;
+    }
+    removed
+}
+
 pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     let inner = &runtime.inner;
     if !TD_PRESTART_IN_FLIGHT.load(Ordering::Acquire) {
@@ -3606,7 +3692,7 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             }
         }
     }
-    {
+    let start_epoch = {
         let g = inner.lock().unwrap();
         if !g.authorized {
             if !is_waiting_user_auth(&g.auth_state)
@@ -3620,13 +3706,15 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
         if g.chats_exhausted {
             return sorted_chats(g.chats.values().cloned().collect());
         }
-    }
+        g.account_epoch
+    };
     // Cap main chat loading to 400 recent chats (2x the 200-chat UI window) so
     // accounts with thousands of historical chats do not bloat TDLib's SQLite
     // page cache and C++ heap; folder tabs and search load additional chats on demand.
     const BATCH: i64 = 100;
     const MAX_ROUNDS: usize = 4;
     let deadline = Instant::now() + CHATS_LOAD_DEADLINE;
+    let mut loaded_from_tdlib = false;
     for _ in 0..MAX_ROUNDS {
         if Instant::now() >= deadline {
             unidtk_api::log(format!(
@@ -3635,25 +3723,35 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             ));
             break;
         }
-        match td_request(
+        match td_request_scoped(
             inner,
             json!({"@type": "loadChats", "chat_list": null, "limit": BATCH}),
             CHATS_LOAD_REQUEST_TIMEOUT,
+            Some(start_epoch),
         ) {
             Ok(_) => {
-                if inner.lock().unwrap().chats.len() >= 300 {
+                loaded_from_tdlib = true;
+                let g = inner.lock().unwrap();
+                if g.account_epoch != start_epoch {
+                    return Vec::new();
+                }
+                if g.chats.len() >= 300 {
                     break;
                 }
             }
             Err(error) if error.starts_with("404:") || error.contains("Not Found") => {
                 let mut g = inner.lock().unwrap();
-                g.chats_exhausted = true;
-                let stale: Vec<String> = g.cached_only_ids.drain().collect();
-                for id in stale {
-                    g.chats.remove(&id);
+                if g.account_epoch != start_epoch {
+                    return Vec::new();
                 }
+                g.chats_exhausted = true;
+                prune_unconfirmed_cached_chats(&mut g);
                 g.chats_cache_dirty = true;
+                loaded_from_tdlib = true;
                 break;
+            }
+            Err(error) if error == "Telegram account changed" => {
+                return Vec::new();
             }
             Err(error) if error.contains("timed out") => {
                 let conn_state = inner.lock().unwrap().connection_state.clone();
@@ -3672,22 +3770,56 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
             }
         }
     }
-    if inner.lock().unwrap().chats.len() >= 300 {
-        inner.lock().unwrap().chats_exhausted = true;
-    }
-    // Touch the main list so TDLib materializes positions. Do not prune
+    // Touch the main list so TDLib materializes positions. Do not prune live
     // self.chats against the returned ids — getChats is still capped by its
-    // limit, and retaining would drop already-loaded chats outside that
-    // window. Archive / leave removals are handled in handle_chat_update.
-    if let Err(error) = td_request(
+    // limit — but once live TDLib confirms chats, purge any unconfirmed
+    // `cached_only_ids` restored from `redb` so stale/foreign cache rows cannot
+    // survive when `loadChats` stops at the 300-chat cap instead of 404.
+    match td_request_scoped(
         inner,
         json!({"@type": "getChats", "chat_list": null, "limit": 400}),
         CHATS_LOAD_REQUEST_TIMEOUT,
+        Some(start_epoch),
     ) {
-        unidtk_api::log(format!("telegram: getChats (main list) failed, the list may be incomplete: {error}"));
+        Ok(resp) => {
+            let mut g = inner.lock().unwrap();
+            if g.account_epoch != start_epoch {
+                return Vec::new();
+            }
+            let live_count = resp
+                .get("chat_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if loaded_from_tdlib || live_count > 0 {
+                let removed = prune_unconfirmed_cached_chats(&mut g);
+                if removed > 0 {
+                    unidtk_api::log(format!(
+                        "telegram: pruned {removed} unconfirmed cached chat(s) after live sync"
+                    ));
+                }
+            }
+            if g.chats.len() >= 300 {
+                g.chats_exhausted = true;
+            }
+        }
+        Err(error) if error == "Telegram account changed" => return Vec::new(),
+        Err(error) => {
+            unidtk_api::log(format!("telegram: getChats (main list) failed, the list may be incomplete: {error}"));
+            let mut g = inner.lock().unwrap();
+            if g.account_epoch != start_epoch {
+                return Vec::new();
+            }
+            if g.chats.len() >= 300 {
+                g.chats_exhausted = true;
+            }
+        }
     }
     let (list, cache_snap) = {
         let mut g = inner.lock().unwrap();
+        if g.account_epoch != start_epoch {
+            return Vec::new();
+        }
         let mut list: Vec<TelegramChat> = g.chats.values().cloned().collect();
         for chat in list.iter_mut() {
             if let Some(uid_str) = &chat.user_id {
@@ -3698,7 +3830,11 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
                 }
             }
         }
-        let snap = if g.authorized && !list.is_empty() && g.chats_cache_dirty {
+        let snap = if g.authorized
+            && !list.is_empty()
+            && g.chats_cache_dirty
+            && g.cached_only_ids.is_empty()
+        {
             g.chats_cache_dirty = false;
             Some((g.active_account_id.clone(), list.clone()))
         } else {
@@ -5038,12 +5174,12 @@ pub fn optimize_storage(runtime: &TelegramRuntime) -> Result<Value, String> {
         inner,
         json!({
             "@type": "optimizeStorage",
-            "size": 268_435_456_i64,
-            "ttl": 2_592_000_i32,
-            "count": 2000_i32,
-            "immunity_delay": 604_800_i32,
+            "size": 134_217_728_i64,
+            "ttl": 604_800_i32,
+            "count": 1000_i32,
+            "immunity_delay": 86_400_i32,
             "return_deleted_file_statistics": false,
-            "chat_limit": 40_i32
+            "chat_limit": 50_i32
         }),
         Duration::from_secs(20),
     )?;
@@ -6118,8 +6254,10 @@ pub fn debug_info(runtime: &TelegramRuntime) -> TelegramDebugInfo {
 }
 
 pub fn restart(runtime: &TelegramRuntime) -> TelegramStatus {
+    let _load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     shutdown_client(&runtime.inner);
     let mut inner = runtime.inner.lock().unwrap();
+    inner.account_epoch = inner.account_epoch.wrapping_add(1);
     inner.last_td_load_failure = None;
     inner.mode = "mock".into();
     inner.authorized = false;
@@ -6133,6 +6271,7 @@ pub fn save_config(
     runtime: &TelegramRuntime,
     mut config: TelegramConfig,
 ) -> Result<TelegramStatus, String> {
+    let _load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = load_config();
     if config.api_id.trim().is_empty() {
         config.api_id = existing.api_id;
@@ -6157,6 +6296,7 @@ pub fn save_config(
 
     shutdown_client(&runtime.inner);
     let mut inner = runtime.inner.lock().unwrap();
+    inner.account_epoch = inner.account_epoch.wrapping_add(1);
     // Allow ensure_started to retry TdJson::load immediately after a path/API change.
     inner.last_td_load_failure = None;
     inner.mode = "mock".into();
@@ -6179,11 +6319,23 @@ pub fn switch_account(
     runtime: &TelegramRuntime,
     account_id: String,
 ) -> Result<TelegramStatus, String> {
-    shutdown_client(&runtime.inner);
+    // Hold `TD_LOAD_LOCK` across the entire shutdown -> account swap -> restart
+    // sequence so a concurrent `chats()` / `prestart_tdlib_async` RPC cannot spin
+    // up a TDLib client for the outgoing account while `g.td` is temporarily None.
+    let load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut config = load_config();
     if !config.accounts.iter().any(|a| a.id == account_id) {
         return Err(format!("Account '{account_id}' not found"));
     }
+    // Bump account_epoch BEFORE stopping the retiring client so any in-flight
+    // receiver update or background cache flush is fenced out immediately.
+    {
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.account_epoch = inner.account_epoch.wrapping_add(1);
+        inner.authorized = false;
+        inner.chats_cache_dirty = false;
+    }
+    shutdown_client(&runtime.inner);
     config.active_account_id = Some(account_id.clone());
     for acc in &mut config.accounts {
         acc.is_active = acc.id == account_id;
@@ -6219,10 +6371,11 @@ pub fn switch_account(
 
     restore_cached_chats(&runtime.inner);
     unidtk_api::log("telegram: switched account");
-    if let Err(error) = ensure_started(&runtime.inner) {
+    if let Err(error) = ensure_started_locked(&runtime.inner, &load_guard) {
         unidtk_api::log(format!("telegram: start after the account switch failed: {error}"));
         runtime.inner.lock().unwrap().remember_error(error);
     }
+    drop(load_guard);
     let status = runtime.inner.lock().unwrap().status();
     if let Ok(payload) = serde_json::to_value(&status) {
         unidtk_api::emit("telegram-status-update", payload);
@@ -6231,6 +6384,13 @@ pub fn switch_account(
 }
 
 pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> {
+    let load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.account_epoch = inner.account_epoch.wrapping_add(1);
+        inner.authorized = false;
+        inner.chats_cache_dirty = false;
+    }
     shutdown_client(&runtime.inner);
     let mut config = load_config();
     let count = config.accounts.len() + 1;
@@ -6284,10 +6444,11 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
     }
 
     unidtk_api::log("telegram: added new account");
-    if let Err(error) = ensure_started(&runtime.inner) {
+    if let Err(error) = ensure_started_locked(&runtime.inner, &load_guard) {
         unidtk_api::log(format!("telegram: start after adding the account failed: {error}"));
         runtime.inner.lock().unwrap().remember_error(error);
     }
+    drop(load_guard);
     let status = runtime.inner.lock().unwrap().status();
     if let Ok(payload) = serde_json::to_value(&status) {
         unidtk_api::emit("telegram-status-update", payload);
@@ -8161,6 +8322,51 @@ mod tests {
     }
 
     #[test]
+    fn prune_unconfirmed_cached_chats_removes_stale_foreign_entries_but_keeps_live_ones() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        let mk = |id: &str, title: &str| TelegramChat {
+            id: id.into(),
+            title: title.into(),
+            initials: "T".into(),
+            favorite: false,
+            order: 10,
+            unread: 0,
+            kind: "private".into(),
+            preview: String::new(),
+            time: String::new(),
+            muted: false,
+            photo_file_id: None,
+            photo_path: None,
+            last_message_id: None,
+            user_id: None,
+            status: None,
+            is_forum: None,
+            member_count: None,
+            linked_community_id: None,
+            has_subchats: None,
+            pinned_message_id: None,
+            last_read_outbox_message_id: None,
+            last_read_inbox_message_id: None,
+            has_protected_content: false,
+            is_marked_unread: false,
+        };
+        inner.chats.insert("101".into(), mk("101", "Live Chat"));
+        inner.chats.insert("202".into(), mk("202", "Foreign Cached Chat"));
+        inner.chat_titles_by_id.insert(101, "Live Chat".into());
+        inner.chat_titles_by_id.insert(202, "Foreign Cached Chat".into());
+        inner.cached_only_ids.insert("202".into());
+        inner.chats_cache_dirty = false;
+
+        let removed = prune_unconfirmed_cached_chats(&mut inner);
+        assert_eq!(removed, 1);
+        assert!(inner.cached_only_ids.is_empty());
+        assert!(inner.chats.contains_key("101"));
+        assert!(!inner.chats.contains_key("202"));
+        assert!(!inner.chat_titles_by_id.contains_key(&202));
+        assert!(inner.chats_cache_dirty);
+    }
+
+    #[test]
     fn parse_chat_folders_update_handles_modern_and_legacy_shapes() {
         let payload = json!({
             "@type": "updateChatFolders",
@@ -8359,6 +8565,7 @@ impl unidtk_api::Module for TelegramModule {
             return Ok(());
         }
         if let Some(inner) = TELEGRAM_RUNTIME_INNER.get() {
+            let _load_guard = TD_LOAD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             shutdown_client(inner);
         }
         Ok(())

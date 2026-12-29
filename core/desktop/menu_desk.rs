@@ -300,11 +300,12 @@ fn set_module_state<S: MenuHost>(state: &mut S, id: &str, next: ModuleState, tx:
     }
 }
 
-/// The sheet over the menu for one widget or one folder.
+/// The sheet over the menu for one widget, one folder, or kernel OTA updates.
 pub fn sheet<S: MenuHost>(state: &S, look: &Look, theme: &Theme, sheet: &Sheet, width: f32, height: f32) -> El {
     match sheet {
         Sheet::Widget(id) => widget_sheet(state, look, theme, id, width, height),
         Sheet::Folder(id) => crate::menu_folders::sheet(state, look, theme, id, width, height),
+        Sheet::Updates => crate::menu::updates_sheet(state, look, theme, width, height),
     }
 }
 

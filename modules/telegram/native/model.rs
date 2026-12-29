@@ -490,6 +490,7 @@ impl Model {
                 self.searching_chats = false;
                 self.chat_menu_for = None;
                 self.show_accounts = false;
+                self.storage = None;
             }
             if self.active_account_id != active {
                 self.my_user_id = None;

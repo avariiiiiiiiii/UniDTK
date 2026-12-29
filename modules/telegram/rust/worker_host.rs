@@ -853,6 +853,20 @@ impl WorkerHost {
                                     ) {
                                         if let Ok(bytes) = decode_hex(hex) {
                                             let _ = host.db.kv_set(key, &bytes);
+                                            if key == "config" {
+                                                if let Ok(cfg) = serde_json::from_slice::<super::TelegramConfig>(&bytes) {
+                                                    if let Some(active) = cfg.active_account_id {
+                                                        let mut g = host
+                                                            .runtime_inner
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        if g.active_account_id != active {
+                                                            g.active_account_id = active;
+                                                            g.account_epoch = g.account_epoch.wrapping_add(1);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

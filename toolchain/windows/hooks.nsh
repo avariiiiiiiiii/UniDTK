@@ -37,12 +37,29 @@
       MessageBox MB_OK|MB_ICONSTOP "UniDTK is still running and could not be stopped. Close it and run the installer again." /SD IDOK
       Abort
   uni_pre_clean:
+  ; Migrate legacy AI DJ model weights and on-demand ONNX Runtime DLL out of
+  ; read-only Program Files into per-user `%LOCALAPPDATA%\UniDTK` before removal.
+  SetShellVarContext current
+  IfFileExists "$INSTDIR\models\discogs-maest-129e\model.onnx.data" 0 uni_mig_ort
+    IfFileExists "$LOCALAPPDATA\UniDTK\models\discogs-maest-129e\model.onnx.data" uni_mig_ort 0
+      CreateDirectory "$LOCALAPPDATA\UniDTK\models\discogs-maest-129e"
+      CopyFiles /SILENT "$INSTDIR\models\discogs-maest-129e\*.*" "$LOCALAPPDATA\UniDTK\models\discogs-maest-129e"
+  uni_mig_ort:
+  IfFileExists "$INSTDIR\onnxruntime.dll" 0 uni_mig_done
+    IfFileExists "$LOCALAPPDATA\UniDTK\runtime\onnxruntime.dll" uni_mig_done 0
+      CreateDirectory "$LOCALAPPDATA\UniDTK\runtime"
+      CopyFiles /SILENT "$INSTDIR\onnxruntime.dll" "$LOCALAPPDATA\UniDTK\runtime\onnxruntime.dll"
+  uni_mig_done:
+  SetShellVarContext all
+
   Delete "$INSTDIR\sing-box.exe"
   Delete "$INSTDIR\unidtk-xray-core.exe"
   Delete "$INSTDIR\LICENSE.xray"
   Delete "$INSTDIR\DirectML.dll"
   Delete "$INSTDIR\libmpv-2.dll"
+  Delete "$INSTDIR\onnxruntime.dll"
   Delete "$INSTDIR\ciadpi.exe"
+  RMDir /r "$INSTDIR\models"
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"
   RMDir /r "$INSTDIR\scheduler-tasks"

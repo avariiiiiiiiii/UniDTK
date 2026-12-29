@@ -131,6 +131,34 @@ pub const HOST_HIT: CommandSpec = CommandSpec::read_only_cli(
     "Test native desktop hit region at (x, y) via kernel proxy",
     "{x, y}",
 );
+pub const OTA_STATUS: CommandSpec = CommandSpec::read_only(
+    "ota_status",
+    "Current OTA updater status, version, progress, and settings",
+    "",
+);
+pub const OTA_CHECK: CommandSpec = CommandSpec::write(
+    "ota_check",
+    "Check GitHub Releases for a signed UniDTK update",
+    "",
+)
+.long();
+pub const OTA_DOWNLOAD: CommandSpec = CommandSpec::write(
+    "ota_download",
+    "Download and verify the latest signed UniDTK installer",
+    "",
+)
+.long();
+pub const OTA_INSTALL: CommandSpec = CommandSpec::write(
+    "ota_install",
+    "Verify the staged installer and launch silent upgrade + relaunch",
+    "",
+)
+.long();
+pub const OTA_CONFIG_SET: CommandSpec = CommandSpec::write(
+    "ota_config_set",
+    "Update kernel OTA settings (auto-check)",
+    "{autoCheck?}",
+);
 
 /// Read-only health probes `doctor -simulate` runs against the live app.
 ///
@@ -218,23 +246,47 @@ pub static ALL: &[&CommandSpec] = &[
     &HOST_TREE,
     &HOST_FRAMES,
     &HOST_HIT,
+    &OTA_STATUS,
+    &OTA_CHECK,
+    &OTA_DOWNLOAD,
+    &OTA_INSTALL,
+    &OTA_CONFIG_SET,
 ];
 
-/// Every command of the application: the kernel's, then each module's.
-pub fn manifest() -> Vec<&'static CommandSpec> {
-    ALL.iter()
-        .copied()
-        .chain(crate::registry::all_module_commands().into_iter().map(|(_, spec)| spec))
-        .collect()
+/// Serializes one `CommandSpec` into the canonical JSON manifest entry shared
+/// between `unidtk` and `udtk`.
+#[allow(dead_code)]
+pub fn spec_to_json(spec: &CommandSpec) -> serde_json::Value {
+    serde_json::json!({
+        "name": spec.name,
+        "args": spec.args,
+        "summary": spec.summary,
+        "access": match spec.access {
+            unidtk_api::commands::Access::ReadOnly => "read_only",
+            unidtk_api::commands::Access::Write => "write",
+        },
+        "retry_safe": spec.is_retry_safe(),
+        "long": spec.long,
+        "doors": spec
+            .doors
+            .iter()
+            .map(|door| match door {
+                unidtk_api::commands::Door::Socket => "socket",
+                unidtk_api::commands::Door::Ui => "ui",
+            })
+            .collect::<Vec<_>>(),
+    })
 }
 
-/// The subset actually served over the socket (the CLI's door).
+/// Kernel-only command manifest (used as offline fallback by `udtk` when `unidtk.exe`
+/// is not built yet). Full kernel + module inventory lives in `registry::manifest()`.
 #[allow(dead_code)]
-pub fn socket_commands() -> Vec<&'static CommandSpec> {
-    manifest().into_iter().filter(|spec| spec.on_socket()).collect()
+pub fn kernel_manifest_json() -> Vec<serde_json::Value> {
+    ALL.iter().copied().map(spec_to_json).collect()
 }
 
 /// Look a kernel command up by name; a module's command is the registry's.
+#[allow(dead_code)]
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
     ALL.iter().copied().find(|spec| spec.name == name)
 }
@@ -245,25 +297,21 @@ mod tests {
 
     #[test]
     fn names_are_unique_and_described() {
-        let manifest = manifest();
-        for (index, spec) in manifest.iter().enumerate() {
+        for (index, spec) in ALL.iter().copied().enumerate() {
             assert!(!spec.name.is_empty(), "command #{index} has no name");
             assert!(
                 !spec.summary.is_empty(),
                 "command '{}' has no summary — a command without a description is undocumented by construction",
                 spec.name
             );
-            let duplicates = manifest
-                .iter()
-                .filter(|other| other.name == spec.name)
-                .count();
+            let duplicates = ALL.iter().copied().filter(|other| other.name == spec.name).count();
             assert_eq!(duplicates, 1, "command '{}' is declared twice", spec.name);
         }
     }
 
     #[test]
     fn socket_surface_is_read_only() {
-        for spec in socket_commands() {
+        for spec in ALL.iter().copied().filter(|s| s.on_socket()) {
             assert!(
                 !spec.is_write(),
                 "write command '{}' must not be reachable over the unauthenticated socket",
@@ -277,7 +325,7 @@ mod tests {
     /// letting a retry duplicate its effect.
     #[test]
     fn socket_surface_is_retry_safe() {
-        for spec in socket_commands() {
+        for spec in ALL.iter().copied().filter(|s| s.on_socket()) {
             assert!(
                 spec.is_retry_safe(),
                 "command '{}' is served on a retryable door but is not marked retry-safe",
@@ -295,38 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn simulate_probes_name_real_socket_commands() {
-        for probe in super::SIMULATE_PROBES {
-            let spec = manifest().into_iter().find(|spec| spec.name == probe.command).unwrap_or_else(|| {
-                panic!(
-                    "simulate probe '{}' names '{}', which the inventory does not know",
-                    probe.label, probe.command
-                )
-            });
-            assert!(
-                spec.on_socket(),
-                "simulate probe '{}' calls '{}', which the socket door does not serve",
-                probe.label,
-                probe.command
-            );
-            assert!(
-                !spec.is_write(),
-                "simulate probe '{}' calls '{}', which changes state — simulate must stay read-only",
-                probe.label,
-                probe.command
-            );
-            let args: serde_json::Value = serde_json::from_str(probe.args).unwrap_or_else(|_| {
-                panic!(
-                    "simulate probe '{}' carries args that are not JSON: {}",
-                    probe.label, probe.args
-                )
-            });
-            assert!(
-                args.is_object(),
-                "simulate probe '{}' args must be a JSON object",
-                probe.label
-            );
-        }
+    fn simulate_kernel_steps_are_socket_read_only() {
         for name in [
             super::SIMULATE_PING,
             super::SIMULATE_LOG_STATS,

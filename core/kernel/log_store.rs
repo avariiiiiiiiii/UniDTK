@@ -89,7 +89,7 @@ pub struct LogStore {
 }
 
 /// Bound the log store's redb page cache (instead of redb's 1 GiB default).
-const LOG_CACHE_BYTES: usize = 512 * 1024;
+const LOG_CACHE_BYTES: usize = 256 * 1024;
 
 impl LogStore {
     /// Open or create the log database. Tables stay absent until the first write.

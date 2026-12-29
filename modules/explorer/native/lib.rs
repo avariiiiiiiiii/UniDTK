@@ -170,6 +170,16 @@ impl Explorer {
             return;
         }
         self.clear_transient();
+        {
+            let mut m = self.model.borrow_mut();
+            m.thumbs.clear();
+            m.thumbs.shrink_to_fit();
+            m.thumbs_in_flight = 0;
+            m.preview = None;
+            m.search_results.clear();
+            m.search_results.shrink_to_fit();
+            m.bump();
+        }
         self.is_open = false;
         act.close();
         act.redraw();
@@ -619,6 +629,11 @@ impl Explorer {
                 .map(|i| i.path.clone())
                 .collect();
 
+            if m.thumbs.len() > 256 {
+                let keep: std::collections::HashSet<&str> =
+                    paths.iter().map(String::as_str).collect();
+                m.thumbs.retain(|k, v| matches!(v, ThumbState::Pending) || keep.contains(k.as_str()));
+            }
             for path in paths {
                 if out.len() >= avail {
                     break;

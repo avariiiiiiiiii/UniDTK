@@ -30,7 +30,6 @@ fn copy_native_binaries(target_dir: &Path) {
     let _ = std::fs::remove_file(target_dir.join("ciadpi.exe"));
     let opt_dirs = [
         Path::new("../opt/tdlib-native/win32-x64"),
-        Path::new("../opt/onnxruntime"),
         Path::new("../opt/singbox"),
     ];
     for opt_dir in &opt_dirs {

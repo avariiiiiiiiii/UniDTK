@@ -83,7 +83,7 @@ fn layout_link(
         }
     };
     let ask_again = ask.clone();
-    let mut subscriptions = vec!["desk-layout-changed", "display-changed"];
+    let mut subscriptions = vec!["desk-layout-changed", "display-changed", "ota-state"];
     for event in widgets.iter().flat_map(|ty| ty.events.iter()) {
         if !subscriptions.contains(event) {
             subscriptions.push(event);
@@ -246,8 +246,22 @@ pub fn run(widgets: &'static [&'static crate::widget::WidgetType]) -> Result<(),
     spec.fonts = FONTS;
     spec.poll = Some(poll);
     spec.on_key = Some(on_key);
+    // Release decoded CPU pixel buffers immediately after GPU upload (`gpu_only`) and
+    // cap standalone image texture residency to 16 MiB so browsing Explorer, Telegram,
+    // and MP3 covers does not accumulate unbounded RAM over long sessions.
+    ImageCache::set_gpu_budget(Some(rune::GpuBudget {
+        resident: 16 * 1024 * 1024,
+        volatile: 0,
+    }));
     // The menu's SVG icons rasterize on the image cache's workers, which wake the desk.
-    spec.setup = Some(|state: &mut Host, waker| state.images = Some(ImageCache::new(waker)));
+    spec.setup = Some(|state: &mut Host, waker| {
+        let limits = rune::ImageLimits::new()
+            .with_gpu_only(true)
+            .with_max_side(2048)
+            .with_max_alloc(32 * 1024 * 1024)
+            .with_stream_animations_over(2 * 1024 * 1024);
+        state.images = Some(ImageCache::new(waker).with_default_limits(limits));
+    });
     let ui_slot: Arc<std::sync::OnceLock<rune::AppHandle<Host>>> = Arc::new(std::sync::OnceLock::new());
     let state_ui = ui_slot.clone();
     // Without a kernel there is nobody to ask: draw the module defaults.

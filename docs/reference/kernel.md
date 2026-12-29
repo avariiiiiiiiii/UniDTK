@@ -12,8 +12,9 @@ The kernel owns:
 
 - the frame: windows, overlays, layout, lifecycle, and attaching the window to the desktop (`core/kernel/wallpaper.rs`);
 - the widget system: loading, placing, dragging, adding and removing widgets;
-- the command inventory and the event bus (`core/kernel/command_inventory.rs`, `core/kernel/events.rs`), and the list of modules (`core/kernel/registry.rs`, which the CLI reads too; the kernel's registry starts the modules and maps each module command to its module);
+- the command inventory and the event bus (`core/kernel/command_inventory.rs`, `core/kernel/events.rs`), and the list of modules (`core/kernel/registry.rs`, exposed to the CLI offline via `unidtk.exe --cli-manifest` / `--doctor-modules` so `udtk.exe` never duplicates module binaries);
 - storage: `unidtk.redb` and `unidtk_logs.redb` (see [Storage](storage.md));
+- signed OTA updates (`core/kernel/updater.rs`, `core/kernel/ota_manifest.rs`), checking GitHub Releases and staging verified NSIS upgrades into `%LOCALAPPDATA%\UniDTK\updates\`;
 - the contract crate `unidtk-api` (`core/api`), which is all a module may depend on;
 - the IPC server and the tray.
 

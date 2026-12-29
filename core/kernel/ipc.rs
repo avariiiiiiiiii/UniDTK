@@ -597,6 +597,11 @@ static ROUTES: &[(&str, Handler)] = &[
     (crate::command_inventory::HOST_TREE.name, handle_host_tree),
     (crate::command_inventory::HOST_FRAMES.name, handle_host_frames),
     (crate::command_inventory::HOST_HIT.name, handle_host_hit),
+    (crate::command_inventory::OTA_STATUS.name, handle_ota_status),
+    (crate::command_inventory::OTA_CHECK.name, handle_ota_check),
+    (crate::command_inventory::OTA_DOWNLOAD.name, handle_ota_download),
+    (crate::command_inventory::OTA_INSTALL.name, handle_ota_install),
+    (crate::command_inventory::OTA_CONFIG_SET.name, handle_ota_config_set),
 ];
 
 pub(crate) fn ping_payload() -> serde_json::Value {
@@ -604,11 +609,12 @@ pub(crate) fn ping_payload() -> serde_json::Value {
     serde_json::json!({
         "pong": true,
         "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
         // What this build speaks and can do. A client compares `proto` with its own
         // and refuses to guess when they differ (an installed bridge and the app are
         // replaced independently).
         "proto": PROTOCOL,
-        "capabilities": ["envelope-v1", "log-delta", "door-policy", "ws-door", "native-host", "cli-token-v1"],
+        "capabilities": ["envelope-v1", "log-delta", "door-policy", "ws-door", "native-host", "cli-token-v1", "ota-v1"],
         "cdpPort": serde_json::Value::Null,
         "wsPort": crate::ws::port(),
         "host": {
@@ -1007,6 +1013,30 @@ fn handle_host_hit(_server: &IpcServer, args: &Args) -> Result<serde_json::Value
     proxy_host_request(None, "hit", args)
 }
 
+fn handle_ota_status(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
+    Ok(crate::updater::status())
+}
+
+fn handle_ota_check(server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
+    crate::updater::check_now(Some(&server.db))
+}
+
+fn handle_ota_download(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
+    crate::updater::download_now()
+}
+
+fn handle_ota_install(_server: &IpcServer, _args: &Args) -> Result<serde_json::Value, String> {
+    crate::updater::install_now()
+}
+
+fn handle_ota_config_set(server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
+    let auto_check = args
+        .get("autoCheck")
+        .or_else(|| args.get("auto_check"))
+        .and_then(|v| v.as_bool());
+    crate::updater::set_config(&server.db, auto_check)
+}
+
 #[cfg(test)]
 mod route_tests {
     use super::*;
@@ -1037,7 +1067,7 @@ mod route_tests {
     #[test]
     fn every_socket_command_has_a_handler() {
         let module_commands = crate::registry::all_module_commands();
-        for spec in crate::command_inventory::socket_commands() {
+        for spec in crate::registry::socket_commands() {
             assert!(
                 ROUTES.iter().any(|(name, _)| *name == spec.name)
                     || module_commands.iter().any(|(_, module_spec)| module_spec.name == spec.name),
@@ -1059,7 +1089,7 @@ mod route_tests {
 
     /// The spec of any command of the application, the kernel's or a module's.
     fn spec(name: &str) -> Option<&'static CommandSpec> {
-        crate::command_inventory::manifest().into_iter().find(|spec| spec.name == name)
+        crate::registry::manifest().into_iter().find(|spec| spec.name == name)
     }
 
     fn door(name: &str, door: Door) -> Result<(), String> {

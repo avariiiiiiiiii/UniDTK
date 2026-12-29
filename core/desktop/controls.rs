@@ -136,8 +136,8 @@ pub fn select_trigger<S: 'static>(
 
 /// `.menu-note`: 12 px on 1.45 lines, at 75 %.
 pub fn note(look: &Look, content: &str) -> El {
-    el().pl(4.0).pt(4.0).pr(4.0).pb(8.0)
-        .child(text(content.to_string()).font(look.font(12.0, 400.0).lh(12.0 * 1.45)).color(look.fg.alpha(0.75)).wrap())
+    el().w_full().min_w(0.0).pl(4.0).pt(4.0).pr(4.0).pb(8.0)
+        .child(text(content.to_string()).w_full().font(look.font(12.0, 400.0).lh(12.0 * 1.45)).color(look.fg.alpha(0.75)).wrap())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

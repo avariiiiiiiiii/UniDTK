@@ -149,13 +149,163 @@ fn read_url_file(path: &Path) -> Option<(String, String)> {
     parse_url_text(&String::from_utf8_lossy(&bytes))
 }
 
+/// Returns `true` when `path` points into Windows Installer's private icon-stub
+/// cache (`C:\Windows\Installer\{PRODUCT-GUID}\*.exe`), which MSI advertised
+/// shortcuts return from `IShellLinkW::GetPath` even though those files are
+/// icon resource containers and fail `ShellExecuteW` with `SE_ERR_ACCESSDENIED` (5).
+fn is_msi_installer_stub(path: &str) -> bool {
+    let norm = path.trim().replace('/', "\\").to_ascii_lowercase();
+    let Some(pos) = norm.find("\\windows\\installer\\{") else {
+        return false;
+    };
+    norm[pos + "\\windows\\installer\\{".len()..].contains("}\\")
+}
+
+/// Extracts the `{GUID}` product code from a `C:\Windows\Installer\{GUID}\...` path.
+fn msi_product_code_from_stub(path: &str) -> Option<String> {
+    let norm = path.trim().replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    let pos = lower.find("\\windows\\installer\\{")?;
+    let start = pos + "\\windows\\installer\\".len();
+    let rest = &norm[start..];
+    let end = rest.find('}')?;
+    let guid = &rest[..=end];
+    (guid.len() == 38).then(|| guid.to_string())
+}
+
+/// Resolves an MSI advertised `.lnk` shortcut via `msi.dll` (`MsiGetShortcutTargetW` +
+/// `MsiGetComponentPathW`), loaded lazily so `msi.dll` is not in the PE import table.
+fn resolve_msi_shortcut(path: &Path) -> Option<(String, String)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type MsiGetShortcutTargetFn =
+        unsafe extern "system" fn(*const u16, *mut u16, *mut u16, *mut u16) -> u32;
+    type MsiGetComponentPathFn =
+        unsafe extern "system" fn(*const u16, *const u16, *mut u16, *mut u32) -> i32;
+
+    struct MsiApi {
+        get_shortcut_target: MsiGetShortcutTargetFn,
+        get_component_path: MsiGetComponentPathFn,
+    }
+
+    static MSI: OnceLock<Option<MsiApi>> = OnceLock::new();
+    let api = MSI
+        .get_or_init(|| unsafe {
+            let module = LoadLibraryW(w!("msi.dll")).ok()?;
+            let target_sym = GetProcAddress(module, s!("MsiGetShortcutTargetW"))?;
+            let path_sym = GetProcAddress(module, s!("MsiGetComponentPathW"))?;
+            Some(MsiApi {
+                get_shortcut_target: std::mem::transmute::<_, MsiGetShortcutTargetFn>(target_sym),
+                get_component_path: std::mem::transmute::<_, MsiGetComponentPathFn>(path_sym),
+            })
+        })
+        .as_ref()?;
+
+    let mut wide_lnk: Vec<u16> = OsStr::new(path.as_os_str()).encode_wide().collect();
+    wide_lnk.push(0);
+    let mut product = [0u16; 39];
+    let mut feature = [0u16; 39];
+    let mut component = [0u16; 39];
+    // SAFETY: valid null-terminated UTF-16 input and MSI-sized 39-wchar output buffers.
+    let rc = unsafe {
+        (api.get_shortcut_target)(
+            wide_lnk.as_ptr(),
+            product.as_mut_ptr(),
+            feature.as_mut_ptr(),
+            component.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let prod_len = product.iter().position(|&c| c == 0).unwrap_or(product.len());
+    let prod_str = String::from_utf16_lossy(&product[..prod_len]);
+    let comp_len = component.iter().position(|&c| c == 0).unwrap_or(component.len());
+    if prod_str.is_empty() || comp_len == 0 {
+        return None;
+    }
+
+    let mut out = vec![0u16; 1024];
+    let mut out_len = out.len() as u32;
+    // SAFETY: `product` and `component` are null-terminated; `out_len` matches `out.len()`.
+    let state = unsafe {
+        (api.get_component_path)(
+            product.as_ptr(),
+            component.as_ptr(),
+            out.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    // INSTALLSTATE_LOCAL (3) or INSTALLSTATE_SOURCE (4).
+    if state != 3 && state != 4 {
+        return None;
+    }
+    let end = out.iter().position(|&c| c == 0).unwrap_or(out_len as usize).min(out.len());
+    let resolved = String::from_utf16_lossy(&out[..end]);
+    if resolved.is_empty() || !Path::new(&resolved).exists() {
+        return None;
+    }
+    Some((prod_str, resolved))
+}
+
+/// Resolves a broken `C:\Windows\Installer\{GUID}\*.exe` stub back to its real executable
+/// by inspecting Start Menu / Desktop `.lnk` files for the same MSI product code.
+fn resolve_msi_stub_target(stub_path: &str) -> Option<String> {
+    let wanted_prod = msi_product_code_from_stub(stub_path)?;
+    let stub_lower = stub_path.trim().replace('/', "\\").to_ascii_lowercase();
+    use windows::Win32::UI::Shell::{
+        FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    };
+    let mut files = Vec::new();
+    for id in [
+        &FOLDERID_CommonPrograms,
+        &FOLDERID_Programs,
+        &FOLDERID_Desktop,
+        &FOLDERID_PublicDesktop,
+    ] {
+        if let Some(dir) = known_folder(id) {
+            collect_shortcuts(&dir, &mut files);
+        }
+    }
+    let mut fallback_same_product = None;
+    for lnk in files {
+        if !lnk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some((prod, real_exe)) = resolve_msi_shortcut(&lnk) else {
+            continue;
+        };
+        if !prod.eq_ignore_ascii_case(&wanted_prod) {
+            continue;
+        }
+        if fallback_same_product.is_none() {
+            fallback_same_product = Some(real_exe.clone());
+        }
+        // Prefer an exact icon-stub match if a single MSI product installs multiple apps.
+        if let Ok((_, _, icon)) = resolve_lnk(&lnk) {
+            let (icon_file, _) = split_icon_location(&icon);
+            if icon_file.replace('/', "\\").eq_ignore_ascii_case(&stub_lower) {
+                return Some(real_exe);
+            }
+        }
+    }
+    fallback_same_product
+}
+
 /// Target path, arguments, and optional explicit icon location of a `.lnk`. Must run inside [`with_com`].
-/// Advertised installer shortcuts (Office and the like) have no target path;
-/// for those the `.lnk` itself is what Windows launches, so it is kept.
+/// Advertised MSI installer shortcuts (`MsiGetShortcutTargetW`) are resolved to their real
+/// component executable (falling back to the `.lnk` itself rather than the non-runnable
+/// `C:\Windows\Installer\{GUID}\*Icon.exe` stub).
 fn resolve_lnk(path: &Path) -> Result<(String, String, String), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let msi_target = resolve_msi_shortcut(path).map(|(_, exe)| exe);
 
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
@@ -174,12 +324,22 @@ fn resolve_lnk(path: &Path) -> Result<(String, String, String), String> {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             String::from_utf16_lossy(&buf[..end])
         };
-        let icon = format_icon_location(&utf16(&icon_buf), icon_idx);
-        let target = utf16(&target);
-        if target.is_empty() {
-            return Ok((path.display().to_string(), String::new(), icon));
+        let mut icon = format_icon_location(&utf16(&icon_buf), icon_idx);
+        let raw_target = utf16(&target);
+        let args_str = utf16(&args);
+        if let Some(real_exe) = msi_target {
+            if icon.is_empty() && is_msi_installer_stub(&raw_target) {
+                icon = raw_target;
+            }
+            return Ok((real_exe, args_str, icon));
         }
-        Ok((target, utf16(&args), icon))
+        if raw_target.is_empty() || is_msi_installer_stub(&raw_target) {
+            if icon.is_empty() && is_msi_installer_stub(&raw_target) {
+                icon = raw_target;
+            }
+            return Ok((path.display().to_string(), args_str, icon));
+        }
+        Ok((raw_target, args_str, icon))
     }
 }
 
@@ -376,11 +536,21 @@ pub fn launch(target: &str, args: &str) -> Result<(), String> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let file = HSTRING::from(target);
+    let effective_target = if is_msi_installer_stub(target) {
+        let stub = target.to_string();
+        with_com(move || resolve_msi_stub_target(&stub))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| target.to_string())
+    } else {
+        target.to_string()
+    };
+
+    let file = HSTRING::from(effective_target.as_str());
     let params = HSTRING::from(args);
-    let dir = Path::new(target)
+    let dir = Path::new(effective_target.as_str())
         .parent()
-        .filter(|_| !is_url(target))
+        .filter(|_| !is_url(effective_target.as_str()))
         .map(|p| HSTRING::from(p.as_os_str()));
     let rc = unsafe {
         ShellExecuteW(
@@ -393,7 +563,7 @@ pub fn launch(target: &str, args: &str) -> Result<(), String> {
         )
     };
     if rc.0 as isize <= 32 {
-        return Err(format!("не удалось открыть {target} (код {})", rc.0 as isize));
+        return Err(format!("не удалось открыть {effective_target} (код {})", rc.0 as isize));
     }
     Ok(())
 }
@@ -1155,6 +1325,49 @@ pub fn migrate_copied_shortcuts(db: &crate::unidtk_db::UniDtkDatabase) -> Result
     Ok(moved.len())
 }
 
+/// Repairs previously saved folder shortcuts whose target accidentally landed on
+/// a non-runnable `C:\Windows\Installer\{GUID}\*Icon.exe` MSI stub, replacing it
+/// with the real installed component executable while preserving the icon hint.
+pub fn repair_msi_shortcuts(db: &crate::unidtk_db::UniDtkDatabase) -> Result<usize, String> {
+    let folders = db.list_folders()?;
+    let stubs: Vec<String> = folders
+        .iter()
+        .flat_map(|f| f.items.iter())
+        .map(|it| it.target.clone())
+        .filter(|t| is_msi_installer_stub(t))
+        .collect();
+    if stubs.is_empty() {
+        return Ok(0);
+    }
+    let resolved: Vec<(String, String)> = with_com(move || {
+        stubs
+            .into_iter()
+            .filter_map(|stub| resolve_msi_stub_target(&stub).map(|real| (stub, real)))
+            .collect()
+    })?;
+    if resolved.is_empty() {
+        return Ok(0);
+    }
+    let mut fixed = 0usize;
+    for mut folder in folders {
+        let mut changed = false;
+        for item in &mut folder.items {
+            if let Some((stub, real)) = resolved.iter().find(|(s, _)| s == &item.target) {
+                if item.icon.is_empty() {
+                    item.icon = stub.clone();
+                }
+                item.target = real.clone();
+                changed = true;
+                fixed += 1;
+            }
+        }
+        if changed {
+            db.save_folder(&folder)?;
+        }
+    }
+    Ok(fixed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,5 +1475,18 @@ mod tests {
         assert_eq!(public_favicon_host("http://localhost:3000"), None);
         assert_eq!(public_favicon_host("https://intranet/home"), None);
         assert_eq!(public_favicon_host("steam://rungameid/1"), None);
+    }
+
+    #[test]
+    fn msi_installer_stub_detection_and_guid_extraction() {
+        let stub = r"C:\WINDOWS\Installer\{64F88056-AA7A-488E-B0F9-A31733228203}\LightcraftIcon.exe";
+        assert!(is_msi_installer_stub(stub));
+        assert_eq!(
+            msi_product_code_from_stub(stub).as_deref(),
+            Some("{64F88056-AA7A-488E-B0F9-A31733228203}")
+        );
+        assert!(!is_msi_installer_stub(r"C:\Program Files\LightCraft\lightcraft.exe"));
+        assert!(!is_msi_installer_stub(r"C:\Windows\notepad.exe"));
+        assert_eq!(msi_product_code_from_stub(r"C:\Windows\Installer\short.exe"), None);
     }
 }

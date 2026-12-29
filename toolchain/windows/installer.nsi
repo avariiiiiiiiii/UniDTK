@@ -5,17 +5,20 @@
 
 Unicode true
 SetCompressor /SOLID lzma
+SetCompressorDictSize 64
 RequestExecutionLevel admin
 
 !ifndef REPO_ROOT
   !define REPO_ROOT "..\.."
 !endif
+!ifndef PRODUCT_VERSION
+  !define PRODUCT_VERSION "0.1.0"
+!endif
 !ifndef OUT_FILE
-  !define OUT_FILE "${REPO_ROOT}\target\release\bundle\nsis\UniDTK_0.1.0_x64-setup.exe"
+  !define OUT_FILE "${REPO_ROOT}\target\release\bundle\nsis\UniDTK_${PRODUCT_VERSION}_x64-setup.exe"
 !endif
 
 !define PRODUCT_NAME "UniDTK"
-!define PRODUCT_VERSION "0.1.0"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\UniDTK"
 
 Name "${PRODUCT_NAME}"
@@ -27,6 +30,7 @@ ShowUnInstDetails show
 
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 !include "hooks.nsh"
 
 !define MUI_ICON "${REPO_ROOT}\assets\app-icons\icon.ico"
@@ -62,7 +66,6 @@ Section "Install"
   File "${REPO_ROOT}\target\release\vpn-helper.exe"
   File "/oname=unidtk-vpn-core.exe" "${REPO_ROOT}\opt\singbox\sing-box.exe"
   File "${REPO_ROOT}\opt\singbox\wintun.dll"
-  File "${REPO_ROOT}\opt\onnxruntime\onnxruntime.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\tdjson.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\libcrypto-3-x64.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\libssl-3-x64.dll"
@@ -136,6 +139,17 @@ Section "Install"
 
   ; Ensure User PATH and register Windows scheduled tasks.
   !insertmacro NSIS_HOOK_POSTINSTALL
+
+  ; Silent OTA upgrade passes `/RELAUNCH`: restart UniDTK unelevated via its
+  ; registered logon task (falls back to direct launch if Task Scheduler denies).
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/RELAUNCH" $R1
+  IfErrors uni_no_relaunch
+    nsExec::ExecToStack 'schtasks /run /tn UniDTK'
+    Pop $0
+    Pop $1
+  uni_no_relaunch:
 SectionEnd
 
 Section "Uninstall"

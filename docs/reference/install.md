@@ -10,7 +10,7 @@ The installed application lives in `C:\Program Files\UniDTK` (the installer runs
 
 r[install.data-in-localappdata]
 
-Everything mutable is in `%LOCALAPPDATA%\UniDTK`: the databases, `logs/`, `cache/` (including the rendered book), `tdlib/` (the Telegram session), `models/`, and `music/`. Roaming (`%APPDATA%`) and LocalLow are not used: the configuration holds absolute paths and a browser name for cookies, so it must not travel with a roaming profile.
+Everything mutable is in `%LOCALAPPDATA%\UniDTK`: the databases, `logs/`, `cache/` (including the rendered book), `tdlib/` (the Telegram session), `models/`, `runtime/` (on-demand downloaded runtime DLLs such as `onnxruntime.dll`), `updates/` (staged OTA installers), and `music/`. Roaming (`%APPDATA%`) and LocalLow are not used: the configuration holds absolute paths and a browser name for cookies, so it must not travel with a roaming profile.
 
 r[install.paths-in-one-place]
 
@@ -47,4 +47,8 @@ Every task runs a native binary directly, with its arguments. `powershell.exe`, 
 
 r[install.embed-or-bundle]
 
-A component with a library API is loaded lazily via `LoadLibraryExW` / `load-dynamic` (ONNX Runtime CPU as `onnxruntime.dll` on first AI DJ inference without `DirectML.dll`; TDLib as `tdjson.dll` inside the lazy on-demand `unidtk-tg-worker.exe` child process so Windows reclaims all TDLib commit on idle unload). Audio playback in `mp3-player` is compiled in pure Rust (`symphonia` + `cpal`, zero external `libmpv-2.dll`). Components without a library API are bundled as separate programs (`unidtk-vpn-core.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks that each is present.
+A component with a library API is loaded lazily via `LoadLibraryExW` / `load-dynamic`. TDLib (`tdjson.dll` and OpenSSL companions) ships inside the installer and runs inside the lazy on-demand `unidtk-tg-worker.exe` child process so Windows reclaims all TDLib commit on idle unload. ONNX Runtime CPU (`onnxruntime.dll`, without `DirectML.dll`) is fetched on demand alongside the AI DJ model into `%LOCALAPPDATA%\UniDTK\runtime\onnxruntime.dll` (extracted via HTTP Range from the official Microsoft release archive and verified against its pinned SHA-256 before `LoadLibraryExW`). Audio playback in `mp3-player` is compiled in pure Rust (`symphonia` + `cpal`, zero external `libmpv-2.dll`). Components without a library API are bundled as separate programs (`unidtk-vpn-core.exe`, yt-dlp). Go and Python runtimes stay hidden inside those binaries; the user installs nothing. `udtk doctor` checks each declared dependency according to its severity.
+
+## OTA updates
+
+The kernel (`core/kernel/updater.rs`) checks signed GitHub Releases manifests (`ota-manifest.json`), verifies the canonical Ed25519 signature against the compiled-in public key, rejects downgrades by SemVer comparison, streams the NSIS setup executable into `%LOCALAPPDATA%\UniDTK\updates\` with HTTP Range resume and SHA-256 verification, and launches the verified installer silently (`/S /RELAUNCH`) on explicit user confirmation from the central settings menu (`core/desktop/menu.rs`). Release manifests are signed offline with `udtk ota sign`.

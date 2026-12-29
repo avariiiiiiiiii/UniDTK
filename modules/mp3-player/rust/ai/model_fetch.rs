@@ -684,8 +684,325 @@ fn run_chain(epoch: u64) -> Result<(), String> {
                 .to_string(),
         );
     }
-    unidtk_api::log("mp3-player: AI DJ модель докачана в каталог данных");
+    ensure_onnxruntime_downloaded()?;
+    unidtk_api::log("mp3-player: AI DJ модель и ONNX Runtime готовы в каталоге данных");
     Ok(())
+}
+
+// ── On-demand ONNX Runtime CPU DLL (official Microsoft GitHub release via ZIP Range) ──
+
+/// Official Microsoft ONNX Runtime v1.28.3 Windows x64 release archive.
+/// We fetch ONLY the `lib/onnxruntime.dll` entry (~5.40 MiB compressed) using HTTP Range
+/// over the ZIP central directory instead of downloading the full 75 MiB SDK archive.
+const ORT_RELEASE_ZIP_URL: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.28.3/onnxruntime-win-x64-1.28.3.zip";
+/// Pinned SHA-256 of `onnxruntime-win-x64-1.28.3/lib/onnxruntime.dll` (15,828,832 bytes).
+const PINNED_ORT_V128_SHA256: &str =
+    "4d2774a5f64e4a230b16b74b167171e92f65b0683c19680c1d04fb284b92a6e2";
+/// Legacy bundled `onnxruntime.dll` v1.27 (15,383,864 bytes), accepted when migrated from
+/// an earlier Program Files installation so upgrading users avoid re-downloading.
+const PINNED_ORT_LEGACY_SHA256: &str =
+    "79df49bcbefb604c019785925daef859c0348280616364e28103d73d4152f6d7";
+const PINNED_ORT_V128_SIZE: u64 = 15_828_832;
+
+fn is_allowed_ort_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h.ends_with(".github.com")
+        || h == "githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+/// Follows up to `MAX_REDIRECTS` HTTPS redirects while enforcing the GitHub/CDN host allowlist.
+fn ort_request(
+    agent: &ureq::Agent,
+    method: &str,
+    start_url: &str,
+    range: Option<&str>,
+) -> Result<(String, ureq::Response), String> {
+    let mut current = start_url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let parsed = url::Url::parse(&current)
+            .map_err(|e| format!("некорректный URL ONNX Runtime: {e}"))?;
+        if parsed.scheme() != "https" {
+            return Err("ONNX Runtime URL должен использовать HTTPS".into());
+        }
+        let host = parsed.host_str().unwrap_or("");
+        if !is_allowed_ort_host(host) || is_non_public_ip(host) {
+            return Err(format!("неразрешённый хост для ONNX Runtime: {host}"));
+        }
+        let mut req = agent.request(method, &current);
+        if let Some(r) = range {
+            req = req.set("Range", r);
+        }
+        match req.call() {
+            Ok(resp) if (300..400).contains(&resp.status()) => {
+                let loc = resp
+                    .header("Location")
+                    .ok_or_else(|| "редирект без заголовка Location".to_string())?;
+                current = parsed
+                    .join(loc)
+                    .map_err(|e| format!("некорректный Location: {e}"))?
+                    .to_string();
+            }
+            Ok(resp) => return Ok((current, resp)),
+            Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => {
+                let loc = resp
+                    .header("Location")
+                    .ok_or_else(|| "редирект без заголовка Location".to_string())?;
+                current = parsed
+                    .join(loc)
+                    .map_err(|e| format!("некорректный Location: {e}"))?
+                    .to_string();
+            }
+            Err(e) => return Err(format!("HTTP ошибка ONNX Runtime: {e}")),
+        }
+    }
+    Err("слишком много редиректов при загрузке ONNX Runtime".into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ZipEntryLoc {
+    method: u16,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    name_len: usize,
+    local_header_offset: u64,
+}
+
+fn find_zip_entry_in_cd(cd: &[u8], suffix: &str) -> Option<ZipEntryLoc> {
+    let mut pos = 0usize;
+    while pos + 46 <= cd.len() {
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let crc32 = u32::from_le_bytes([cd[pos + 16], cd[pos + 17], cd[pos + 18], cd[pos + 19]]);
+        let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as u64;
+        let uncomp_size = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let local_header_offset =
+            u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
+        let name_end = pos + 46 + name_len;
+        if name_end > cd.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&cd[pos + 46..name_end]);
+        if name.ends_with(suffix) {
+            return Some(ZipEntryLoc {
+                method,
+                crc32,
+                comp_size,
+                uncomp_size,
+                name_len,
+                local_header_offset,
+            });
+        }
+        pos = name_end + extra_len + comment_len;
+    }
+    None
+}
+
+fn find_eocd(tail: &[u8]) -> Option<(u64, u64)> {
+    if tail.len() < 22 {
+        return None;
+    }
+    for pos in (0..=tail.len() - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let cd_size =
+                u32::from_le_bytes([tail[pos + 12], tail[pos + 13], tail[pos + 14], tail[pos + 15]]) as u64;
+            let cd_offset =
+                u32::from_le_bytes([tail[pos + 16], tail[pos + 17], tail[pos + 18], tail[pos + 19]]) as u64;
+            return Some((cd_size, cd_offset));
+        }
+    }
+    None
+}
+
+/// Verifies that an on-demand `onnxruntime.dll` stored in user-writable AppData matches
+/// a compiled-in pinned SHA-256 digest before `LoadLibraryExW` executes code from it.
+pub fn verify_onnxruntime_integrity(dll_path: &Path) -> Result<(), String> {
+    let runtime_root = unidtk_api::paths::data_dir_view().join("runtime");
+    // Only enforce pinned check strictly for user-writable AppData copies (read-only Program
+    // Files or developer checkout `opt/onnxruntime` are trusted locally, though they match too).
+    if !dll_path.starts_with(&runtime_root) {
+        return Ok(());
+    }
+    let sha = sha256_file(dll_path)?;
+    if sha.eq_ignore_ascii_case(PINNED_ORT_V128_SHA256)
+        || sha.eq_ignore_ascii_case(PINNED_ORT_LEGACY_SHA256)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "SHA-256 onnxruntime.dll ({sha}) не совпадает с закреплённой подписью — файл отклонён"
+    ))
+}
+
+fn fetch_onnxruntime_once(transport: Transport, final_path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let agent = transport.agent()?;
+    let (resolved_url, head) = ort_request(&agent, "HEAD", ORT_RELEASE_ZIP_URL, None)?;
+    let total_sz: u64 = head
+        .header("Content-Length")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "сервер не вернул Content-Length для ONNX Runtime".to_string())?;
+    let tail_start = total_sz.saturating_sub(65_536);
+    let (_, tail_resp) = ort_request(
+        &agent,
+        "GET",
+        &resolved_url,
+        Some(&format!("bytes={tail_start}-{}", total_sz - 1)),
+    )?;
+    let mut tail = Vec::with_capacity(65_536);
+    tail_resp
+        .into_reader()
+        .take(128 * 1024)
+        .read_to_end(&mut tail)
+        .map_err(|e| format!("ошибка чтения хвоста ZIP: {e}"))?;
+    let (cd_size, cd_offset) =
+        find_eocd(&tail).ok_or_else(|| "не найден EOCD в архиве ONNX Runtime".to_string())?;
+    let cd = if cd_offset >= tail_start && (cd_offset - tail_start) + cd_size <= tail.len() as u64 {
+        let s = (cd_offset - tail_start) as usize;
+        tail[s..s + cd_size as usize].to_vec()
+    } else {
+        let (_, cd_resp) = ort_request(
+            &agent,
+            "GET",
+            &resolved_url,
+            Some(&format!("bytes={cd_offset}-{}", cd_offset + cd_size - 1)),
+        )?;
+        let mut buf = Vec::with_capacity(cd_size as usize);
+        cd_resp
+            .into_reader()
+            .take(cd_size + 1024)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("ошибка чтения каталога ZIP: {e}"))?;
+        buf
+    };
+    let entry = find_zip_entry_in_cd(&cd, "/onnxruntime.dll")
+        .ok_or_else(|| "onnxruntime.dll не найден в архиве релиза".to_string())?;
+    if entry.uncomp_size != PINNED_ORT_V128_SIZE {
+        return Err(format!(
+            "неожиданный размер onnxruntime.dll: {} (ожидалось {PINNED_ORT_V128_SIZE})",
+            entry.uncomp_size
+        ));
+    }
+
+    let range_end = (entry.local_header_offset + 30 + entry.name_len as u64 + 512 + entry.comp_size)
+        .min(total_sz)
+        .saturating_sub(1);
+    let (_, body_resp) = ort_request(
+        &agent,
+        "GET",
+        &resolved_url,
+        Some(&format!("bytes={}-{range_end}", entry.local_header_offset)),
+    )?;
+    let mut chunk = Vec::with_capacity((range_end - entry.local_header_offset + 1) as usize);
+    body_resp
+        .into_reader()
+        .take(entry.comp_size + 4096)
+        .read_to_end(&mut chunk)
+        .map_err(|e| format!("ошибка скачивания onnxruntime.dll: {e}"))?;
+    if chunk.len() < 30 || &chunk[0..4] != b"PK\x03\x04" {
+        return Err("некорректный локальный заголовок ZIP для onnxruntime.dll".into());
+    }
+    let lnlen = u16::from_le_bytes([chunk[26], chunk[27]]) as usize;
+    let lelen = u16::from_le_bytes([chunk[28], chunk[29]]) as usize;
+    let data_start = 30 + lnlen + lelen;
+    let data_end = data_start + entry.comp_size as usize;
+    if data_end > chunk.len() {
+        return Err("неполный блок сжатых данных onnxruntime.dll".into());
+    }
+    let compressed = &chunk[data_start..data_end];
+
+    let part_path = part_path_of(final_path);
+    let mut out = fs::File::create(&part_path)
+        .map_err(|e| format!("не удалось создать {}: {e}", part_path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut crc = crc32fast::Hasher::new();
+    let mut written = 0u64;
+    let mut buf = [0u8; CHUNK];
+    let mut reader: Box<dyn Read> = match entry.method {
+        0 => Box::new(std::io::Cursor::new(compressed)),
+        8 => Box::new(flate2::read::DeflateDecoder::new(compressed)),
+        other => return Err(format!("неподдерживаемый метод сжатия ZIP: {other}")),
+    };
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("ошибка распаковки onnxruntime.dll: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("ошибка записи onnxruntime.dll: {e}"))?;
+        hasher.update(&buf[..n]);
+        crc.update(&buf[..n]);
+        written += n as u64;
+    }
+    out.flush()
+        .map_err(|e| format!("ошибка сброса onnxruntime.dll: {e}"))?;
+    drop(out);
+
+    let got_crc = crc.finalize();
+    let got_sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if written != PINNED_ORT_V128_SIZE
+        || got_crc != entry.crc32
+        || !got_sha.eq_ignore_ascii_case(PINNED_ORT_V128_SHA256)
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "проверка целостности onnxruntime.dll не пройдена (size={written}, crc=0x{got_crc:08x}, sha={got_sha})"
+        ));
+    }
+    if final_path.exists() {
+        let _ = fs::remove_file(final_path);
+    }
+    fs::rename(&part_path, final_path)
+        .map_err(|e| format!("не удалось сохранить {}: {e}", final_path.display()))?;
+    Ok(())
+}
+
+/// Ensures `onnxruntime.dll` is present locally (fetching ~5.4 MiB on demand from the
+/// official Microsoft release archive into `%LOCALAPPDATA%\UniDTK\runtime\onnxruntime.dll`
+/// when absent). Safe to call repeatedly.
+pub fn ensure_onnxruntime_downloaded() -> Result<PathBuf, String> {
+    if let Some(existing) = unidtk_api::paths::resolve_binary("onnxruntime.dll") {
+        if verify_onnxruntime_integrity(&existing).is_ok() {
+            return Ok(existing);
+        }
+        // Corrupted or unverified copy in user runtime dir — replace it cleanly.
+        let _ = fs::remove_file(&existing);
+    }
+    let dir = unidtk_api::paths::runtime_dir();
+    let final_path = dir.join("onnxruntime.dll");
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        for &transport in transports_for_attempt(attempt) {
+            unidtk_api::log(format!(
+                "mp3-player: скачиваю onnxruntime.dll (попытка {attempt}/3, {})",
+                transport.label()
+            ));
+            match fetch_onnxruntime_once(transport, &final_path) {
+                Ok(()) => {
+                    unidtk_api::log(format!(
+                        "mp3-player: onnxruntime.dll готов ({})",
+                        final_path.display()
+                    ));
+                    return Ok(final_path);
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        std::thread::sleep(backoff_delay(attempt));
+    }
+    Err(format!(
+        "не удалось скачать onnxruntime.dll (проверьте интернет или VPN): {last_err}"
+    ))
 }
 
 /// Single attempt failure: Fatal abandons the whole file (the source is broken),
@@ -2383,5 +2700,34 @@ mod tests {
         write_file(&manifest_path(&mdir), b"{not-json");
         assert!(verify_model_integrity(&graph_path).is_err());
         clear_model_dir(&guard);
+    }
+
+    #[test]
+    fn zip_central_directory_parser_finds_onnxruntime_entry() {
+        let name = b"onnxruntime-win-x64-1.28.3/lib/onnxruntime.dll";
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&[0u8; 6]);
+        cd.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        cd.extend_from_slice(&[0u8; 4]);
+        cd.extend_from_slice(&0x8399_63b6u32.to_le_bytes()); // crc
+        cd.extend_from_slice(&5_665_242u32.to_le_bytes()); // comp
+        cd.extend_from_slice(&15_828_832u32.to_le_bytes()); // uncomp
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&[0u8; 8]);
+        cd.extend_from_slice(&209_033u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+
+        let loc = find_zip_entry_in_cd(&cd, "/onnxruntime.dll").expect("entry found");
+        assert_eq!(loc.method, 8);
+        assert_eq!(loc.crc32, 0x8399_63b6);
+        assert_eq!(loc.comp_size, 5_665_242);
+        assert_eq!(loc.uncomp_size, 15_828_832);
+        assert_eq!(loc.local_header_offset, 209_033);
+        assert!(is_allowed_ort_host("github.com"));
+        assert!(is_allowed_ort_host("release-assets.githubusercontent.com"));
+        assert!(!is_allowed_ort_host("evil.example.com"));
     }
 }

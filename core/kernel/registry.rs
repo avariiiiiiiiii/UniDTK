@@ -47,6 +47,21 @@ pub fn all_module_commands() -> Vec<(&'static str, &'static CommandSpec)> {
         .collect()
 }
 
+/// Every command of the application: the kernel's, then each module's.
+pub fn manifest() -> Vec<&'static CommandSpec> {
+    crate::command_inventory::ALL
+        .iter()
+        .copied()
+        .chain(all_module_commands().into_iter().map(|(_, spec)| spec))
+        .collect()
+}
+
+/// The subset actually served over the socket (the CLI's door).
+#[allow(dead_code)]
+pub fn socket_commands() -> Vec<&'static CommandSpec> {
+    manifest().into_iter().filter(|spec| spec.on_socket()).collect()
+}
+
 /// A command name that a module may not take: one the kernel serves itself, or one
 /// an earlier module took. Either would leave a door serving one of two handlers.
 fn claimed_twice(modules: &[Arc<dyn Module>]) -> Option<String> {
@@ -279,5 +294,30 @@ mod tests {
         assert_eq!(order.len(), ALL_MODULE_IDS.len());
         let at = |id| order.iter().position(|m| *m == id).unwrap();
         assert!(at("vpn") < at("telegram"));
+    }
+
+    #[test]
+    fn full_manifest_is_unique_retry_safe_and_matches_simulate_probes() {
+        let all = manifest();
+        for (index, spec) in all.iter().enumerate() {
+            assert!(!spec.name.is_empty(), "command #{index} has no name");
+            assert!(!spec.summary.is_empty(), "command '{}' has no summary", spec.name);
+            let count = all.iter().filter(|other| other.name == spec.name).count();
+            assert_eq!(count, 1, "command '{}' is declared twice", spec.name);
+        }
+        for spec in socket_commands() {
+            assert!(!spec.is_write(), "write command '{}' on socket", spec.name);
+            assert!(spec.is_retry_safe(), "unsafe command '{}' on socket", spec.name);
+        }
+        for probe in crate::command_inventory::SIMULATE_PROBES {
+            let spec = all
+                .iter()
+                .copied()
+                .find(|s| s.name == probe.command)
+                .unwrap_or_else(|| panic!("simulate probe '{}' unknown", probe.command));
+            assert!(spec.on_socket() && !spec.is_write());
+            let args: serde_json::Value = serde_json::from_str(probe.args).expect("valid json");
+            assert!(args.is_object());
+        }
     }
 }

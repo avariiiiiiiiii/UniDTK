@@ -1195,14 +1195,18 @@ pub fn find_model_path() -> Result<std::path::PathBuf, String> {
 }
 
 /// Load `onnxruntime.dll` lazily on first AI DJ inference so `unidtk.exe` never
-/// maps ONNX Runtime or DirectML at process start.
+/// maps ONNX Runtime or DirectML at process start. Downloads the official CPU DLL
+/// on demand into `%LOCALAPPDATA%\UniDTK\runtime\onnxruntime.dll` if absent and
+/// verifies its pinned SHA-256 before loading.
 fn ensure_ort_initialized() -> Result<(), String> {
     static ORT_INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     ORT_INIT
         .get_or_init(|| {
-            let dll = unidtk_api::paths::resolve_binary("onnxruntime.dll").ok_or_else(|| {
-                "onnxruntime.dll not found in install directory or opt/onnxruntime".to_string()
-            })?;
+            let dll = match unidtk_api::paths::resolve_binary("onnxruntime.dll") {
+                Some(path) => path,
+                None => crate::ai::model_fetch::ensure_onnxruntime_downloaded()?,
+            };
+            crate::ai::model_fetch::verify_onnxruntime_integrity(&dll)?;
             let builder = ort::init_from(&dll).map_err(|e| {
                 format!("Failed to load ONNX Runtime from {}: {e}", dll.display())
             })?;

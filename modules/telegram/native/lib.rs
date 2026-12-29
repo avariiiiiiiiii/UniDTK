@@ -2513,7 +2513,11 @@ impl Telegram {
     }
 
     fn load_storage_stats(&mut self, act: &mut Act<'_>) {
+        let epoch = self.account_epoch;
         act.call_within::<Telegram>("telegram_storage_stats", json!({}), READ_WAIT, move |t, res, act| {
+            if t.account_epoch != epoch {
+                return;
+            }
             if let Ok(val) = res {
                 t.model.borrow_mut().storage = Some(StorageStats {
                     files_size: val["filesSize"].as_i64().unwrap_or(0),
@@ -2760,6 +2764,9 @@ impl Widget for Telegram {
                 self.apply_status(payload);
                 if authorized {
                     self.load_folders(act);
+                    if self.model.borrow().show_settings && self.model.borrow().storage.is_none() {
+                        self.load_storage_stats(act);
+                    }
                     if self.archive_reload_on_ready {
                         self.archive_reload_on_ready = false;
                         if self.model.borrow().active_tab == ChatListTab::Archive {

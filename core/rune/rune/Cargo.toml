@@ -34,6 +34,44 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 frame-profile = ["full-runtime", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile"]
 alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core?/alloc-sites", "rune-render-fx?/alloc-sites", "rune-host?/alloc-sites"]
 desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+# UniDTK minimal desktop feature: keeps the full Rune runtime, DX12/DirectComposition,
+# text/edit/selection, SVG/image codecs, media, virtual-list, layer-effects, uber-shaders,
+# and memory-inspect, while omitting desktop-shell (tray/print/spotlight/open-path),
+# terminal-grid, css-grid, app-drag, animated-icons, Windows UIA COM, and duplicate embedded fonts.
+unidtk-desktop = [
+  "a11y-tree",
+  "animated",
+  "bmp",
+  "full-runtime",
+  "gif",
+  "ico",
+  "icons",
+  "jpeg",
+  "layer-effects",
+  "media",
+  "memory-inspect",
+  "partial-damage",
+  "png",
+  "retained-paint",
+  "svg",
+  "svg-raster",
+  "text-edit",
+  "text-full",
+  "text-selection",
+  "uber-shaders",
+  "virtual-list",
+  "webp",
+  "windows-media",
+  "rune-core/default",
+  "rune-edit?/default",
+  "rune-gpu/default",
+  "rune-media-av?/default",
+  "rune-media-surface?/default",
+  "rune-present?/default",
+  "rune-render-core?/default",
+  "rune-render-fx?/default",
+  "rune-transfer?/default",
+]
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot"]
 macos-background-cursor = ["desktop-shell", "rune-host/macos-background-cursor"]

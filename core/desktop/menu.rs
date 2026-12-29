@@ -145,11 +145,85 @@ pub struct VariantMenu {
     pub morph: crate::surface::Morph,
 }
 
-/// The sheet over the menu: one widget's or one folder's settings (`popup.js`).
+/// Metadata of an available signed OTA release pushed over the `"ota-state"` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtaUpdateInfo {
+    pub version: String,
+    pub tag: String,
+    pub published_at: String,
+    pub notes: String,
+    pub size: u64,
+}
+
+/// Mirror of kernel `ota_status` / `"ota-state"` rendered in the central Settings menu (`r[kernel.menu-in-core]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtaUiState {
+    pub current_version: String,
+    pub status: String,
+    pub update: Option<OtaUpdateInfo>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub staged: bool,
+    pub message: Option<String>,
+    pub auto_check: bool,
+    pub last_checked_at: i64,
+}
+
+impl Default for OtaUiState {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            status: "idle".into(),
+            update: None,
+            bytes_done: 0,
+            bytes_total: 0,
+            staged: false,
+            message: None,
+            auto_check: true,
+            last_checked_at: 0,
+        }
+    }
+}
+
+impl OtaUiState {
+    pub fn from_value(v: &Value) -> Self {
+        let current_version = v["currentVersion"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string();
+        let status = v["status"].as_str().unwrap_or("idle").to_string();
+        let update = v.get("update").and_then(|u| u.as_object()).map(|u| OtaUpdateInfo {
+            version: u.get("version").and_then(Value::as_str).unwrap_or_default().to_string(),
+            tag: u.get("tag").and_then(Value::as_str).unwrap_or_default().to_string(),
+            published_at: u.get("publishedAt").and_then(Value::as_str).unwrap_or_default().to_string(),
+            notes: u.get("notes").and_then(Value::as_str).unwrap_or_default().to_string(),
+            size: u.get("size").and_then(Value::as_u64).unwrap_or(0),
+        });
+        Self {
+            current_version,
+            status,
+            update,
+            bytes_done: v["bytesDone"].as_u64().unwrap_or(0),
+            bytes_total: v["bytesTotal"].as_u64().unwrap_or(0),
+            staged: v["staged"].as_bool().unwrap_or(false),
+            message: v["message"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            auto_check: v["autoCheck"].as_bool().unwrap_or(true),
+            last_checked_at: v["lastCheckedAt"].as_i64().unwrap_or(0),
+        }
+    }
+
+    pub fn has_update(&self) -> bool {
+        matches!(self.status.as_str(), "available" | "ready")
+    }
+}
+
+/// The sheet over the menu: one widget's settings, one folder's settings, or kernel OTA updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sheet {
     Widget(String),
     Folder(String),
+    Updates,
 }
 
 pub struct Menu {
@@ -207,6 +281,10 @@ pub struct Menu {
     /// (`scrollbar-width: thin`, 11 px in Chromium), as the page's does. Set from the scroll
     /// view's own report, so it shows from the frame after the content outgrows the panel.
     pub overflow: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Latest OTA updater state received from the kernel (`"ota-state"` / `ota_status`).
+    pub ota: OtaUiState,
+    /// Last update version that triggered a non-blocking notification toast this session.
+    pub ota_toasted_version: Option<String>,
 }
 
 impl Default for Menu {
@@ -244,6 +322,8 @@ impl Default for Menu {
             item_names: Default::default(),
             highlight: None,
             overflow: Default::default(),
+            ota: OtaUiState::default(),
+            ota_toasted_version: None,
         }
     }
 }
@@ -472,7 +552,7 @@ pub fn open_sheet<S: MenuHost>(state: &mut S, sheet: Sheet, origin: &str, tx: &m
                 (false, None) => None,
             }
         }
-        Sheet::Folder(_) => None,
+        Sheet::Folder(_) | Sheet::Updates => None,
     };
     let menu = state.menu();
     let now = std::time::Instant::now();
@@ -679,6 +759,368 @@ pub fn surface_shadow(element: El, theme: &Theme, look: &Look) -> El {
     }
 }
 
+/// Accepts a kernel `"ota-state"` event (or `ota_status` reply), updating the central menu
+/// and raising a non-blocking notification toast once per newly discovered release.
+pub fn accept_ota_state<S: MenuHost>(state: &mut S, payload: &Value, tx: &mut Tx) -> bool {
+    let next = OtaUiState::from_value(payload);
+    let changed = state.menu_ref().ota != next;
+    let toast_ver = if next.has_update() {
+        next.update.as_ref().map(|u| u.version.clone()).filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    state.menu().ota = next;
+    if let Some(ver) = toast_ver {
+        let already = state.menu_ref().ota_toasted_version.as_deref() == Some(ver.as_str());
+        if !already {
+            state.menu().ota_toasted_version = Some(ver.clone());
+            state.toasts().show(
+                format!("Доступно обновление UniDTK v{ver}"),
+                false,
+                Some((
+                    "Открыть".into(),
+                    Box::new(|state: &mut S, tx: &mut Tx| open_updates(state, tx)),
+                )),
+            );
+            tx.instant();
+            return true;
+        }
+    }
+    if changed {
+        tx.instant();
+    }
+    changed
+}
+
+/// Opens the Settings menu directly to the Updates sheet (`r[shell.one-morph]`).
+pub fn open_updates<S: MenuHost>(state: &mut S, tx: &mut Tx) {
+    if !state.menu_ref().open {
+        toggle(state, tx);
+    }
+    open_sheet(state, Sheet::Updates, "hit:menu-updates", tx);
+    state.call(
+        "ota_status",
+        serde_json::json!({}),
+        Box::new(|state: &mut S, result, tx: &mut Tx| {
+            if let Ok(val) = result {
+                let _ = accept_ota_state(state, &val, tx);
+            }
+        }),
+    );
+}
+
+fn format_bytes_mb(bytes: u64) -> String {
+    format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn format_last_checked(ts: i64) -> String {
+    if ts <= 0 {
+        return "Ещё не проверялось".into();
+    }
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(ts, 0).single() {
+        Some(dt) => format!("Проверено {}", dt.format("%d.%m.%Y в %H:%M")),
+        None => "Проверено недавно".into(),
+    }
+}
+
+/// Renders the `"Обновления"` sheet inside the central Settings menu (`r[kernel.menu-in-core]`).
+pub fn updates_sheet<S: MenuHost>(
+    state: &S,
+    look: &Look,
+    theme: &Theme,
+    width: f32,
+    height: f32,
+) -> El {
+    let ota = &state.menu_ref().ota;
+    let (status_title, status_color) = match ota.status.as_str() {
+        "checking" => ("Проверка обновлений…".to_string(), look.fg),
+        "up_to_date" => ("Установлена актуальная версия".to_string(), look.fg),
+        "available" => {
+            let ver = ota.update.as_ref().map(|u| u.version.as_str()).unwrap_or("");
+            (format!("Доступна версия v{ver}"), look.accent_ink)
+        }
+        "downloading" => {
+            let pct = if ota.bytes_total > 0 {
+                ((ota.bytes_done as f64 / ota.bytes_total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            (
+                format!(
+                    "Загрузка обновления… {:.0}% ({} / {})",
+                    pct,
+                    format_bytes_mb(ota.bytes_done),
+                    format_bytes_mb(ota.bytes_total)
+                ),
+                look.accent_ink,
+            )
+        }
+        "ready" => {
+            let ver = ota.update.as_ref().map(|u| u.version.as_str()).unwrap_or("");
+            (format!("Версия v{ver} готова к установке"), look.accent_ink)
+        }
+        "installing" => ("Запуск установки и перезапуск…".to_string(), look.accent_ink),
+        "error" => ("Не удалось обновить".to_string(), look.status_error),
+        _ => ("Обновления не проверялись".to_string(), look.fg.alpha(0.85)),
+    };
+
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(14.0)
+        .fill(look.elev.alpha(0.07))
+        .border(1.0, look.elev.alpha(0.14))
+        .border_layout()
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("UniDTK v{}", ota.current_version))
+                        .font(look.display_font(15.0, 600.0))
+                        .color(look.fg)
+                        .single_line(),
+                )
+                .child(
+                    text(format_last_checked(ota.last_checked_at))
+                        .font(look.font(11.0, 400.0))
+                        .color(look.fg.alpha(0.65))
+                        .single_line(),
+                ),
+        )
+        .child(
+            text(status_title)
+                .w_full()
+                .font(look.font(13.0, 500.0))
+                .color(status_color)
+                .wrap(),
+        );
+
+    if let Some(msg) = ota.message.as_deref() {
+        let color = if ota.status == "error" {
+            look.status_error
+        } else {
+            look.fg.alpha(0.75)
+        };
+        card = card.child(text(msg.to_string()).w_full().font(look.font(12.0, 400.0)).color(color).wrap());
+    }
+
+    if ota.status == "downloading" && ota.bytes_total > 0 {
+        let frac = (ota.bytes_done as f32 / ota.bytes_total as f32).clamp(0.0, 1.0);
+        let track_w = (width - 68.0).max(80.0);
+        card = card.child(
+            el().w(track_w)
+                .h(6.0)
+                .radius(3.0)
+                .fill(look.elev.alpha(0.16))
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .w((track_w * frac).max(6.0))
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(theme.accent),
+                ),
+        );
+    }
+
+    if let Some(upd) = ota.update.as_ref() {
+        if upd.size > 0 {
+            card = card.child(
+                text(format!("Размер установщика: {}", format_bytes_mb(upd.size)))
+                    .font(look.font(11.5, 400.0))
+                    .color(look.fg.alpha(0.72))
+                    .single_line(),
+            );
+        }
+        if !upd.notes.trim().is_empty() {
+            card = card.child(
+                col()
+                    .w_full()
+                    .mt(4.0)
+                    .padding(10.0)
+                    .radius(10.0)
+                    .fill(look.elev.alpha(0.06))
+                    .border(1.0, look.elev.alpha(0.1))
+                    .border_layout()
+                    .child(
+                        text(upd.notes.trim().to_string())
+                            .w_full()
+                            .font(look.font(12.0, 400.0).lh(12.0 * 1.45))
+                            .color(look.fg.alpha(0.85))
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    let in_flight = matches!(ota.status.as_str(), "checking" | "downloading" | "installing");
+    let mut actions = row().w_full().gap(8.0).flex_wrap().pt(4.0);
+    match ota.status.as_str() {
+        "available" => {
+            actions = actions
+                .child(controls::button(
+                    look,
+                    "hit:ota-download".into(),
+                    "Скачать обновление",
+                    ButtonKind::Primary,
+                    |state: &mut S, _tx: &mut Tx| {
+                        state.call_long(
+                            "ota_download",
+                            serde_json::json!({}),
+                            std::time::Duration::from_secs(600),
+                            Box::new(|state: &mut S, res, tx: &mut Tx| match res {
+                                Ok(val) => {
+                                    let _ = accept_ota_state(state, &val, tx);
+                                }
+                                Err(err) => {
+                                    state.toasts().show(format!("Ошибка загрузки: {err}"), true, None);
+                                    tx.instant();
+                                }
+                            }),
+                        );
+                    },
+                ))
+                .child(controls::button(
+                    look,
+                    "hit:ota-check".into(),
+                    "Проверить",
+                    ButtonKind::Quiet,
+                    |state: &mut S, _tx: &mut Tx| {
+                        state.call_long(
+                            "ota_check",
+                            serde_json::json!({}),
+                            std::time::Duration::from_secs(30),
+                            Box::new(|state: &mut S, res, tx: &mut Tx| {
+                                if let Ok(val) = res {
+                                    let _ = accept_ota_state(state, &val, tx);
+                                }
+                            }),
+                        );
+                    },
+                ));
+        }
+        "ready" => {
+            actions = actions.child(controls::button(
+                look,
+                "hit:ota-install".into(),
+                "Установить и перезапустить",
+                ButtonKind::Primary,
+                |state: &mut S, _tx: &mut Tx| {
+                    state.call_long(
+                        "ota_install",
+                        serde_json::json!({}),
+                        std::time::Duration::from_secs(60),
+                        Box::new(|state: &mut S, res, tx: &mut Tx| match res {
+                            Ok(val) => {
+                                let _ = accept_ota_state(state, &val, tx);
+                            }
+                            Err(err) => {
+                                state.toasts().show(format!("Ошибка установки: {err}"), true, None);
+                                tx.instant();
+                            }
+                        }),
+                    );
+                },
+            ));
+        }
+        _ => {
+            let label = if in_flight {
+                "Выполняется…"
+            } else {
+                "Проверить обновления"
+            };
+            let btn = controls::button(
+                look,
+                "hit:ota-check".into(),
+                label,
+                ButtonKind::Primary,
+                |state: &mut S, _tx: &mut Tx| {
+                    state.call_long(
+                        "ota_check",
+                        serde_json::json!({}),
+                        std::time::Duration::from_secs(30),
+                        Box::new(|state: &mut S, res, tx: &mut Tx| match res {
+                            Ok(val) => {
+                                let _ = accept_ota_state(state, &val, tx);
+                            }
+                            Err(err) => {
+                                state.toasts().show(format!("Ошибка проверки: {err}"), true, None);
+                                tx.instant();
+                            }
+                        }),
+                    );
+                },
+            );
+            actions = actions.child(if in_flight { btn.opacity(0.55).disabled(true) } else { btn });
+        }
+    }
+    card = card.child(actions);
+
+    let auto_on = ota.auto_check;
+    let auto_row = row()
+        .w_full()
+        .gap(12.0)
+        .justify_between()
+        .items_center()
+        .py(12.0)
+        .px(14.0)
+        .radius(12.0)
+        .fill(look.elev.alpha(0.05))
+        .border(1.0, look.elev.alpha(0.1))
+        .border_layout()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(
+                    text("Автопроверка обновлений")
+                        .font(look.font(13.0, 500.0))
+                        .color(look.fg)
+                        .single_line(),
+                )
+                .child(
+                    text("Проверять GitHub Releases каждые 6 часов в фоне")
+                        .font(look.font(11.5, 400.0))
+                        .color(look.fg.alpha(0.68))
+                        .wrap(),
+                ),
+        )
+        .child(controls::switch(
+            look,
+            "hit:ota-auto-check".into(),
+            auto_on,
+            move |state: &mut S, _tx: &mut Tx| {
+                run_once(
+                    state,
+                    "ota-auto-check",
+                    "ota_config_set",
+                    serde_json::json!({ "autoCheck": !auto_on }),
+                    |state: &mut S, val, tx: &mut Tx| {
+                        let _ = accept_ota_state(state, &val, tx);
+                    },
+                );
+            },
+        ));
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .pt(6.0)
+        .child(card)
+        .child(auto_row)
+        .child(controls::note(
+            look,
+            "Источник: GitHub Releases (avariiiiiiiiii/UniDTK). Каждый релиз проверяется по SHA-256 и подписи Ed25519.",
+        ));
+
+    sheet_frame::<S>(state, look, theme, "Обновления", width, height, body)
+}
+
 /// The three-line button of the top bar (`#openMenu`, `.action-btn`): 36 px, radius 11, at
 /// 18 px from the top right. On hover (220 ms `ease`) its fill turns to 10 % elevated, its
 /// border to 18 %, its glyph from 45 % to 85 % ink, and it lifts a point; a press shrinks it
@@ -690,20 +1132,30 @@ pub fn opener<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Opti
     let motion = theme.motion();
     let ease = motion.tween(motion.duration(Token::Transient), crate::motion::EASE);
     let lines = [([3.0, 12.0], [21.0, 12.0]), ([3.0, 6.0], [21.0, 6.0]), ([3.0, 18.0], [21.0, 18.0])];
-    Some(
-        col().key("hit:menu-button").label("Меню UniDTK")
-            .absolute(canvas.0 - 18.0 - 36.0, 18.0).size(36.0, 36.0).radius(11.0)
-            .fill(theme.bg_base.alpha(0.78)).border(1.0, theme.bg_elevated.alpha(0.08))
-            .hover_fill(theme.bg_elevated.alpha(0.1)).hover_border(theme.bg_elevated.alpha(0.18)).hover_lift(0.0, -1.0).hover_motion(ease, ease)
-            .press_scale(0.92)
-            .items_center().justify_center()
-            .child(
-                el().size(18.0, 18.0)
-                    .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.45), 2.0)))
-                    .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.85), 2.0)).group_opacity(0.0, 1.0)),
-            )
-            .on_press(|state: &mut S, tx: &mut Tx| toggle(state, tx)),
-    )
+    let has_update = state.menu_ref().ota.has_update();
+    let mut btn = col().key("hit:menu-button").label("Меню UniDTK")
+        .absolute(canvas.0 - 18.0 - 36.0, 18.0).size(36.0, 36.0).radius(11.0)
+        .fill(theme.bg_base.alpha(0.78)).border(1.0, theme.bg_elevated.alpha(0.08))
+        .hover_fill(theme.bg_elevated.alpha(0.1)).hover_border(theme.bg_elevated.alpha(0.18)).hover_lift(0.0, -1.0).hover_motion(ease, ease)
+        .press_scale(0.92)
+        .items_center().justify_center()
+        .child(
+            el().size(18.0, 18.0)
+                .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.45), 2.0)))
+                .child(el().absolute(0.0, 0.0).size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.85), 2.0)).group_opacity(0.0, 1.0)),
+        )
+        .on_press(|state: &mut S, tx: &mut Tx| toggle(state, tx));
+    if has_update {
+        btn = btn.child(
+            el().absolute(26.0, 4.0)
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(theme.accent)
+                .border(1.5, theme.bg_base)
+                .inert(),
+        );
+    }
+    Some(btn)
 }
 
 /// The panel: right, top and bottom 12 px, `min(420px, 100vw - 24px)` wide, morphing out of
@@ -744,7 +1196,22 @@ pub fn panel<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Optio
     let quit = controls::button(&look, "hit:menu-quit".into(), "Выйти из UniDTK", ButtonKind::Quiet, |state: &mut S, _tx: &mut Tx| {
         run_once(state, "menu-quit", "quit_app", serde_json::json!({}), |_, _, _| {});
     });
-    let footer = el().w_full().px(16.0).pt(10.0).pb(14.0).border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.1)).child(row().child(quit));
+    let ota = &state.menu_ref().ota;
+    let (upd_label, upd_kind) = if ota.status == "ready" {
+        let ver = ota.update.as_ref().map(|u| u.version.as_str()).unwrap_or("");
+        (format!("Установить v{ver}"), ButtonKind::Primary)
+    } else if ota.status == "available" {
+        let ver = ota.update.as_ref().map(|u| u.version.as_str()).unwrap_or("");
+        (format!("Обновление v{ver}"), ButtonKind::Primary)
+    } else {
+        (format!("v{} · Обновления", ota.current_version), ButtonKind::Quiet)
+    };
+    let updates_btn = controls::button(&look, "hit:menu-updates".into(), &upd_label, upd_kind, |state: &mut S, tx: &mut Tx| {
+        open_updates(state, tx);
+    })
+    .on_layout_tx(|state: &mut S, rect: [f32; 4], tx: &mut Tx| remember_rect(state, "hit:menu-updates", rect, tx));
+    let footer = el().w_full().px(16.0).pt(10.0).pb(14.0).border_sides([1.0, 0.0, 0.0, 0.0], look.elev.alpha(0.1))
+        .child(row().w_full().justify_between().items_center().gap(8.0).child(quit).child(updates_btn));
 
     // Laid out at full panel size from the first frame; the outer morph window clips it.
     let mut inner = col().w(width).h(height).padding(1.0).child(header);
@@ -873,5 +1340,30 @@ mod tests {
         assert_eq!(shortcut_count(11), "11 ярлыков");
         assert_eq!(shortcut_count(22), "22 ярлыка");
         assert_eq!(shortcut_count(0), "0 ярлыков");
+    }
+
+    #[test]
+    fn ota_ui_state_parses_kernel_payload() {
+        let v = serde_json::json!({
+            "currentVersion": "0.1.0",
+            "status": "available",
+            "update": {
+                "version": "0.2.0",
+                "tag": "v0.2.0",
+                "publishedAt": "2026-12-29T12:00:00Z",
+                "notes": "Slimmer build + OTA",
+                "size": 24_117_248u64
+            },
+            "bytesDone": 0,
+            "bytesTotal": 24_117_248u64,
+            "staged": false,
+            "autoCheck": true,
+            "lastCheckedAt": 1_798_540_000i64
+        });
+        let st = OtaUiState::from_value(&v);
+        assert_eq!(st.current_version, "0.1.0");
+        assert!(st.has_update());
+        assert_eq!(st.update.as_ref().unwrap().version, "0.2.0");
+        assert_eq!(format_bytes_mb(24_117_248), "23.0 МБ");
     }
 }

@@ -57,7 +57,7 @@ pub struct UniDtkDatabase {
 
 /// Bound redb's page cache so the kernel does not grow toward redb's 1 GiB default.
 /// Tuned to the actual ~4 MiB database size to keep idle Private Commit tight.
-const DATA_CACHE_BYTES: usize = 1536 * 1024;
+const DATA_CACHE_BYTES: usize = 1024 * 1024;
 
 impl UniDtkDatabase {
     /// Open or create the database.
@@ -241,6 +241,28 @@ impl UniDtkDatabase {
             let mut table = txn.open_table(WIDGET_SETTINGS).map_err(|e| e.to_string())?;
             table
                 .insert("desk_host", normalized.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        txn.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_ota_config(&self) -> Result<crate::updater::OtaConfig, String> {
+        let txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = txn.open_table(WIDGET_SETTINGS).map_err(|e| e.to_string())?;
+        let Some(value) = table.get("ota_config").map_err(|e| e.to_string())? else {
+            return Ok(crate::updater::OtaConfig::default());
+        };
+        Ok(serde_json::from_slice(value.value()).unwrap_or_default())
+    }
+
+    pub fn set_ota_config(&self, config: &crate::updater::OtaConfig) -> Result<(), String> {
+        let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+        let txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = txn.open_table(WIDGET_SETTINGS).map_err(|e| e.to_string())?;
+            table
+                .insert("ota_config", bytes.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         txn.commit().map_err(|e| e.to_string())?;

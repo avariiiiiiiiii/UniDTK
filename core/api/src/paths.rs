@@ -64,6 +64,21 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
+/// On-demand downloaded native runtime libraries (e.g. `onnxruntime.dll` for AI DJ):
+/// `%LOCALAPPDATA%\UniDTK\runtime`.
+pub fn runtime_dir() -> PathBuf {
+    let dir = data_dir().join("runtime");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Staged OTA update installers and manifests: `%LOCALAPPDATA%\UniDTK\updates`.
+pub fn updates_dir() -> PathBuf {
+    let dir = data_dir().join("updates");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// Executable filename of UniDTK's bundled sing-box core.
 ///
 /// Distinct from the upstream `sing-box.exe` filename so third-party VPN daemons
@@ -97,13 +112,18 @@ pub fn data_dir_view() -> PathBuf {
     base.join("UniDTK")
 }
 
-/// The canonical lookup for a binary or DLL: checks install_dir, target/{release,debug}
-/// and the source-library folders in the checkout (opt/).
+/// The canonical lookup for a binary or DLL: checks install_dir, on-demand
+/// `%LOCALAPPDATA%\UniDTK\runtime`, target/{release,debug} and checkout `opt/`.
 pub fn resolve_binary(name: &str) -> Option<PathBuf> {
     let install = install_dir();
     let direct = install.join(name);
     if direct.is_file() {
         return Some(direct);
+    }
+
+    let user_runtime = data_dir_view().join("runtime").join(name);
+    if user_runtime.is_file() {
+        return Some(user_runtime);
     }
 
     let mut curr = install;
