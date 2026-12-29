@@ -22,7 +22,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use rune::el::{Drag, El, PointerEvent};
-use rune::{Color, Image, KeyEvent, Pixels, TextEdit, Tx};
+use rune::{Color, Image, KeyEvent, Pixels, SurfaceFit, TextEdit, Tx};
 use serde_json::Value;
 
 pub use crate::arrange::Edge;
@@ -385,6 +385,13 @@ impl<'a> View<'a> {
     /// requested logical size and scale without upscaling, or `None` in headless tests.
     pub fn image_file(&self, path: &str, size_pt: f32) -> Option<Image> {
         self.host.images.as_ref().map(|cache| cache.file_scaled(path, size_pt, self.host.scale))
+    }
+
+    /// Loads an image file sized for a logical target box `[width_pt, height_pt]` and `fit`
+    /// mode at the host DPI scale without upscaling. Use `SurfaceFit::Fill` for cropped square
+    /// or circular covers so wide/tall sources keep full physical pixel density on the short edge.
+    pub fn image_file_fit(&self, path: &str, size_pt: [f32; 2], fit: SurfaceFit) -> Option<Image> {
+        self.host.images.as_ref().map(|cache| cache.file_resized(path, size_pt, self.host.scale, fit))
     }
 
     /// Loads encoded image bytes (PNG/JPEG/WebP/etc.) through Rune's content-hashed `ImageCache`.

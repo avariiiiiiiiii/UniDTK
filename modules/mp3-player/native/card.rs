@@ -102,7 +102,7 @@ pub fn content(player: &Player, v: &View<'_>) -> El {
     }
     if let Some(track_id) = player.playback.track_id() {
         if let Some(path) = player.covers.track_path(track_id) {
-            if let Some(img) = v.image_file(path, cover_d) {
+            if let Some(img) = v.image_file_fit(path, [cover_d, cover_d], SurfaceFit::Fill) {
                 if img.error().is_none() {
                     cover_box = cover_box.child(
                         el().absolute(0.0, 0.0)

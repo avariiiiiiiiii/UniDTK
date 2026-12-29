@@ -179,7 +179,7 @@ fn avatar_el(v: &View<'_>, chat: &Chat, side: f32, dim: bool, saved: bool) -> El
             .label("Избранное");
     }
     if let Some(path) = &chat.photo_path {
-        if let Some(image) = v.image_file(path, side) {
+        if let Some(image) = v.image_file_fit(path, [side, side], rune::SurfaceFit::Fill) {
             if image.error().is_none() {
                 return el()
                     .size(side, side)
@@ -1384,7 +1384,7 @@ fn media_tile(v: &View<'_>, msg: &Message, side: f32, body: Family, ink: Color) 
     let menu_id = msg.id.clone();
     let preview_path = msg.attachment_path.as_deref().or(msg.thumbnail_path.as_deref());
     let cell = if let Some(p) = preview_path {
-        if let Some(img) = v.image_file(p, side) {
+        if let Some(img) = v.image_file_fit(p, [side, side], rune::SurfaceFit::Fill) {
             if img.error().is_none() {
                 el().key(format!("telegram-media:{}", msg.id))
                     .size(side, side)

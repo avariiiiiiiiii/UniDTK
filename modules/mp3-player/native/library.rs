@@ -605,7 +605,7 @@ fn grid_view(player: &Player, v: &View<'_>) -> El {
             .child(v.svg(NOTE_SVG, 22.0, v.ink.alpha(0.7)));
 
         if let Some(path) = player.covers.playlist_path(&pid) {
-            if let Some(img) = v.image_file(path, 48.0) {
+            if let Some(img) = v.image_file_fit(path, [48.0, 48.0], SurfaceFit::Fill) {
                 if img.error().is_none() {
                     icon_box = icon_box.child(
                         el().absolute(0.0, 0.0)

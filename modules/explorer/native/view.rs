@@ -986,7 +986,7 @@ fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32
     let ink = v.ink;
     if item.is_image() {
         if let Some(ThumbState::Ready(thumb_path)) = m.thumbs.get(&item.path) {
-            if let Some(img) = v.image_file(thumb_path, side) {
+            if let Some(img) = v.image_file_fit(thumb_path, [side, side], SurfaceFit::Fill) {
                 if img.error().is_none() {
                     return el()
                         .size(side, side)

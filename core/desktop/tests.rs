@@ -886,11 +886,16 @@ fn image_cache_file_downscales_rasters_without_upscaling_and_trims_idle() {
     };
     let large = write_png("large.png", 120, 60);
     let small = write_png("small.png", 16, 8);
+    let wide = write_png("wide.png", 320, 180);
 
     let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
     let down = cache.file_scaled(&large, 20.0, 1.5);
     let same = cache.file_scaled(&small, 64.0, 1.5);
+    let cover_fill = cache.file_resized(&wide, [48.0, 48.0], 1.5, rune::SurfaceFit::Fill);
+    let small_fill = cache.file_resized(&small, [48.0, 48.0], 1.5, rune::SurfaceFit::Fill);
     assert_eq!(down.wait(), Ok([30, 15]));
     assert_eq!(same.wait(), Ok([16, 8]));
+    assert_eq!(cover_fill.wait(), Ok([128, 72]));
+    assert_eq!(small_fill.wait(), Ok([16, 8]));
     let _ = std::fs::remove_dir_all(&dir);
 }
