@@ -225,13 +225,25 @@ fn discover_tools() -> Result<AndroidTools, String> {
 
 // ---- commands ----
 
-/// `udtk build -android` — cross-compile, package, align, and sign
+/// `udtk build -android [-forge]` — cross-compile, package, align, and sign
 /// `target/android/release/unidtk-android.apk`. The Windows app is not
 /// stopped: the Android build is fully independent of the desktop one.
-pub fn build_android(root: &Path, jobs: Option<usize>) -> Result<String, String> {
+pub fn build_android(root: &Path, jobs: Option<usize>, use_forge: bool) -> Result<String, String> {
     let tools = discover_tools()?;
     // 1. cross-compile the Rust library for aarch64
-    let mut cargo = Command::new("cargo");
+    let (driver_label, mut cargo) = if use_forge {
+        let forge = crate::find_forge_exe(root)?;
+        let mut c = Command::new(&forge);
+        if std::env::var_os("FORGE_TURBO").is_none() {
+            c.env("FORGE_TURBO", "true");
+        }
+        if let Some(home) = crate::forge_home_for(root) {
+            c.env("FORGE_HOME", home);
+        }
+        ("forge", c)
+    } else {
+        ("cargo", Command::new("cargo"))
+    };
     cargo
         .current_dir(root)
         .args(["build", "--release", "--manifest-path", "toolchain/Cargo.toml", "--target", "aarch64-linux-android", "--lib"])
@@ -242,9 +254,9 @@ pub fn build_android(root: &Path, jobs: Option<usize>) -> Result<String, String>
     if let Some(n) = jobs {
         cargo.env("CARGO_BUILD_JOBS", n.to_string());
     }
-    let status = cargo.status().map_err(|e| format!("cargo failed: {e}"))?;
+    let status = cargo.status().map_err(|e| format!("{driver_label} failed: {e}"))?;
     if !status.success() {
-        return Err("cargo build for aarch64-linux-android failed".into());
+        return Err(format!("{driver_label} build for aarch64-linux-android failed"));
     }
     // 2. stage the native library and drop everything the loader never reads
     let so_src = root.join("target/android/aarch64-linux-android/release/libunidtk_android.so");

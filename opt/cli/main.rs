@@ -555,7 +555,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
                 { "name": "ota", "args": "[status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]", "desc": "Inspect OTA status, sign a GitHub Release ota-manifest.json with Ed25519, or verify a manifest" },
                 { "name": "doc", "args": "[--check]", "desc": "Render the project book and open it in the browser; --check finds what rotted in it" },
-                { "name": "build", "args": "[-windows|--windows] [-android|--android] [-j N]", "desc": "Build the release, make the installer, install and verify (no flag = both platforms)" },
+                { "name": "build", "args": "[-windows|--windows] [-android|--android] [-forge|--forge] [-j N]", "desc": "Build the release, make the installer, install and verify (no flag = both platforms; -forge uses the Zero-LLVM Forge backend)" },
                 { "name": "stop", "desc": "Stop the running app (graceful quit, then force) so its files can be replaced" },
                 { "name": "run", "args": "[-windows|--windows] [-android|--android] [args...]", "desc": "Launch the app that sits next to this CLI (-android installs and starts the APK on a USB device)" },
                 { "name": "help", "args": "[--json]", "desc": "Print the command reference (--json emits a machine-readable manifest)" },
@@ -660,26 +660,28 @@ fn prune_stale_resources(root: &std::path::Path, build_dir: &std::path::Path) {
 
 /// udtk build — single canonical release build. With no platform flag both
 /// platforms are built; `-windows` alone runs the NSIS install flow, `-android`
-/// alone builds the APK without touching the running Windows app.
+/// alone builds the APK without touching the running Windows app. Pass `-forge`
+/// to compile through the Zero-LLVM Forge backend instead of LLVM `cargo`.
 fn build_cmd(args: &[String]) -> Result<String, String> {
     let (jobs, platforms, _rest, parse) = parse_build_args(args);
     parse?;
     let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let mut out = String::new();
     if platforms.windows {
-        out.push_str(&build_windows(&root, jobs)?);
+        out.push_str(&build_windows(&root, jobs, platforms.forge)?);
         out.push('\n');
     }
     if platforms.android {
-        out.push_str(&android::build_android(&root, jobs)?);
+        out.push_str(&android::build_android(&root, jobs, platforms.forge)?);
     }
     Ok(out)
 }
 
-/// The Windows half of `udtk build`: `cargo build --release --bins`,
-/// standalone NSIS installer (`makensis`), silent per-machine install into
+/// The Windows half of `udtk build`: `cargo build --release --bins` (or
+/// `forge build --release --bins` when `-forge` is set), standalone NSIS
+/// installer (`makensis`), silent per-machine install into
 /// `C:\Program Files\UniDTK`, SHA-256 verification, and live IPC restart gate.
-fn build_windows(root: &std::path::Path, jobs: Option<usize>) -> Result<String, String> {
+fn build_windows(root: &std::path::Path, jobs: Option<usize>, use_forge: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("no current exe: {e}"))?;
     if exe.to_string_lossy().to_ascii_lowercase().contains("program files") {
         return Err(
@@ -687,14 +689,19 @@ fn build_windows(root: &std::path::Path, jobs: Option<usize>) -> Result<String, 
                 .into(),
         );
     }
+    // Verify Forge binary availability before stopping the running app so a
+    // missing tool never leaves the desktop stopped without starting a build.
+    if use_forge {
+        find_forge_exe(root)?;
+    }
     // 0. stop the running app so its DLLs unlock; a build that cannot stop it
     // would fail later with an opaque "os error 32"
     stop_cmd().map_err(|e| format!("cannot start the build: {e}"))?;
     // relocate our own exe so cargo can relink it (os error 32 otherwise); the
     // guard puts it back on every way out that is not a successful build
     let mut held_exe = HeldExe::hold(&exe)?;
-    // 1. build all four native release binaries in one pass (zero Tauri)
-    run_cargo_build_release(jobs)?;
+    // 1. build all native release binaries in one pass (zero Tauri)
+    run_cargo_build_release(root, jobs, use_forge)?;
     eprintln!("build OK");
     // cargo placed a fresh udtk.exe at the canonical path; drop the renamed
     // placeholder so the installer packs the new CLI, not our running copy.
@@ -1054,21 +1061,24 @@ fn list_processes_from(dir: &std::path::Path) -> Vec<u32> {
         .collect()
 }
 
-/// The platform selection for `udtk build`: which native binaries cargo
-/// produces in one pass. Windows builds the desktop bins; Android cross-
-/// compiles the `aarch64-linux-android` cdylib and packages the APK.
+/// The platform and backend selection for `udtk build`: which native binaries
+/// to produce in one pass and whether to drive the Zero-LLVM Forge backend
+/// (`-forge`) instead of default LLVM `cargo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BuildPlatforms {
     windows: bool,
     android: bool,
+    forge: bool,
 }
 
-/// Parse `-j N` (or `--jobs=N`) plus the platform selectors out of
-/// `udtk build ...`. With no selector the build covers both platforms.
+/// Parse `-j N` (or `--jobs=N`), `-forge`/`--forge`, plus the platform
+/// selectors out of `udtk build ...`. With no platform selector the build
+/// covers both platforms.
 fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<String>, Result<(), String>) {
     let mut jobs: Option<usize> = None;
     let mut windows = false;
     let mut android = false;
+    let mut forge = false;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1079,7 +1089,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
                     _ => {
                         return (
                             jobs,
-                            BuildPlatforms { windows, android },
+                            BuildPlatforms { windows, android, forge },
                             rest,
                             Err(format!("bad job count: {v}")),
                         )
@@ -1088,7 +1098,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
                 None => {
                     return (
                         jobs,
-                        BuildPlatforms { windows, android },
+                        BuildPlatforms { windows, android, forge },
                         rest,
                         Err("`-j` requires a number".into()),
                     )
@@ -1096,6 +1106,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
             },
             "-windows" | "--windows" => windows = true,
             "-android" | "--android" => android = true,
+            "-forge" | "--forge" => forge = true,
             _ => rest.push(a.clone()),
         }
     }
@@ -1106,7 +1117,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
     }
     (
         jobs,
-        BuildPlatforms { windows, android },
+        BuildPlatforms { windows, android, forge },
         rest,
         Ok(()),
     )
@@ -1171,15 +1182,89 @@ fn find_toolchain() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Builds all four native release binaries (`unidtk`, `unidtk-desktop`, `udtk`,
-/// `vpn-helper`) directly via `cargo build --release --bins` (zero Tauri).
+/// Resolves the Zero-LLVM `forge.exe` binary without hardcoded machine paths
+/// (`r[install.no-absolute-paths]`): checks `%FORGE_HOME%\bin\forge.exe`,
+/// repo-local `opt\forge\{bin\,}forge.exe`, `%USERPROFILE%\.forge\bin\forge.exe`,
+/// and `PATH`.
+pub(crate) fn find_forge_exe(root: &std::path::Path) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("FORGE_HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("bin").join("forge.exe"));
+        candidates.push(h.join("forge.exe"));
+    }
+    let opt_forge = root.join("opt").join("forge");
+    candidates.push(opt_forge.join("bin").join("forge.exe"));
+    candidates.push(opt_forge.join("forge.exe"));
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".forge").join("bin").join("forge.exe"));
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    if let Ok(out) = std::process::Command::new("where.exe")
+        .arg("forge.exe")
+        .creation_flags(NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            if let Some(line) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+            {
+                let p = PathBuf::from(line);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    Err(
+        "forge.exe not found (checked %FORGE_HOME%\\bin, opt\\forge, %USERPROFILE%\\.forge\\bin, PATH); install Forge binaries or omit -forge"
+            .into(),
+    )
+}
+
+/// Resolves `FORGE_HOME` when not already set in the environment: prefers
+/// repo-local `opt\forge` if it contains `backend\`, else `%USERPROFILE%\.forge`.
+pub(crate) fn forge_home_for(root: &std::path::Path) -> Option<PathBuf> {
+    if std::env::var_os("FORGE_HOME").is_some() {
+        return None;
+    }
+    let opt_forge = root.join("opt").join("forge");
+    if opt_forge.join("backend").is_dir() {
+        return Some(opt_forge);
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".forge"))
+        .filter(|d| d.join("backend").is_dir())
+}
+
+/// Builds all native release binaries (`unidtk`, `unidtk-desktop`, `udtk`,
+/// `unidtk-tg-worker`, `vpn-helper`) in one pass (zero Tauri). When `use_forge`
+/// is true, invokes the Zero-LLVM `forge` driver with `FORGE_EXPERIMENTAL_WINDOWS=1`
+/// and `FORGE_TURBO=true` instead of LLVM `cargo`.
 ///
 /// `jobs` maps to `CARGO_BUILD_JOBS` and overrides `.cargo/config.toml`
 /// (`[build] jobs`), which is what `udtk build -j N` uses.
-fn run_cargo_build_release(jobs: Option<usize>) -> Result<String, String> {
+fn run_cargo_build_release(root: &std::path::Path, jobs: Option<usize>, use_forge: bool) -> Result<String, String> {
     let toolchain = find_toolchain().ok_or("toolchain not found (run from repo root)")?;
     let envs = load_env();
-    let mut cmd = std::process::Command::new("cargo");
+    let (driver_label, mut cmd) = if use_forge {
+        let forge = find_forge_exe(root)?;
+        let mut c = std::process::Command::new(&forge);
+        c.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
+        if std::env::var_os("FORGE_TURBO").is_none() {
+            c.env("FORGE_TURBO", "true");
+        }
+        if let Some(home) = forge_home_for(root) {
+            c.env("FORGE_HOME", home);
+        }
+        ("forge", c)
+    } else {
+        ("cargo", std::process::Command::new("cargo"))
+    };
     cmd.current_dir(&toolchain)
         .args(["build", "--release", "--bins"]);
     for (k, v) in &envs {
@@ -1195,12 +1280,12 @@ fn run_cargo_build_release(jobs: Option<usize>) -> Result<String, String> {
     // with `target/android/release/` for the Android build.
     cmd.env("CARGO_TARGET_DIR", toolchain.parent().unwrap_or(&toolchain).join("target").join("windows"));
     cmd.creation_flags(NO_WINDOW);
-    let status = cmd.status().map_err(|e| format!("cargo failed: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("{driver_label} failed: {e}"))?;
     if status.success() {
-        Ok("cargo build --release --bins OK".into())
+        Ok(format!("{driver_label} build --release --bins OK"))
     } else {
         Err(format!(
-            "cargo build --release --bins failed (exit {:?})",
+            "{driver_label} build --release --bins failed (exit {:?})",
             status.code()
         ))
     }
@@ -2755,7 +2840,7 @@ USAGE:
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
   udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]
-  udtk build [-windows|--windows] [-android|--android] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
+  udtk build [-windows|--windows] [-android|--android] [-forge|--forge] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
         .to_string()
 }
 
@@ -2991,7 +3076,7 @@ mod tests {
         let (jobs, platforms, rest, err) = super::parse_build_args(&[]);
         assert!(err.is_ok());
         assert_eq!(jobs, None);
-        assert!(platforms.windows && platforms.android);
+        assert!(platforms.windows && platforms.android && !platforms.forge);
         assert!(rest.is_empty());
     }
 
@@ -3000,19 +3085,50 @@ mod tests {
         let s = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         let (_, p, _, err) = super::parse_build_args(&s(&["-windows"]));
         assert!(err.is_ok());
-        assert!(p.windows && !p.android);
+        assert!(p.windows && !p.android && !p.forge);
         let (_, p, _, err) = super::parse_build_args(&s(&["--windows"]));
         assert!(err.is_ok());
-        assert!(p.windows && !p.android);
+        assert!(p.windows && !p.android && !p.forge);
         let (_, p, _, err) = super::parse_build_args(&s(&["-android"]));
         assert!(err.is_ok());
-        assert!(!p.windows && p.android);
+        assert!(!p.windows && p.android && !p.forge);
         let (_, p, _, err) = super::parse_build_args(&s(&["--android"]));
         assert!(err.is_ok());
-        assert!(!p.windows && p.android);
+        assert!(!p.windows && p.android && !p.forge);
         let (_, p, _, err) = super::parse_build_args(&s(&["-windows", "--android"]));
         assert!(err.is_ok());
-        assert!(p.windows && p.android);
+        assert!(p.windows && p.android && !p.forge);
+    }
+
+    #[test]
+    fn build_args_forge_combines_with_platforms_and_jobs() {
+        let s = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (jobs, p, _, err) = super::parse_build_args(&s(&["-forge"]));
+        assert!(err.is_ok());
+        assert_eq!(jobs, None);
+        assert!(p.windows && p.android && p.forge);
+        let (jobs, p, _, err) = super::parse_build_args(&s(&["-windows", "--forge", "-j", "2"]));
+        assert!(err.is_ok());
+        assert_eq!(jobs, Some(2));
+        assert!(p.windows && !p.android && p.forge);
+        let (_, p, _, err) = super::parse_build_args(&s(&["-android", "-forge"]));
+        assert!(err.is_ok());
+        assert!(!p.windows && p.android && p.forge);
+    }
+
+    #[test]
+    fn find_forge_exe_discovers_repo_local_opt_forge() {
+        if std::env::var_os("FORGE_HOME").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("udtk-forge-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("opt").join("forge").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("forge.exe");
+        std::fs::write(&fake, b"stub").unwrap();
+        assert_eq!(super::find_forge_exe(&dir).unwrap(), fake);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

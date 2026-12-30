@@ -2231,7 +2231,6 @@ impl Telegram {
     }
 
     pub(crate) fn pin_message(&mut self, id: String, unpin: bool, act: &mut Act<'_>) {
-        if !self.interaction.may(&id, "can_be_pinned") { return; }
         let Some(chat_id) = self.model.borrow().open_chat.clone() else { return };
         let thread_id = self.model.borrow().open_thread_id;
         self.dismiss_message_menu(act);
@@ -2248,11 +2247,15 @@ impl Telegram {
                         t.model.borrow_mut().forget_pin(&id);
                         act.toast("Откреплено");
                     } else {
+                        t.model.borrow_mut().remember_pin(&id);
                         act.toast("Закреплено");
                     }
                     t.load_pinned(cid_cb, thread_id, act);
                 }
-                Err(error) => t.model.borrow_mut().error = Some(format!("Закреп: {error}")),
+                Err(error) => {
+                    t.model.borrow_mut().error = Some(format!("Закреп: {error}"));
+                    act.toast(format!("Закреп: {error}"));
+                }
             }
             act.redraw();
         });
@@ -2318,6 +2321,7 @@ impl Telegram {
             SEND_WAIT,
             move |t, res, act| match res {
                 Ok(_) => {
+                    t.model.borrow_mut().update_chat_all(&chat_id, |c| c.favorite = pinned);
                     t.chats_dirty = true;
                     act.toast(if pinned { "Чат закреплён" } else { "Чат откреплён" });
                     act.redraw();
@@ -2976,6 +2980,13 @@ impl Widget for Telegram {
                     (m.open_chat.as_deref() == Some(chat_id), m.open_thread_id)
                 };
                 if matches {
+                    if let (Some(msg_id), Some(is_pinned)) = (
+                        payload["messageId"].as_str(),
+                        payload["isPinned"].as_bool(),
+                    ) {
+                        self.model.borrow_mut().set_message_pinned(msg_id, is_pinned);
+                        act.redraw();
+                    }
                     // Both a pin and an unpin re-read the list: another member may have
                     // pinned a second message, and a cleared slot must not hide it.
                     self.load_pinned(chat_id.to_string(), tid, act);

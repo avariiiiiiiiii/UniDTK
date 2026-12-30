@@ -103,6 +103,10 @@ fn pin_glyph(color: Color) -> rune::Shape {
     stroked(&[([12.0, 3.5], [12.0, 16.0]), ([8.5, 16.0], [15.5, 16.0]), ([12.0, 16.0], [12.0, 20.5])], color, 2.0)
 }
 
+fn chevron_left_glyph(color: Color) -> rune::Shape {
+    stroked(&[([15.0, 5.0], [8.5, 12.0]), ([8.5, 12.0], [15.0, 19.0])], color, 2.4)
+}
+
 fn chevron_glyph(color: Color) -> rune::Shape {
     stroked(&[([9.0, 5.0], [15.5, 12.0]), ([15.5, 12.0], [9.0, 19.0])], color, 2.4)
 }
@@ -853,6 +857,9 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
         .grow(1.0)
         .min_h(0.0)
         .child(thread_view(v, widget, model, chat_id, body, ink));
+    if let Some(pin) = model.pinned.as_ref().filter(|_| !model.show_topics) {
+        thread_wrap = thread_wrap.child(pin_bar(v, model, pin, !model.composer_read_only(), body));
+    }
     if show_jump_bottom {
         thread_wrap = thread_wrap.child(
             el().key("telegram-scroll-bottom")
@@ -882,7 +889,7 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
     pane.child(composer(v, widget, model, chat_id, body, ink))
 }
 
-fn main_header(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
+fn main_header(v: &View<'_>, _widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
     let mut bar = row().key("telegram-header").w_full().h(48.0).px(12.0).items_center().gap(8.0);
     if model.show_settings {
         bar = bar
@@ -947,9 +954,6 @@ fn main_header(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink
         } else if let Some((status, color)) = status_banner(&model.connection, v.theme, ink) {
             meta = meta.child(text(status).key("telegram-status-banner")
                 .font(TextStyle::new(11.0, 500.0).family(body)).color(color).single_line().truncate());
-        } else if let Some(pin) = model.pinned.as_ref().filter(|_| !model.show_topics && !accent_sub) {
-            let can_unpin = widget.interaction.may(&pin.id, "can_be_pinned");
-            meta = meta.child(pin_bar(v, model, pin, can_unpin, body));
         } else if !subtitle.is_empty() {
             meta = meta.child(
                 text(subtitle)
@@ -1229,76 +1233,128 @@ fn in_chat_search_bar(v: &View<'_>, widget: &Telegram, model: &Model, body: Fami
         .child(icon_btn(v, "×", "Закрыть поиск", false, v.on::<Telegram>(|t, act| t.toggle_in_chat_search(act))))
 }
 
-/// The pin bar lives in the header's second line, whose height the header already reserves, so
-/// a pin arriving late (or a second pin) never moves the reading position
-/// (`r[motion.widget-integrity]`). Pressing it jumps to the shown pin, `›` pages through the
-/// other pins, and `×` unpins it when the account has the right.
+/// Floating pin strip overlaid at the top of the message viewport so late pins never displace
+/// `telegram-thread-scroll` (`r[motion.widget-integrity]`) and never hide the peer's status line
+/// in `main_header`. Clicking the preview jumps to the shown pin; `‹`/`›` step through multiple
+/// pins and `×` unpins in place as sibling controls so their clicks never double-trigger a jump.
 fn pin_bar(v: &View<'_>, model: &Model, pinned: &Message, can_unpin: bool, body: Family) -> El {
     let ink = v.ink;
-    let accent = v.accent_ink();
+    let accent = v.theme.accent_ink_on(v.theme.surface);
     let hidden_spoiler = pinned.entities.as_deref().unwrap_or_default().iter().any(|e| e["kind"] == "spoiler");
     let preview = if hidden_spoiler { "Спойлер".into() } else if pinned.text.is_empty() {
         pinned.attachment.clone().unwrap_or_else(|| "Вложение".into())
     } else { model::flatten_line_breaks(&pinned.text) };
     let id = pinned.id.clone();
-    let total = model.pins.len();
+    let total = model.pins.len().max(1);
     let shown = model.pin_index.min(total.saturating_sub(1)) + 1;
-    let mut bar = row()
-        .key("telegram-pin-bar")
-        .w_full()
-        .h(16.0)
-        .gap(3.0)
-        .items_center()
+    let segments = total.clamp(1, 5);
+    let active_seg = ((shown - 1) * segments) / total;
+    let mut rail = col().w(3.0).h(26.0).gap(2.0).shrink_by(0.0);
+    for idx in 0..segments {
+        rail = rail.child(
+            el().w(3.0)
+                .grow(1.0)
+                .radius(1.5)
+                .fill(if idx == active_seg { accent } else { accent.alpha(0.26) }),
+        );
+    }
+    let heading = if total > 1 {
+        format!("Закреплённое сообщение · {shown}/{total}")
+    } else {
+        "Закреплённое сообщение".into()
+    };
+    let jump = col()
+        .key("telegram-pin-jump")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .justify_center()
+        .gap(1.0)
         .label(format!("Закреплённое сообщение: {preview}"))
-        .child(el().size(9.0, 9.0).shape(pin_glyph(accent)))
         .child(
-            text("Закреплено")
-                .font(TextStyle::new(10.5, 600.0).family(body))
-                .color(accent)
-                .single_line(),
+            row()
+                .w_full()
+                .gap(4.0)
+                .items_center()
+                .child(el().size(10.0, 10.0).shrink_by(0.0).shape(pin_glyph(accent)))
+                .child(
+                    text(heading)
+                        .font(TextStyle::new(10.5, 600.0).family(body))
+                        .color(accent)
+                        .single_line()
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         )
         .child(
-            text(format!("· {preview}"))
-                .font(TextStyle::new(10.5, 400.0).family(body))
-                .color(ink.alpha(0.66))
+            text(preview)
+                .font(TextStyle::new(11.5, 400.0).family(body))
+                .color(ink.alpha(0.84))
                 .single_line()
                 .truncate()
-                .grow(1.0)
+                .w_full()
                 .min_w(0.0),
         )
         .on_press(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)));
+
+    let bar_w = (v.frame.w - SIDEBAR_W - 20.0).max(160.0);
+    let mut bar = row()
+        .key("telegram-pin-bar")
+        .absolute(10.0, 8.0)
+        .w(bar_w)
+        .h(42.0)
+        .px(10.0)
+        .gap(8.0)
+        .radius(10.0)
+        .items_center()
+        .fill(v.theme.surface.alpha(0.96))
+        .border(1.0, ink.alpha(0.14))
+        .border_layout()
+        .child(rail)
+        .child(jump);
+
     if total > 1 {
         bar = bar
             .child(
-                text(format!("{shown}/{total}"))
-                    .font(TextStyle::new(9.5, 500.0).family(body))
-                    .color(ink.alpha(0.55))
-                    .single_line(),
+                el().key("telegram-pin-prev")
+                    .size(24.0, 24.0)
+                    .radius(7.0)
+                    .shrink_by(0.0)
+                    .items_center()
+                    .justify_center()
+                    .label("Предыдущее закреплённое сообщение")
+                    .hover_fill(ink.alpha(0.10))
+                    .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                    .child(el().size(10.0, 10.0).shape(chevron_left_glyph(ink.alpha(0.78))))
+                    .on_press(v.on::<Telegram>(|t, act| t.step_pinned(-1, act))),
             )
             .child(
                 el().key("telegram-pin-next")
-                    .size(16.0, 16.0)
-                    .radius(5.0)
+                    .size(24.0, 24.0)
+                    .radius(7.0)
+                    .shrink_by(0.0)
                     .items_center()
                     .justify_center()
                     .label("Следующее закреплённое сообщение")
-                    .hover_fill(ink.alpha(0.12))
+                    .hover_fill(ink.alpha(0.10))
                     .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-                    .child(el().size(8.0, 8.0).shape(chevron_glyph(accent)))
+                    .child(el().size(10.0, 10.0).shape(chevron_glyph(ink.alpha(0.78))))
                     .on_press(v.on::<Telegram>(|t, act| t.step_pinned(1, act))),
             );
     }
     if can_unpin {
         bar = bar.child(
             el().key("telegram-pin-unpin")
-                .size(16.0, 16.0)
-                .radius(5.0)
+                .size(24.0, 24.0)
+                .radius(7.0)
+                .shrink_by(0.0)
                 .items_center()
                 .justify_center()
                 .label("Открепить сообщение")
-                .hover_fill(ink.alpha(0.12))
+                .hover_fill(ink.alpha(0.10))
                 .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-                .child(el().size(8.0, 8.0).shape(cross_glyph(ink.alpha(0.72))))
+                .child(el().size(10.0, 10.0).shape(cross_glyph(ink.alpha(0.74))))
                 .on_press(v.on::<Telegram>(|t, act| t.unpin_shown(act))),
         );
     }
@@ -2059,19 +2115,23 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
             t.on_draft_changed(&val, act);
         }))
         .on_input_key(v.on_input_key::<Telegram>(|t, ev, act| t.on_composer_key(ev, act)))
-        .max_lines(5)
+        .wrap_anywhere()
         .placeholder(placeholder, ink.alpha(0.42))
         .color(ink)
         .caret(ink, ink.alpha(0.24))
         .w_full()
         .min_w(0.0);
+    // `El::max_lines` is a no-op on `text_input`; `auto_grow` caps the composer at 5 lines and
+    // scrolls internally while keeping the caret visible inside the clipped box.
+    let field = rune::auto_grow(field, 1, 5).w_full().min_w(0.0);
 
-    // The attach mark is a vector cross centred in its own box: a font's `+` sits on the line
-    // box, not on the button's centre, and that offset differs between Inter, Geist and Ndot 55.
+    // The attach mark is a vector cross centred in its own 34×34 box — matching the single-line
+    // composer height and the send button so all three centres sit on one horizontal axis.
     let attach = el()
         .key("telegram-attach-btn")
-        .size(30.0, 30.0)
-        .radius(9.0)
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .shrink_by(0.0)
         .items_center()
         .justify_center()
         .label("Прикрепить файл")
@@ -2081,7 +2141,7 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
         .child(if widget.picking_file {
             text("…").font(TextStyle::new(13.0, 600.0).family(body)).color(v.accent_ink()).single_line()
         } else {
-            el().key("telegram-attach-glyph").size(12.0, 12.0)
+            el().key("telegram-attach-glyph").size(14.0, 14.0)
                 .shape(plus_glyph(if attachment.is_some() { v.accent_ink() } else { ink.alpha(0.84) }))
         })
         .on_press(v.on::<Telegram>(|t, act| t.pick_attachment(act)));
@@ -2089,8 +2149,9 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
     let can_send = !widget.sending && (!widget.draft.text.trim().is_empty() || attachment.is_some());
     let mut send_btn = el()
         .key("telegram-send-btn")
-        .size(32.0, 32.0)
-        .radius(16.0)
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .shrink_by(0.0)
         .items_center()
         .justify_center()
         .label(if model.editing.is_some() { "Сохранить" } else { "Отправить" })
@@ -2102,7 +2163,7 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
         text("✓").font(TextStyle::new(14.5, 600.0).family(body))
             .color(if can_send { v.theme.on_accent } else { ink.alpha(0.42) })
     } else {
-        el().key("telegram-send-glyph").size(13.0, 13.0)
+        el().key("telegram-send-glyph").size(13.5, 13.5)
             .shape(send_glyph(if can_send { v.theme.on_accent } else { ink.alpha(0.42) }))
     });
     send_btn = send_btn.on_press(v.on::<Telegram>(|t, act| t.send(act)));
@@ -2122,6 +2183,7 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
                 // `:focus-within`: the box lights while the field inside holds the keyboard.
                 .focus_within_ring(1.0, -1.0, v.accent_ink().alpha(0.75))
                 .items_center()
+                .clip_rounded(12.0)
                 .child(field),
         )
         .child(send_btn);
@@ -2345,10 +2407,10 @@ fn message_menu(v: &View<'_>, widget: &Telegram, id: &str, model: &Model, frame:
             })).key("telegram-message-forward"));
     }
     if pin {
-        let unpin = message.pinned || model.pinned.as_ref().is_some_and(|p| p.id == id);
+        let unpin = message.pinned || model.is_pinned(id);
         let id = id.to_string();
         menu = menu.child(menu_item(v, if unpin { "Открепить" } else { "Закрепить" }, ink, ink,
-            v.on::<Telegram>(move |t, act| t.pin_message(id.clone(), unpin, act))));
+            v.on::<Telegram>(move |t, act| t.pin_message(id.clone(), unpin, act))).key("telegram-message-pin"));
     }
     if edit {
         let id = id.to_string();

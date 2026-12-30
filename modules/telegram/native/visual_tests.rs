@@ -706,6 +706,40 @@ fn the_composer_plus_and_send_marks_are_centred_in_their_boxes() {
     }
     assert!(field[2] > 200.0, "the field keeps the remaining width: {field:?}");
     assert!((field[3] - 34.0).abs() <= 2.0, "one line keeps the 34 pt field: {field:?}");
+    // On a single line, the centres of `+`, the input box and the send button share one horizontal axis.
+    let field_cy = field[1] + field[3] / 2.0;
+    let attach_cy = attach[1] + attach[3] / 2.0;
+    let send_cy = send[1] + send[3] / 2.0;
+    assert!((attach_cy - field_cy).abs() <= 0.6, "attach centre {attach_cy} != field centre {field_cy}");
+    assert!((send_cy - field_cy).abs() <= 0.6, "send centre {send_cy} != field centre {field_cy}");
+}
+
+#[test]
+fn composer_caps_height_and_wraps_long_unbroken_text_inside_its_box() {
+    let mut rt = runtime(fixture(false, true), view);
+    let initial_row = rect(&rt, "telegram-composer-row");
+    let initial_field = rect(&rt, "telegram-composer-box");
+    rt.update(|host, _| {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        let long = format!("{}\n{}", "w".repeat(180), (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"));
+        tg.draft.replace_text(&long);
+    });
+    advance(&mut rt);
+    let grown_row = rect(&rt, "telegram-composer-row");
+    let grown_field = rect(&rt, "telegram-composer-box");
+    let send = rect(&rt, "telegram-send-btn");
+    assert!(
+        (grown_field[2] - initial_field[2]).abs() <= 2.0,
+        "long unbroken text must wrap inside the composer width: before={initial_field:?} after={grown_field:?}"
+    );
+    assert!(
+        grown_field[3] > initial_field[3] + 20.0 && grown_field[3] <= 125.0,
+        "composer must grow up to 5 lines and cap height with internal scroll: {grown_field:?}"
+    );
+    assert!(
+        within(grown_row, send) && within(initial_row, [send[0], initial_row[1], send[2], initial_row[3]]),
+        "send button must stay inside the composer row: send={send:?} row={grown_row:?}"
+    );
 }
 
 #[test]
@@ -746,11 +780,15 @@ fn the_pin_bar_pages_through_several_pins_and_unpins_in_place() {
     }
     let mut rt = runtime(host, view);
     let thread = rect(&rt, "telegram-thread-scroll");
-    assert!(rt.find("telegram-pin-bar").is_some());
+    let header = rect(&rt, "telegram-header");
+    let bar = rect(&rt, "telegram-pin-bar");
+    assert!(bar[1] >= header[1] + header[3], "floating pin strip must sit below the header: bar={bar:?} header={header:?}");
+    assert!(rt.find("telegram-pin-prev").is_some());
     assert!(rt.find("telegram-pin-next").is_some());
-    // Without the message rights the bar offers no unpin control.
-    assert!(rt.find("telegram-pin-unpin").is_none());
+    // Writable chats show unpin immediately on the floating strip without requiring a prior RMB menu.
+    assert!(rt.find("telegram-pin-unpin").is_some());
     assert_same_rect(thread, rect(&rt, "telegram-thread-scroll"));
+
     let next = point(&rt, "telegram-pin-next");
     click(&mut rt, next, PointerButton::Primary);
     {
@@ -759,12 +797,21 @@ fn the_pin_bar_pages_through_several_pins_and_unpins_in_place() {
         assert_eq!(m.pin_index, 1, "the next-pin control pages the bar");
         assert_eq!(m.pinned.as_ref().map(|pin| pin.id.as_str()), Some("2"));
     }
+    let prev = point(&rt, "telegram-pin-prev");
+    click(&mut rt, prev, PointerButton::Primary);
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        let m = tg.model.borrow();
+        assert_eq!(m.pin_index, 0, "the prev-pin control steps back");
+        assert_eq!(m.pinned.as_ref().map(|pin| pin.id.as_str()), Some("1"));
+    }
     assert_same_rect(thread, rect(&rt, "telegram-thread-scroll"));
+
+    // Read-only channels hide the unpin control while keeping navigation.
     rt.update(|host, _| {
-        host.widget_fixture_state::<Telegram>(ID).interaction.fixture_rights("2", json!({
-            "can_be_pinned": true
-        }));
+        host.widget_fixture_state::<Telegram>(ID).model.borrow_mut().can_post = Some(false);
     });
     advance(&mut rt);
-    assert!(rt.find("telegram-pin-unpin").is_some(), "a pin right reveals the unpin control");
+    assert!(rt.find("telegram-pin-unpin").is_none(), "read-only chats hide the unpin control");
+    assert!(rt.find("telegram-pin-next").is_some());
 }

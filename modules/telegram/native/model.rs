@@ -931,7 +931,54 @@ impl Model {
             .unwrap_or(0)
             .min(self.pins.len().saturating_sub(1));
         self.pinned = self.pins.get(self.pin_index).cloned();
+        let complete = self.pins.len() < crate::PIN_LIMIT as usize;
+        for msg in &mut self.messages {
+            let in_list = self.pins.iter().any(|pin| pin.id == msg.id);
+            if in_list {
+                msg.pinned = true;
+            } else if complete {
+                msg.pinned = false;
+            }
+        }
         self.revision += 1;
+    }
+
+    /// True if `id` is anywhere in the open chat's pinned list (or its active slot).
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pins.iter().any(|pin| pin.id == id)
+            || self.pinned.as_ref().is_some_and(|pin| pin.id == id)
+    }
+
+    /// Optimistically adds `id` to the pinned list and marks the loaded message as pinned so the
+    /// pin strip and the context menu switch to "Открепить" immediately.
+    pub fn remember_pin(&mut self, id: &str) {
+        let mut msg_clone = None;
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+            msg.pinned = true;
+            msg_clone = Some(msg.clone());
+        }
+        if let Some(pos) = self.pins.iter().position(|pin| pin.id == id) {
+            self.pin_index = pos;
+            self.pinned = self.pins.get(pos).cloned();
+            self.revision += 1;
+            return;
+        }
+        if let Some(msg) = msg_clone {
+            self.pins.insert(0, msg);
+            self.pins.truncate(crate::PIN_LIMIT as usize);
+            self.pin_index = 0;
+            self.pinned = self.pins.first().cloned();
+            self.revision += 1;
+        }
+    }
+
+    /// Applies an incremental TDLib `updateMessageIsPinned` event to loaded history and the pin strip.
+    pub fn set_message_pinned(&mut self, id: &str, pinned: bool) {
+        if pinned {
+            self.remember_pin(id);
+        } else {
+            self.forget_pin(id);
+        }
     }
 
     /// Steps the pin bar to the next or previous pinned message (wrapping) and returns it.
@@ -956,10 +1003,17 @@ impl Model {
     /// Drops one pinned message after an unpin, keeping the bar on a neighbour instead of
     /// blanking it until the next server answer arrives.
     pub fn forget_pin(&mut self, id: &str) {
+        let mut msg_cleared = false;
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+            if msg.pinned {
+                msg.pinned = false;
+                msg_cleared = true;
+            }
+        }
         let before = self.pins.len();
         self.pins.retain(|pin| pin.id != id);
         let shown_removed = self.pinned.as_ref().is_some_and(|pin| pin.id == id);
-        if self.pins.len() == before && !shown_removed {
+        if self.pins.len() == before && !shown_removed && !msg_cleared {
             return;
         }
         self.pin_index = self.pin_index.min(self.pins.len().saturating_sub(1));
@@ -1938,5 +1992,25 @@ mod tests {
         assert_eq!(format_timestamp("1700000000", dt), format!("{:02}:{:02}", dt.h, dt.m));
         let next_year = LocalTime { year: dt.year + 1, ..dt };
         assert_eq!(format_timestamp("1700000000", next_year), format!("{:02}.{:02}.{:02}", dt.day, dt.month, dt.year.rem_euclid(100)));
+    }
+
+    #[test]
+    fn pin_state_stays_consistent_across_multiple_pins_and_unpins() {
+        let mut m = Model::default();
+        m.take_messages(&json!([
+            {"id":"1","from":"peer","text":"First"},
+            {"id":"2","from":"me","text":"Second"}
+        ]));
+        m.remember_pin("1");
+        assert!(m.is_pinned("1"));
+        assert!(m.message("1").unwrap().pinned);
+        m.remember_pin("2");
+        assert!(m.is_pinned("1") && m.is_pinned("2"));
+        assert_eq!(m.pinned.as_ref().map(|p| p.id.as_str()), Some("2"));
+        // Unpinning the active pin leaves the first pin selected and clears msg.pinned on "2".
+        m.set_message_pinned("2", false);
+        assert!(!m.is_pinned("2") && !m.message("2").unwrap().pinned);
+        assert!(m.is_pinned("1") && m.message("1").unwrap().pinned);
+        assert_eq!(m.pinned.as_ref().map(|p| p.id.as_str()), Some("1"));
     }
 }

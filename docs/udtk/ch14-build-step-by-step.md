@@ -3,13 +3,15 @@
 `udtk build` is the only way to make a release. Without a platform flag it builds **both** Windows (`target/windows/release/`) and Android (`target/android/release/`); pass `-windows` / `--windows` or `-android` / `--android` to build one target. On Windows it builds the native binaries and the standalone NSIS installer (`makensis`, zero Tauri), installs silently into `C:\Program Files\UniDTK`, proves the install by hashes, restarts the app, and checks it over IPC. On Android it runs the pure-Rust zero-Gradle APK pipeline in [opt/cli/android.rs](../../opt/cli/android.rs). Do not run `cargo build` by hand, and do not copy binaries into `Program Files`. Both skip the installer, and the scheduled tasks and the PATH are registered by the installer.
 
 ```bash
-udtk build                   # builds both Windows and Android
+udtk build                   # builds both Windows and Android (LLVM)
 udtk build -windows          # Windows release + silent NSIS install
 udtk build -android          # Android arm64 release APK (zero Gradle)
+udtk build -windows -forge   # Windows release via Zero-LLVM Forge backend
+udtk build -android -forge   # Android arm64 release APK via Zero-LLVM Forge
 udtk build -windows -j 1     # one compiler thread, for a machine low on memory
 ```
 
-The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. `.cargo/config.toml` sets `[build] jobs = 2`, `target-dir = "target/windows"`, and `RUST_MIN_STACK` for the compiler. The lessons behind those numbers are in 14.3.
+The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. Pass `-forge` (or `--forge`) to swap `cargo` for the Zero-LLVM `forge` driver (discovered dynamically from `%FORGE_HOME%\bin`, `opt/forge`, `%USERPROFILE%\.forge\bin`, or `PATH`, setting `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows and `FORGE_TURBO=true` on both platforms). `.cargo/config.toml` sets `[build] jobs = 2`, `target-dir = "target/windows"`, and `RUST_MIN_STACK` for the compiler. The lessons behind those numbers are in 14.3.
 
 ## 14.1 Preconditions
 

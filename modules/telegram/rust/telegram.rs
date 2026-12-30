@@ -4602,19 +4602,29 @@ pub fn get_chat_pinned_messages(
     }
     match td_request(inner, req, CHAT_PINNED_REQUEST_TIMEOUT) {
         Ok(res) => {
-            let Some(found) = res["messages"].as_array() else {
-                return Ok(Vec::new());
+            let mut pins: Vec<TelegramMessage> = if let Some(found) = res["messages"].as_array() {
+                let thread = thread_id.filter(|&id| id != 0);
+                let mut guard = inner.lock().unwrap();
+                let mut list: Vec<TelegramMessage> = found
+                    .iter()
+                    .filter(|msg| {
+                        thread.is_none_or(|topic| thread_id_from_message(msg).is_none_or(|id| id == topic))
+                    })
+                    .map(|msg| guard.parse_message(msg))
+                    .collect();
+                list.truncate(limit as usize);
+                list
+            } else {
+                Vec::new()
             };
-            let thread = thread_id.filter(|&id| id != 0);
-            let mut guard = inner.lock().unwrap();
-            let mut pins: Vec<TelegramMessage> = found
-                .iter()
-                .filter(|msg| {
-                    thread.is_none_or(|topic| thread_id_from_message(msg).is_none_or(|id| id == topic))
-                })
-                .map(|msg| guard.parse_message(msg))
-                .collect();
-            pins.truncate(limit as usize);
+            // `searchChatMessages(searchMessagesFilterPinned)` can briefly return empty right after
+            // `pinChatMessage` while TDLib refreshes its local search index; fall back to
+            // `getChatPinnedMessage` for non-topic chats so the latest pin is never missed.
+            if pins.is_empty() && thread_id.filter(|&id| id != 0).is_none() {
+                if let Ok(Some(latest)) = get_chat_pinned_message(runtime, chat_id, None) {
+                    pins.push(latest);
+                }
+            }
             Ok(pins)
         }
         Err(err) if is_no_pinned_message_error(&err) => Ok(Vec::new()),
@@ -5415,7 +5425,7 @@ pub fn pin_message(
             "disable_notification": false,
             "only_for_self": false
         }),
-        Duration::from_secs(3),
+        Duration::from_secs(10),
     )?;
 
     Ok(())
@@ -5439,7 +5449,7 @@ pub fn unpin_message(
             "chat_id": chat_id,
             "message_id": message_id
         }),
-        Duration::from_secs(3),
+        Duration::from_secs(10),
     )?;
 
     Ok(())
