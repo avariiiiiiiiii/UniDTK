@@ -38,6 +38,9 @@ rune-staging = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
 

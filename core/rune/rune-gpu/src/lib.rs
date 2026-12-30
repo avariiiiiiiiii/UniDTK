@@ -23,22 +23,44 @@ pub use rune_win_com as win_com;
 pub mod dx12_compiler;
 pub mod error_hub;
 pub mod experimental;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod external_texture;
 pub mod fallback;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod features;
 pub mod health;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod indirect;
 #[cfg(any(test, target_os = "windows", all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
 pub mod limits;
 pub mod memory;
 pub mod mipmap;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod msl_version;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod pace_state;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod present_gate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;
 pub mod present_policy;
 pub mod purgeable;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod query_check;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;
 mod shader_hash;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod shared_texture;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod surface_hdr;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod texture_clear;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod vulkan;
 #[cfg(any(
     test,
     feature = "test-gpu-noop",

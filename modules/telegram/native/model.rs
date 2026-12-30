@@ -320,6 +320,10 @@ pub struct Model {
     pub search_results: Vec<Message>,
     pub search_cursor: usize,
     pub highlighted_msg: Option<String>,
+    /// Every pinned message of the open chat or topic, newest first, and which one the pin
+    /// bar shows. `pinned` mirrors `pins[pin_index]` so a single pin needs no special case.
+    pub pins: Vec<Message>,
+    pub pin_index: usize,
     pub pinned: Option<Message>,
     pub reply_to: Option<String>,
     pub reply_quote: Option<(String, usize)>,
@@ -760,9 +764,7 @@ impl Model {
     pub fn remove_message(&mut self, id: &str) {
         let before = self.messages.len();
         self.messages.retain(|m| m.id != id);
-        if self.pinned.as_ref().is_some_and(|p| p.id == id) {
-            self.pinned = None;
-        }
+        self.forget_pin(id);
         if self.menu_for.as_deref() == Some(id) {
             self.menu_for = None;
         }
@@ -914,8 +916,54 @@ impl Model {
         }
     }
 
-    pub fn take_pinned(&mut self, value: &Value) {
-        self.pinned = if value.is_null() { None } else { message_of(value) };
+    /// Replaces the pinned list with the backend's answer (newest first). The bar keeps its
+    /// cursor when that pin is still there, so a refresh after a new pin or a reaction does
+    /// not jump the user to a different message.
+    pub fn take_pins(&mut self, value: &Value) {
+        let shown = self.pinned.as_ref().map(|pin| pin.id.clone());
+        let seen = self.pins.get(self.pin_index).map(|pin| pin.id.clone()).or(shown);
+        self.pins = value
+            .as_array()
+            .map(|list| list.iter().filter_map(message_of).collect())
+            .unwrap_or_default();
+        self.pin_index = seen
+            .and_then(|id| self.pins.iter().position(|pin| pin.id == id))
+            .unwrap_or(0)
+            .min(self.pins.len().saturating_sub(1));
+        self.pinned = self.pins.get(self.pin_index).cloned();
+        self.revision += 1;
+    }
+
+    /// Steps the pin bar to the next or previous pinned message (wrapping) and returns it.
+    pub fn step_pin(&mut self, step: isize) -> Option<Message> {
+        if self.pins.is_empty() {
+            return None;
+        }
+        let len = self.pins.len() as isize;
+        self.pin_index = (self.pin_index as isize + step).rem_euclid(len) as usize;
+        self.pinned = self.pins.get(self.pin_index).cloned();
+        self.revision += 1;
+        self.pinned.clone()
+    }
+
+    /// Blanks the pin bar when the conversation changes or its history is gone.
+    pub fn clear_pins(&mut self) {
+        self.pins.clear();
+        self.pin_index = 0;
+        self.pinned = None;
+    }
+
+    /// Drops one pinned message after an unpin, keeping the bar on a neighbour instead of
+    /// blanking it until the next server answer arrives.
+    pub fn forget_pin(&mut self, id: &str) {
+        let before = self.pins.len();
+        self.pins.retain(|pin| pin.id != id);
+        let shown_removed = self.pinned.as_ref().is_some_and(|pin| pin.id == id);
+        if self.pins.len() == before && !shown_removed {
+            return;
+        }
+        self.pin_index = self.pin_index.min(self.pins.len().saturating_sub(1));
+        self.pinned = self.pins.get(self.pin_index).cloned();
         self.revision += 1;
     }
 
@@ -1104,7 +1152,7 @@ impl Model {
         self.can_edit_existing = None;
         self.loading_older = false;
         self.has_more_older = false;
-        self.pinned = None;
+        self.clear_pins();
         self.reply_to = None;
         self.editing = None;
         self.pending_attachment = None;

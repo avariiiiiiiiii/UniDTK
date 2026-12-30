@@ -1029,6 +1029,45 @@ pub fn pane<S: MenuHost>(state: &S, look: &Look, gutter: f32) -> El {
     // Padded content container below the edge-to-edge strip.
     let mut inner = col().w_full().pl(16.0).pr(16.0 + gutter);
 
+    // 2. Android wallpaper picker for Sea Glass blur / custom launcher backdrop (`#[cfg(target_os = "android")]`).
+    #[cfg(target_os = "android")]
+    {
+        inner = inner.child(controls::section_heading(look, "Обои рабочего стола", true));
+        inner = inner.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(controls::button(
+                    look,
+                    "hit:android-wallpaper-pick".into(),
+                    "Выбрать обои…",
+                    ButtonKind::Normal,
+                    |state: &mut S, _tx: &mut Tx| {
+                        state.call(
+                            "android_pick_wallpaper",
+                            json!({}),
+                            Box::new(|_: &mut S, _, _: &mut Tx| {}),
+                        );
+                    },
+                ))
+                .child(controls::button(
+                    look,
+                    "hit:android-wallpaper-reset".into(),
+                    "Системные",
+                    ButtonKind::Quiet,
+                    |state: &mut S, _tx: &mut Tx| {
+                        state.call(
+                            "android_clear_wallpaper",
+                            json!({}),
+                            Box::new(|state: &mut S, _, _: &mut Tx| {
+                                state.toasts().show("Используются системные обои", false, None);
+                            }),
+                        );
+                    },
+                )),
+        );
+    }
+
     // 2. Per-theme widget variants (`r[theme.widget-variants]`) — compact 1-line dropdowns, open.
     let variant_modules: Vec<_> = crate::catalog::desk_modules()
         .filter(|module| state.draws(&module.id) && !unidtk_api::widget_variants::options(&module.meta).is_empty())

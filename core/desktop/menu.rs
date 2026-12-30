@@ -79,6 +79,10 @@ pub trait MenuHost: Sized + 'static {
         );
     }
     fn canvas(&self) -> (f32, f32);
+    /// Live display safe-area insets `[top, right, bottom, left]` in points (`[0; 4]` on desktop).
+    fn safe_insets(&self) -> [f32; 4] {
+        [0.0; 4]
+    }
     /// The widgets' canvas (`#widgets`), which records are relative to.
     fn desk_size(&self) -> (f32, f32);
     fn arranging(&self) -> bool;
@@ -340,13 +344,27 @@ impl Menu {
     }
 }
 
-/// Panel frame and opener button rect (`hit:menu-button`) for the side menu surface morph.
-pub(crate) fn panel_geometry(canvas: (f32, f32)) -> (Placement, Placement) {
-    let width = (canvas.0 - 24.0).min(420.0).max(0.0);
-    let height = (canvas.1 - 24.0).max(0.0);
-    let frame = Placement { x: canvas.0 - 12.0 - width, y: 12.0, w: width, h: height };
-    let opener = Placement { x: canvas.0 - 18.0 - 36.0, y: 18.0, w: 36.0, h: 36.0 };
+/// Panel frame and opener button rect (`hit:menu-button`) for the side menu surface morph,
+/// shifted clear of display safe-area insets (`[top, right, bottom, left]`) on mobile/tablet
+/// while staying at the exact `12 pt` / `18 pt` desktop margins when insets are zero.
+pub(crate) fn panel_geometry_with_insets(canvas: (f32, f32), insets: [f32; 4]) -> (Placement, Placement) {
+    let top = 12.0_f32.max(insets[0] + 6.0);
+    let right = 12.0_f32.max(insets[1] + 6.0);
+    let bottom = 12.0_f32.max(insets[2] + 6.0);
+    let left = 12.0_f32.max(insets[3] + 6.0);
+    let width = (canvas.0 - left - right).min(420.0).max(0.0);
+    let height = (canvas.1 - top - bottom).max(0.0);
+    let frame = Placement { x: canvas.0 - right - width, y: top, w: width, h: height };
+    let opener_top = 18.0_f32.max(insets[0] + 8.0);
+    let opener_right = 18.0_f32.max(insets[1] + 10.0);
+    let opener = Placement { x: canvas.0 - opener_right - 36.0, y: opener_top, w: 36.0, h: 36.0 };
     (frame, opener)
+}
+
+/// Panel frame and opener button rect (`hit:menu-button`) for the side menu surface morph.
+#[cfg(test)]
+pub(crate) fn panel_geometry(canvas: (f32, f32)) -> (Placement, Placement) {
+    panel_geometry_with_insets(canvas, [0.0; 4])
 }
 
 /// Opens the menu, or closes it when open (`openMenu` toggles). Reverses smoothly if clicked
@@ -366,7 +384,7 @@ pub fn toggle<S: MenuHost>(state: &mut S, tx: &mut Tx) {
     };
     let theme = Theme::normalize(&state.theme_record());
     let motion = theme.motion();
-    let (frame, opener) = panel_geometry(state.canvas());
+    let (frame, opener) = panel_geometry_with_insets(state.canvas(), state.safe_insets());
     let now = std::time::Instant::now();
     let menu = state.menu();
     let morph = match menu.panel_morph.take() {
@@ -1133,8 +1151,9 @@ pub fn opener<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Opti
     let ease = motion.tween(motion.duration(Token::Transient), crate::motion::EASE);
     let lines = [([3.0, 12.0], [21.0, 12.0]), ([3.0, 6.0], [21.0, 6.0]), ([3.0, 18.0], [21.0, 18.0])];
     let has_update = state.menu_ref().ota.has_update();
+    let (_, opener_rect) = panel_geometry_with_insets(canvas, state.safe_insets());
     let mut btn = col().key("hit:menu-button").label("Меню UniDTK")
-        .absolute(canvas.0 - 18.0 - 36.0, 18.0).size(36.0, 36.0).radius(11.0)
+        .absolute(opener_rect.x, opener_rect.y).size(opener_rect.w, opener_rect.h).radius(11.0)
         .fill(theme.bg_base.alpha(0.78)).border(1.0, theme.bg_elevated.alpha(0.08))
         .hover_fill(theme.bg_elevated.alpha(0.1)).hover_border(theme.bg_elevated.alpha(0.18)).hover_lift(0.0, -1.0).hover_motion(ease, ease)
         .press_scale(0.92)
@@ -1164,7 +1183,7 @@ pub fn panel<S: MenuHost>(state: &S, theme: &Theme, canvas: (f32, f32)) -> Optio
     let morph = state.menu_ref().panel_morph.as_ref()?;
     let now = std::time::Instant::now();
     let pose = morph.pose(now);
-    let (frame, _) = panel_geometry(canvas);
+    let (frame, _) = panel_geometry_with_insets(canvas, state.safe_insets());
     let width = frame.w;
     let height = frame.h;
     let window = pose.clip.window(frame);

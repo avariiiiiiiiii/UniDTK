@@ -84,6 +84,10 @@ pub mod draw;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod dxbc;
+#[cfg(not(target_os = "windows"))]
+#[doc(hidden)]
+#[path = "dxbc/stub.rs"]
+pub mod dxbc;
 #[doc(hidden)]
 pub mod effect_backdrop {
     use crate::Instance;

@@ -15,6 +15,8 @@ use std::cmp::Ordering;
 
 #[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod fallback;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+mod unix;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
 mod latin;
 

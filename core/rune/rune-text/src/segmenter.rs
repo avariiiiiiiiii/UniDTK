@@ -4,6 +4,8 @@
 //! Android, `libicuuc.so` on Linux/BSD, `Intl.Segmenter` on web, and `rune-unicode`'s pure UAX #29
 //! rule-based fallback everywhere else (or when system ICU is unavailable).
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+mod unix;
 #[cfg(target_os = "windows")]
 mod win32;
 

@@ -3,6 +3,8 @@
 //! [`App::on_clock_change`](crate::App::on_clock_change), [`Cx::clock_generation`](crate::Cx::clock_generation),
 //! and wall-clock deadline re-evaluation.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[doc(hidden)] pub mod linux;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod win32;
 

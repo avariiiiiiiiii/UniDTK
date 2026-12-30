@@ -17,13 +17,23 @@
 
 #![recursion_limit = "256"]
 
+#[cfg(target_os = "android")]
+mod app_drawer;
 mod arrange;
 pub mod card;
 mod catalog;
 pub mod controls;
 pub mod desk;
 mod desk_cards;
+#[cfg(windows)]
 mod desktop_host;
+#[cfg(not(windows))]
+#[path = "desktop_host_android.rs"]
+mod desktop_host;
+#[cfg(windows)]
+mod host;
+#[cfg(not(windows))]
+#[path = "host_android.rs"]
 mod host;
 mod inspector;
 mod menu;
@@ -44,28 +54,41 @@ mod theme_record;
 mod toast;
 mod wallpaper;
 pub mod widget;
+#[cfg(windows)]
 mod ws_client;
-#[cfg(test)]
+#[cfg(not(windows))]
+#[path = "ws_client_android.rs"]
+mod ws_client;
+#[cfg(all(test, windows))]
 mod tests;
 
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use rune::el::{el, text};
+#[cfg(windows)]
 use rune::{App, AppSpec, Color, WindowOptions};
 
 /// The card the probe draws, in Rune's points; the screen has `scale()` pixels per point.
+#[cfg(windows)]
 const CARD: (i32, i32, i32, i32) = (120, 520, 320, 200);
 
 /// Physical pixels per point: Rune lays out in points, the reads are in pixels (1.5 at
 /// 150 %; the first probes sampled unscaled points and missed the card).
+#[cfg(windows)]
 fn scale() -> f32 {
     unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 }
 }
 
+#[cfg(windows)]
 struct Probe;
 
+#[cfg(windows)]
 fn view(_: &Probe, _: &mut rune::runtime::Cx<Probe>) -> rune::el::El {
     let (x, y, w, h) = CARD;
     el().w_full().h_full().child(
@@ -79,8 +102,23 @@ fn view(_: &Probe, _: &mut rune::runtime::Cx<Probe>) -> rune::el::El {
 
 pub use shell::Host;
 
+#[cfg(not(windows))]
+pub use ws_client::{
+    install_inprocess_kernel, EventCallbackFn, KernelDispatchFn, KernelSubToggleFn,
+    KernelSubscribeFn,
+};
+
+#[cfg(not(windows))]
+pub fn run_android(table: &str, widgets: &'static [&'static widget::WidgetType]) {
+    catalog::install(table);
+    if let Err(error) = host::run(widgets) {
+        desktop_host::note(&format!("host_android failed: {error}"));
+    }
+}
+
 /// The binary's entry: `table` is the generated module table (`OUT_DIR/modules.json`),
 /// `widgets` the widget types of the modules' native halves.
+#[cfg(windows)]
 pub fn main(table: &str, widgets: &'static [&'static widget::WidgetType]) {
     catalog::install(table);
     let args: Vec<String> = std::env::args().collect();
@@ -97,6 +135,7 @@ pub fn main(table: &str, widgets: &'static [&'static widget::WidgetType]) {
 }
 
 /// Points outside the card must not change; the point inside must.
+#[cfg(windows)]
 fn sample_points() -> Vec<(&'static str, i32, i32)> {
     let (x, y, w, h) = CARD;
     let px = |points: i32| (points as f32 * scale()).round() as i32;
@@ -108,6 +147,7 @@ fn sample_points() -> Vec<(&'static str, i32, i32)> {
     ]
 }
 
+#[cfg(windows)]
 fn probe_transparency(report: std::path::PathBuf) {
     let points = sample_points();
     let before = desktop_host::read_pixels(&points, "before");

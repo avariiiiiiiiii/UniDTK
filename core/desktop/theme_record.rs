@@ -546,9 +546,18 @@ pub fn new_color_seed() -> u32 {
     }
 }
 
+#[cfg(windows)]
 fn getrandom(bytes: &mut [u8]) -> bool {
     use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     unsafe { BCryptGenRandom(None, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok() }
+}
+
+#[cfg(not(windows))]
+fn getrandom(bytes: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(bytes))
+        .is_ok()
 }
 
 /// Widget ids whose sizes presets never manage (`SIZE_SKIP_IDS`), and simulation ids.

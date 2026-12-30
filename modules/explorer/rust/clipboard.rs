@@ -1,31 +1,51 @@
-use std::os::windows::ffi::OsStrExt;
+//! Clipboard: Windows uses the Win32 clipboard (CF_HDROP / CF_UNICODETEXT);
+//! Android uses the platform bridge for text and keeps the file copy/cut
+//! selection in memory (Android has no file-list clipboard format).
+
 use std::path::PathBuf;
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+#[cfg(windows)]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
+#[cfg(windows)]
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+
+#[cfg(windows)]
 const CF_HDROP: u32 = 15;
+#[cfg(windows)]
+const CF_UNICODETEXT: u32 = 13;
 
 /// What the next program that pastes these files does with them. Explorer and most file
 /// managers read it from the "Preferred DropEffect" format: without it every paste is a copy.
+#[cfg(windows)]
 const DROPEFFECT_COPY: u32 = 1;
+#[cfg(windows)]
 const DROPEFFECT_MOVE: u32 = 2;
 
+#[cfg(windows)]
 fn drop_effect(cut: bool) -> u32 {
     if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }
 }
 
 /// Attempts made on `OpenClipboard` while another process holds the clipboard.
+#[cfg(windows)]
 const OPEN_CLIPBOARD_ATTEMPTS: u32 = 10;
+#[cfg(windows)]
 const OPEN_CLIPBOARD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Opens the clipboard, retrying briefly: contention with another process clears
 /// within milliseconds. The attempt count bounds the wait to about 200 ms.
+#[cfg(windows)]
 fn open_clipboard() -> Result<(), String> {
     retry_open_clipboard(
         || unsafe { OpenClipboard(HWND(std::ptr::null_mut())) }.map_err(|e| format!("OpenClipboard failed: {e}")),
@@ -34,6 +54,7 @@ fn open_clipboard() -> Result<(), String> {
     )
 }
 
+#[cfg(windows)]
 fn retry_open_clipboard<F>(mut open: F, attempts: u32, delay: std::time::Duration) -> Result<(), String>
 where
     F: FnMut() -> Result<(), String>,
@@ -54,6 +75,7 @@ where
 /// Frees a global block that was never handed to the clipboard. Once
 /// `SetClipboardData` succeeds the clipboard owns the block, and freeing it again
 /// would be a double free, so the release runs only on failure.
+#[cfg(windows)]
 fn release_unless_owned<F: FnOnce()>(outcome: Result<(), String>, release: F) -> Result<(), String> {
     if outcome.is_err() {
         release();
@@ -61,10 +83,42 @@ fn release_unless_owned<F: FnOnce()>(outcome: Result<(), String>, release: F) ->
     outcome
 }
 
+// ── In-memory file copy/cut state (all platforms; authoritative on Android) ──
+
+/// The file selection for the next paste, and whether it is a cut (move) or copy.
+/// On Windows this mirrors what was placed on the OS clipboard; on Android it is
+/// the only place the selection lives (the system clipboard carries text only).
+static FILE_CLIPBOARD: std::sync::Mutex<Option<(Vec<PathBuf>, bool)>> = std::sync::Mutex::new(None);
+
+fn set_file_clipboard(paths: &[PathBuf], cut: bool) {
+    if let Ok(mut guard) = FILE_CLIPBOARD.lock() {
+        *guard = Some((paths.to_vec(), cut));
+    }
+}
+
+fn take_file_clipboard() -> Option<(Vec<PathBuf>, bool)> {
+    FILE_CLIPBOARD.lock().ok().and_then(|mut g| g.take())
+}
+
+fn peek_file_clipboard() -> Option<(Vec<PathBuf>, bool)> {
+    FILE_CLIPBOARD.lock().ok().and_then(|g| g.clone())
+}
+
+fn clear_file_clipboard() {
+    if let Ok(mut guard) = FILE_CLIPBOARD.lock() {
+        *guard = None;
+    }
+}
+
+// ── Public API ────────────────────────────────────────────────────────────────
+
+#[cfg(windows)]
 pub fn copy_files_to_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
+    set_file_clipboard(paths, cut);
+
     let mut buffer: Vec<u16> = Vec::new();
     for path in paths {
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -94,6 +148,18 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), Strin
     }
 }
 
+/// Android: the system clipboard has no file-list format, so the selection is
+/// kept in memory and the paste reads it back from here.
+#[cfg(not(windows))]
+pub fn copy_files_to_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    set_file_clipboard(paths, cut);
+    Ok(())
+}
+
+#[cfg(windows)]
 unsafe fn alloc_drop_effect(effect: u32) -> Result<HGLOBAL, String> {
     let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
     let ptr = GlobalLock(handle);
@@ -110,6 +176,7 @@ unsafe fn alloc_drop_effect(effect: u32) -> Result<HGLOBAL, String> {
 /// (copy or move) beside it. Every failure returns before the clipboard takes ownership
 /// of `h_global`, so the caller frees that block; the effect block is freed here when
 /// the clipboard did not take it.
+#[cfg(windows)]
 unsafe fn publish_hdrop(
     h_global: HGLOBAL,
     dropfiles_size: usize,
@@ -163,6 +230,7 @@ unsafe fn publish_hdrop(
 
 /// Puts plain Unicode text on the clipboard. Used by the kernel's widget copy
 /// action, which runs in a window that never gets OS focus.
+#[cfg(windows)]
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -175,6 +243,22 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+/// Android: text goes through the platform bridge (ClipboardManager).
+#[cfg(not(windows))]
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    match unidtk_api::android_bridge::platform() {
+        Some(platform) => {
+            if platform.set_clipboard_text(text) {
+                Ok(())
+            } else {
+                Err("Android set_clipboard_text failed".to_string())
+            }
+        }
+        None => Err("android platform bridge is not installed".to_string()),
+    }
+}
+
+#[cfg(windows)]
 unsafe fn publish_text(h_global: HGLOBAL, wide: &[u16]) -> Result<(), String> {
     let ptr = GlobalLock(h_global);
     if ptr.is_null() {
@@ -195,7 +279,10 @@ unsafe fn publish_text(h_global: HGLOBAL, wide: &[u16]) -> Result<(), String> {
     result
 }
 
+#[cfg(windows)]
 pub fn paste_files_from_clipboard() -> Result<Vec<PathBuf>, String> {
+    // Prefer the OS clipboard (another app may have put files there); fall back
+    // to our own in-memory selection when the OS clipboard has no CF_HDROP.
     let mut files = Vec::new();
     unsafe {
         OpenClipboard(HWND(std::ptr::null_mut()))
@@ -204,7 +291,7 @@ pub fn paste_files_from_clipboard() -> Result<Vec<PathBuf>, String> {
             Ok(h) => h,
             Err(_) => {
                 let _ = CloseClipboard();
-                return Ok(files);
+                return Ok(peek_file_clipboard().map(|(paths, _)| paths).unwrap_or_default());
             }
         };
         let hdrop = HDROP(handle.0);
@@ -218,13 +305,34 @@ pub fn paste_files_from_clipboard() -> Result<Vec<PathBuf>, String> {
         }
         let _ = CloseClipboard();
     }
+    if files.is_empty() {
+        if let Some((paths, _)) = peek_file_clipboard() {
+            files = paths;
+        }
+    }
     Ok(files)
 }
 
-const CF_UNICODETEXT: u32 = 13;
+/// Android: file lists live only in memory.
+#[cfg(not(windows))]
+pub fn paste_files_from_clipboard() -> Result<Vec<PathBuf>, String> {
+    Ok(peek_file_clipboard().map(|(paths, _)| paths).unwrap_or_default())
+}
+
+/// Whether the current file selection is a cut (move) rather than a copy.
+/// Used by the paste command to decide between copy and move semantics.
+pub fn paste_is_cut() -> bool {
+    peek_file_clipboard().map(|(_, cut)| cut).unwrap_or(false)
+}
+
+/// Consume the in-memory file selection (used after a cut-paste moves the files).
+pub fn consume_file_clipboard() -> Option<(Vec<PathBuf>, bool)> {
+    take_file_clipboard()
+}
 
 /// Text on the clipboard: a browser's link (`UniformResourceLocatorW`) first,
 /// otherwise plain Unicode text. `None` when there is neither.
+#[cfg(windows)]
 pub fn paste_text_from_clipboard() -> Result<Option<String>, String> {
     use windows::core::w;
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -262,7 +370,26 @@ pub fn paste_text_from_clipboard() -> Result<Option<String>, String> {
     }
 }
 
+/// Android: text comes from the platform bridge (ClipboardManager).
+#[cfg(not(windows))]
+pub fn paste_text_from_clipboard() -> Result<Option<String>, String> {
+    match unidtk_api::android_bridge::platform() {
+        Some(platform) => {
+            let text = platform.get_clipboard_text();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(windows)]
 pub fn clear_clipboard() {
+    clear_file_clipboard();
     unsafe {
         if OpenClipboard(HWND(std::ptr::null_mut())).is_ok() {
             let _ = EmptyClipboard();
@@ -271,7 +398,15 @@ pub fn clear_clipboard() {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(windows))]
+pub fn clear_clipboard() {
+    clear_file_clipboard();
+    if let Some(platform) = unidtk_api::android_bridge::platform() {
+        let _ = platform.set_clipboard_text("");
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -331,5 +466,33 @@ mod tests {
 
         assert!(outcome.is_err());
         assert_eq!(calls, 4);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_clipboard_round_trips_copy_and_cut() {
+        let paths = vec![PathBuf::from("/storage/emulated/0/Download/a.txt")];
+        copy_files_to_clipboard(&paths, false).unwrap();
+        assert_eq!(paste_files_from_clipboard().unwrap(), paths);
+        assert!(!paste_is_cut());
+
+        copy_files_to_clipboard(&paths, true).unwrap();
+        assert!(paste_is_cut());
+        let (taken, cut) = consume_file_clipboard().expect("selection present");
+        assert!(cut);
+        assert_eq!(taken, paths);
+        assert!(paste_files_from_clipboard().unwrap().is_empty(), "consumed");
+    }
+
+    #[test]
+    fn clear_empties_the_file_selection() {
+        let paths = vec![PathBuf::from("/sdcard/x.txt")];
+        copy_files_to_clipboard(&paths, false).unwrap();
+        clear_clipboard();
+        assert!(paste_files_from_clipboard().unwrap().is_empty());
     }
 }

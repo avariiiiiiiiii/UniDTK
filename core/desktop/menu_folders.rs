@@ -205,7 +205,7 @@ pub fn section<S: MenuHost>(state: &S, look: &Look) -> El {
                 .child(row().child(controls::button(look, "hit:retry-folders".into(), "Повторить", ButtonKind::Normal, |state: &mut S, _tx: &mut Tx| crate::menu_desk::load_folders(state)))),
         ),
         Loaded::Ready(folders) if folders.is_empty() => section.child(
-            el().px(4.0).py(16.0).child(text("Папок пока нет. Папка — это значок на столе, внутри которого лежат ваши программы, файлы и сайты.").font(look.font(13.0, 400.0).lh(13.0 * 1.5)).color(look.fg.alpha(0.78)).wrap()),
+            col().w_full().min_w(0.0).px(4.0).py(16.0).child(text("Папок пока нет. Папка — это значок на столе, внутри которого лежат ваши программы, файлы и сайты.").font(look.font(13.0, 400.0).lh(13.0 * 1.5)).color(look.fg.alpha(0.78)).wrap()),
         ),
         Loaded::Ready(folders) => {
             let hidden = state.layout().map(|l| l.hidden.clone()).unwrap_or_default();

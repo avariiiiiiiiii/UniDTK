@@ -3,6 +3,7 @@ pub mod audio;
 pub mod commands;
 pub mod covers;
 pub mod ffi;
+#[cfg(windows)]
 mod json_util;
 pub mod library;
 pub mod playback;

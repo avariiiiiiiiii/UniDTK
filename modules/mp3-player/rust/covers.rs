@@ -4,20 +4,27 @@
 //! thumbnails are fetched and cached on disk here under `%LOCALAPPDATA%\UniDTK\cache\music-covers`.
 
 use std::fs;
+#[cfg(windows)]
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::library::db::{is_youtube_id, Database};
 
+#[cfg(windows)]
 const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(windows)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(windows)]
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(windows)]
 const SOCKS_PORT: u16 = 12908;
+#[cfg(windows)]
 const USER_AGENT: &str = "unidtk-mp3-player/1.0";
 const CACHE_EXTS: [&str; 4] = ["jpg", "png", "webp", "gif"];
 const SIBLING_EXTS: [&str; 4] = ["webp", "jpg", "jpeg", "png"];
@@ -257,6 +264,7 @@ fn fetch_and_cache_url(cache_dir: &Path, url: &str) -> Result<Option<String>, St
     Ok(Some(final_path.to_string_lossy().into_owned()))
 }
 
+#[cfg(windows)]
 fn fetch_bytes(url: &str, use_socks: bool) -> Result<Option<Vec<u8>>, String> {
     let mut builder = ureq::AgentBuilder::new()
         .user_agent(USER_AGENT)
@@ -281,6 +289,13 @@ fn fetch_bytes(url: &str, use_socks: bool) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     }
     Ok(Some(buf))
+}
+
+/// Android: no HTTP client (ureq→rustls→ring needs a C toolchain); remote cover
+/// fetching is unavailable. Local sibling covers still work.
+#[cfg(not(windows))]
+fn fetch_bytes(_url: &str, _use_socks: bool) -> Result<Option<Vec<u8>>, String> {
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -339,6 +354,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn remote_cover_downloads_once_and_reuses_cache() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

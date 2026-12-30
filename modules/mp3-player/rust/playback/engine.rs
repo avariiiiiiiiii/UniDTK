@@ -40,6 +40,7 @@ use symphonia::core::{
     probe::Hint,
     units::{Time, TimeBase},
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 /// Number of stereo `f32` frames stored in the lock-free SPSC ring buffer.
@@ -847,8 +848,10 @@ impl Drop for AudioEngine {
     }
 }
 
+#[cfg(windows)]
 struct ComGuard(bool);
 
+#[cfg(windows)]
 impl ComGuard {
     fn init() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -856,11 +859,23 @@ impl ComGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+/// No-op COM guard on non-Windows (Android): there is no COM apartment.
+#[cfg(not(windows))]
+struct ComGuard;
+
+#[cfg(not(windows))]
+impl ComGuard {
+    fn init() -> Self {
+        Self
     }
 }
 
@@ -870,7 +885,6 @@ struct SymphoniaTrack {
     decoder: Box<dyn Decoder>,
     track_id: u32,
     src_rate: u32,
-    src_channels: usize,
     time_base: Option<TimeBase>,
     duration_secs: f64,
     replaygain_linear: f32,
@@ -920,7 +934,6 @@ impl SymphoniaTrack {
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
         let src_rate = codec_params.sample_rate.unwrap_or(44_100);
-        let src_channels = codec_params.channels.map(|c| c.count()).unwrap_or(2);
         let time_base = codec_params.time_base;
         let duration_secs = match (codec_params.n_frames, time_base) {
             (Some(n_frames), Some(tb)) if n_frames > 0 => {
@@ -945,7 +958,6 @@ impl SymphoniaTrack {
             decoder,
             track_id,
             src_rate,
-            src_channels,
             time_base,
             duration_secs,
             replaygain_linear,
@@ -993,7 +1005,6 @@ struct SuspendedTrack {
     path: PathBuf,
     pos_secs: f64,
     duration_secs: f64,
-    replaygain_linear: f32,
 }
 
 struct DecodeState {
@@ -1098,7 +1109,6 @@ fn run_decode_thread(shared: Arc<EngineShared>, rx: Receiver<EngineCmd>) {
                         path: track.path,
                         pos_secs: saved_pos,
                         duration_secs: track.duration_secs,
-                        replaygain_linear: track.replaygain_linear,
                     });
                 }
                 drop(state.stream.take());
@@ -1498,6 +1508,29 @@ fn push_decoded_buffer(
     }
 
     mix_interleaved_to_stereo(raw_samples, src_channels, &mut state.stereo_scratch);
+
+    // Android: feed the visualizer from the decoded PCM (no WASAPI loopback there).
+    // Mix to mono and push into the spectrum tap; the audio.rs capture loop
+    // drains it into the FFT ring.
+    #[cfg(not(windows))]
+    {
+        if let Some(track) = state.active_track.as_ref() {
+            let mono: Vec<f32> = if src_channels <= 1 {
+                raw_samples.to_vec()
+            } else {
+                raw_samples
+                    .chunks_exact(src_channels)
+                    .map(|frame| {
+                        frame.iter().sum::<f32>() / src_channels as f32
+                    })
+                    .collect()
+            };
+            if !mono.is_empty() {
+                crate::audio::push_spectrum_samples(&mono, track.src_rate);
+            }
+        }
+    }
+
     state.resampled_scratch.clear();
     if let Some(resampler) = state.resampler.as_mut() {
         resampler.push_block(&state.stereo_scratch, &mut state.resampled_scratch);

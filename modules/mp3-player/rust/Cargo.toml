@@ -28,16 +28,19 @@ bincode = "1.3"
 dirs = "5"
 cpal = "0.17"
 rustfft = "6.4"
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-27"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "wav", "pcm", "aac", "isomp4", "alac", "vorbis"] }
-url = "2"
 tokio = { version = "1", features = ["rt", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
-# On-demand download of the AI DJ model and ONNX Runtime CPU DLL: HTTPS client (rustls) with
-# SOCKS transport, raw-DEFLATE extraction from official ZIP via HTTP Range, CRC-32 & SHA-256 verification.
-ureq = { version = "2", features = ["socks-proxy"] }
 sha2 = "0.10"
+
+# Windows-only: AI DJ ONNX inference via ort (ONNX Runtime ships as a Windows DLL),
+# the on-demand model/ONNX-Runtime downloader (ureq→rustls→ring needs a C toolchain),
+# and ZIP extraction helpers used only by that downloader.
+[target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-27"] }
+ureq = { version = "2", features = ["socks-proxy"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 crc32fast = "1.4"
+url = "2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"

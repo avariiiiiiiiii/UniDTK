@@ -156,9 +156,15 @@ pub fn pin(at: Placement, canvas: (f32, f32)) -> Value {
 }
 
 /// Whether Alt is down now: the kernel's hook passes Alt to Windows, so the host reads it.
+#[cfg(windows)]
 pub fn alt_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
     unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn alt_down() -> bool {
+    false
 }
 
 /// `.resize-handle`: 4 px strips 2 px inside the card's sides (10 px short of the corners),

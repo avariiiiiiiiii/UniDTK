@@ -6,7 +6,13 @@ build = "build.rs"
 
 # Single manifest for the whole application: the native headless kernel (`unidtk`),
 # the native Rune desktop host (`unidtk-desktop`), the CLI debug bridge (`udtk`),
-# and the elevated VPN helper (`vpn-helper`). Zero Tauri, zero WebView2.
+# the elevated VPN helper (`vpn-helper`), and the Android single-process launcher
+# library (`libunidtk_android.so`). Zero Tauri, zero WebView2, zero Gradle.
+
+[lib]
+name = "unidtk_android"
+crate-type = ["cdylib", "rlib"]
+path = "../core/kernel/android_lib.rs"
 
 [[bin]]
 name = "unidtk"
@@ -45,11 +51,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bincode = "1.3"
 redb = "2.1"
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 crossbeam-channel = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "5"
-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 # The desktop host's engine, our copy of Rune (core/rune/UPSTREAM.md).
 rune = { workspace = true }
 # The native desk as a library; `unidtk-desktop` (../core/desktop/main.rs) is its binary.
@@ -62,9 +66,23 @@ unidtk-native-mp3-player = { path = "../modules/mp3-player/native" }
 unidtk-native-micrographics = { path = "../modules/micrographics/native" }
 unidtk-native-telegram = { path = "../modules/telegram/native" }
 unidtk-native-explorer = { path = "../modules/explorer/native" }
-raw-window-handle = "0.6"
-png = "0.18"
 base64 = "0.22"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rune-core = { path = "../core/rune/rune-core" }
+libc = { workspace = true }
+
+# Windows/CLI-only dependencies, kept out of the Android unit graph so
+# `udtk build -android` neither compiles nor links them into libunidtk_android.so.
+# Verified unused by core/kernel/android_lib.rs and every kernel file it compiles
+# on Android (ws/updater/ota_manifest/start_menu/pulldown-cmark users are all
+# Windows-bin-only: core/kernel/main.rs mods and opt/cli). `raw-window-handle`
+# was removed entirely: no target of this package references it (unidtk-shell and
+# the Rune crates declare it in their own manifests where it is actually used).
+[target.'cfg(windows)'.dependencies]
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+png = "0.18"
 ureq = { version = "2", features = ["socks-proxy"] }
 ring = "0.17"
 sha2 = "0.10"

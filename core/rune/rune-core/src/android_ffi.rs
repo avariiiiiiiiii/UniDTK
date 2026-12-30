@@ -291,7 +291,27 @@ pub struct JNINativeInterface_ {
             args: *const jvalue,
         ) -> jobject,
     >,
-    pub _pad_117_142: [*const c_void; 26],
+    pub _pad_117_118: [*const c_void; 2],
+    // Slot 119
+    pub CallStaticBooleanMethodA: Option<
+        unsafe extern "system" fn(
+            env: *mut JNIEnv,
+            clazz: jclass,
+            methodID: jmethodID,
+            args: *const jvalue,
+        ) -> jboolean,
+    >,
+    pub _pad_120_133: [*const c_void; 14],
+    // Slot 134
+    pub CallStaticLongMethodA: Option<
+        unsafe extern "system" fn(
+            env: *mut JNIEnv,
+            clazz: jclass,
+            methodID: jmethodID,
+            args: *const jvalue,
+        ) -> jlong,
+    >,
+    pub _pad_135_142: [*const c_void; 8],
     // Slots 143..=145
     pub CallStaticVoidMethodA: Option<
         unsafe extern "system" fn(
@@ -515,6 +535,8 @@ mod tests {
             ("SetBooleanField", offset_of!(JNINativeInterface_, SetBooleanField), 105),
             ("GetStaticMethodID", offset_of!(JNINativeInterface_, GetStaticMethodID), 113),
             ("CallStaticObjectMethodA", offset_of!(JNINativeInterface_, CallStaticObjectMethodA), 116),
+            ("CallStaticBooleanMethodA", offset_of!(JNINativeInterface_, CallStaticBooleanMethodA), 119),
+            ("CallStaticLongMethodA", offset_of!(JNINativeInterface_, CallStaticLongMethodA), 134),
             ("CallStaticVoidMethodA", offset_of!(JNINativeInterface_, CallStaticVoidMethodA), 143),
             ("GetStaticFieldID", offset_of!(JNINativeInterface_, GetStaticFieldID), 144),
             ("GetStaticObjectField", offset_of!(JNINativeInterface_, GetStaticObjectField), 145),

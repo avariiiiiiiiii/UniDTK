@@ -27,6 +27,9 @@ use rune_core::{machine::Seq, time::Instant};
 #[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
 use rune_core::zeroize::Zeroizing;
 
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub mod android;
 mod backend;
 mod process;
 mod request;

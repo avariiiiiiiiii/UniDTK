@@ -78,7 +78,18 @@ impl Record {
         let w = self.w.map_or(fallback.0, |w| w as f32);
         let h = self.h.map_or(fallback.1, |h| h as f32);
         let (x, y) = match self.anchor {
-            None => (self.x as f32, self.y as f32),
+            None => {
+                #[cfg(target_os = "android")]
+                let x = if canvas.0 < 1240.0 && self.x > 800.0 {
+                    let right_margin = (1280.0 - self.x as f32 - w).max(8.0);
+                    (canvas.0 - w - right_margin).max(0.0)
+                } else {
+                    self.x as f32
+                };
+                #[cfg(not(target_os = "android"))]
+                let x = self.x as f32;
+                (x, self.y as f32)
+            }
             Some(anchor) => {
                 let right = matches!(anchor, Anchor::TopRight | Anchor::BottomRight);
                 let bottom = matches!(anchor, Anchor::BottomLeft | Anchor::BottomRight);
@@ -271,24 +282,31 @@ impl LocalTime {
     /// `toLocaleString('default', { month: 'long' })` names it ("ноябрь"); Russian when
     /// Windows gives none.
     pub fn month_name(&self) -> String {
-        use std::sync::OnceLock;
-        use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SMONTHNAME1};
         const RUSSIAN: [&str; 12] = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
-        static MONTHS: OnceLock<[String; 12]> = OnceLock::new();
-        let months = MONTHS.get_or_init(|| {
-            let lang = u32::from(unsafe { GetUserDefaultUILanguage() });
-            std::array::from_fn(|idx| {
-                let mut buffer = [0u16; 80];
-                // LOCALE_SMONTHNAME1..12 are consecutive.
-                let written = unsafe { GetLocaleInfoW(lang, LOCALE_SMONTHNAME1 + idx as u32, Some(&mut buffer)) };
-                match written {
-                    n if n > 1 => String::from_utf16_lossy(&buffer[..n as usize - 1]),
-                    _ => RUSSIAN[idx].to_string(),
-                }
-            })
-        });
         let month = self.month.clamp(1, 12);
-        months[month as usize - 1].clone()
+        #[cfg(windows)]
+        {
+            use std::sync::OnceLock;
+            use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SMONTHNAME1};
+            static MONTHS: OnceLock<[String; 12]> = OnceLock::new();
+            let months = MONTHS.get_or_init(|| {
+                let lang = u32::from(unsafe { GetUserDefaultUILanguage() });
+                std::array::from_fn(|idx| {
+                    let mut buffer = [0u16; 80];
+                    // LOCALE_SMONTHNAME1..12 are consecutive.
+                    let written = unsafe { GetLocaleInfoW(lang, LOCALE_SMONTHNAME1 + idx as u32, Some(&mut buffer)) };
+                    match written {
+                        n if n > 1 => String::from_utf16_lossy(&buffer[..n as usize - 1]),
+                        _ => RUSSIAN[idx].to_string(),
+                    }
+                })
+            });
+            months[month as usize - 1].clone()
+        }
+        #[cfg(not(windows))]
+        {
+            RUSSIAN[month as usize - 1].to_string()
+        }
     }
 
     /// Seconds until the next whole minute, likewise.

@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod linux;
 #[cfg(windows)]
 pub(crate) mod windows;
 

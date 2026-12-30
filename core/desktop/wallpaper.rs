@@ -166,6 +166,7 @@ pub fn make(source: &Source, size: (u32, u32), sigma: f32) -> Option<RgbaImage> 
 }
 
 /// Windows' current wallpaper and how it is placed.
+#[cfg(windows)]
 pub fn current() -> Source {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut buffer = [0u16; 1024];
@@ -185,6 +186,40 @@ pub fn current() -> Source {
     Source { path, placement: Placement::from_registry(&style, &tile), colour }
 }
 
+#[cfg(not(windows))]
+pub fn current() -> Source {
+    // 1. User-selected custom wallpaper in `filesDir/custom_wallpaper.png`.
+    let custom = unidtk_api::paths::data_dir().join("custom_wallpaper.png");
+    if custom.is_file() {
+        return Source {
+            path: custom.to_string_lossy().into_owned(),
+            placement: Placement::Fill,
+            colour: [16, 18, 24],
+        };
+    }
+    // 2. Ask Kotlin bridge for live system wallpaper bytes and cache to disk for blur decoding.
+    if let Some(bridge) = unidtk_api::android_bridge::platform() {
+        if let Some(bytes) = bridge.get_wallpaper_bytes() {
+            if !bytes.is_empty() {
+                let cached = unidtk_api::paths::cache_dir().join("android_wallpaper.png");
+                if std::fs::write(&cached, &bytes).is_ok() {
+                    return Source {
+                        path: cached.to_string_lossy().into_owned(),
+                        placement: Placement::Fill,
+                        colour: [16, 18, 24],
+                    };
+                }
+            }
+        }
+    }
+    Source {
+        path: String::new(),
+        placement: Placement::Fill,
+        colour: [18, 22, 30],
+    }
+}
+
+#[cfg(windows)]
 fn registry_string(key: &str, value: &str) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};

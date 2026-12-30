@@ -1,12 +1,17 @@
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(not(target_os = "android"))]
 use unidtk_api::paths::vpn_helper_exe;
 
+#[cfg(target_os = "android")]
+mod android_tun;
 mod hwid;
 mod ru_routing;
 mod settings;
@@ -98,6 +103,29 @@ fn auto_connect_on() -> bool {
 }
 
 
+/// The child processes of the desktop module (`sing-box check`, the server check's own
+/// core, the network snapshot's shell commands) must never flash a console window. Android
+/// has no child processes at all — the engine is a library in this process.
+#[cfg(not(target_os = "android"))]
+trait NoConsole {
+    fn no_console(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl NoConsole for Command {
+    fn no_console(&mut self) -> &mut Self {
+        self.creation_flags(CREATE_NO_WINDOW)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
+impl NoConsole for Command {
+    fn no_console(&mut self) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const SOCKS_PORT: u16 = 12908;
@@ -126,7 +154,9 @@ fn publish_vpn_state() {
 // pre-registered elevated scheduled task; this process starts/stops it
 // directly through the Windows Task Scheduler 2.0 COM API, which doesn't
 // itself require elevation once the task exists.
+#[cfg(not(target_os = "android"))]
 const SINGBOX_TASK: &str = "UniDTKSingbox";
+#[cfg(not(target_os = "android"))]
 const VPN_STOP_TASK: &str = "UniDTKVpnStop";
 
 /// UniDTK data directory (comes from the contract, not a local copy of the logic).
@@ -136,6 +166,7 @@ fn data_dir() -> std::path::PathBuf {
 
 /// sing-box binary to run: our bundled extended fork (XHTTP support), resolved
 /// through the contract so telegram does not need this module to find it.
+#[cfg(not(target_os = "android"))]
 pub(crate) fn singbox_exe() -> std::path::PathBuf {
     unidtk_api::paths::singbox_exe()
 }
@@ -148,6 +179,7 @@ fn singbox_log_path() -> std::path::PathBuf {
     data_dir().join("singbox.log")
 }
 
+#[cfg(not(target_os = "android"))]
 fn vpn_core_pid_path() -> std::path::PathBuf {
     data_dir().join("vpn_core.pid")
 }
@@ -155,6 +187,7 @@ fn vpn_core_pid_path() -> std::path::PathBuf {
 /// Written by `perform_stop()` before it fires the stop task, read by the
 /// elevated helper: line 1 is the nonce, line 2 the RFC 3339 UTC instant the
 /// stop was *requested*.
+#[cfg(not(target_os = "android"))]
 fn stop_cutoff_path() -> std::path::PathBuf {
     data_dir().join("vpn_stop.cutoff")
 }
@@ -167,6 +200,7 @@ fn stop_done_path() -> std::path::PathBuf {
 }
 
 /// Boot pre-start authorization manifest shared with `vpn-helper.exe boot-start`.
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct VpnBootManifest {
     enabled: bool,
@@ -180,11 +214,13 @@ fn vpn_boot_path() -> std::path::PathBuf {
     data_dir().join("vpn_boot.json")
 }
 
+#[cfg(not(target_os = "android"))]
 fn read_vpn_boot_manifest_at(path: &std::path::Path) -> Option<VpnBootManifest> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
+#[cfg(not(target_os = "android"))]
 fn write_vpn_boot_manifest_at(path: &std::path::Path, manifest: &VpnBootManifest) -> Result<(), String> {
     if read_vpn_boot_manifest_at(path).as_ref() == Some(manifest) {
         return Ok(());
@@ -196,6 +232,7 @@ fn write_vpn_boot_manifest_at(path: &std::path::Path, manifest: &VpnBootManifest
     std::fs::write(path, body).map_err(|e| format!("write vpn_boot: {e}"))
 }
 
+#[cfg(not(target_os = "android"))]
 fn manifest_matches_server(manifest: &VpnBootManifest, server_key: &str) -> bool {
     manifest.enabled
         && !server_key.is_empty()
@@ -203,6 +240,7 @@ fn manifest_matches_server(manifest: &VpnBootManifest, server_key: &str) -> bool
         && !manifest.tun_literal.is_empty()
 }
 
+#[cfg(not(target_os = "android"))]
 fn sync_vpn_boot_manifest_at(
     path: &std::path::Path,
     enabled: bool,
@@ -223,6 +261,18 @@ fn sync_vpn_boot_manifest_at(
     if let Err(error) = write_vpn_boot_manifest_at(path, &next) {
         unidtk_api::log(format!("vpn: could not sync vpn_boot.json: {error}"));
     }
+}
+
+/// Android has no boot pre-start: the OS grants a tunnel through its own consent
+/// dialog, and only while the app runs. Kept as a no-op so every state transition
+/// keeps one spelling on both platforms.
+#[cfg(target_os = "android")]
+fn sync_vpn_boot_manifest_at(
+    _path: &std::path::Path,
+    _enabled: bool,
+    _server_key: &str,
+    _tun_literal_override: Option<&str>,
+) {
 }
 
 fn remembered_server_key_from(settings: &VpnSettings) -> String {
@@ -750,11 +800,14 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// How many /30 candidates are tried in each range before the next range is
 /// scanned; a full range is millions of subnets, and a scan must stay cheap.
+#[cfg(not(target_os = "android"))]
 const TUN_CANDIDATES_PER_RANGE: u32 = 2048;
 
 /// A /30 range the TUN must not claim, as a network address and a prefix length.
+#[cfg(not(target_os = "android"))]
 type V4Range = (u32, u8);
 
+#[cfg(not(target_os = "android"))]
 fn parse_v4(text: &str) -> Option<u32> {
     let mut parts = text.split('.');
     let mut value = 0u32;
@@ -771,6 +824,7 @@ fn parse_v4(text: &str) -> Option<u32> {
     Some(value)
 }
 
+#[cfg(not(target_os = "android"))]
 fn show_v4(value: u32) -> String {
     format!(
         "{}.{}.{}.{}",
@@ -782,6 +836,7 @@ fn show_v4(value: u32) -> String {
 }
 
 /// A subnet's first and last address, both inclusive.
+#[cfg(not(target_os = "android"))]
 fn range_bounds((net, prefix): V4Range) -> (u32, u32) {
     let prefix = prefix.min(32);
     let mask = if prefix == 0 {
@@ -794,6 +849,7 @@ fn range_bounds((net, prefix): V4Range) -> (u32, u32) {
 }
 
 /// Whether two ranges share an address.
+#[cfg(not(target_os = "android"))]
 fn ranges_overlap(a: V4Range, b: V4Range) -> bool {
     let (a_start, a_end) = range_bounds(a);
     let (b_start, b_end) = range_bounds(b);
@@ -804,6 +860,7 @@ fn ranges_overlap(a: V4Range, b: V4Range) -> bool {
 /// subnet (on-link) and every route's destination. A TUN address inside one of
 /// them would either fail to be set or shadow a LAN under `strict_route`.
 #[cfg(windows)]
+#[cfg(not(target_os = "android"))]
 fn occupied_v4_ranges() -> Vec<V4Range> {
     use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -897,6 +954,7 @@ fn occupied_v4_ranges() -> Vec<V4Range> {
 }
 
 #[cfg(not(windows))]
+#[cfg(not(target_os = "android"))]
 fn occupied_v4_ranges() -> Vec<V4Range> {
     vec![(parse_v4("0.0.0.0").unwrap_or(0), 8), (parse_v4("127.0.0.0").unwrap_or(0), 8)]
 }
@@ -904,6 +962,7 @@ fn occupied_v4_ranges() -> Vec<V4Range> {
 /// The `/30` the TUN takes: the address written into sing-box, and the literal
 /// the readiness check expects on the adapter. `172.19.0.0/30` stays first, so a
 /// machine without a conflicting client keeps the address it always had.
+#[cfg(not(target_os = "android"))]
 fn pick_tun_address(occupied: &[V4Range]) -> (String, String) {
     let scans: [V4Range; 5] = [
         // The address every earlier connect used, tried first so an ordinary
@@ -1210,21 +1269,7 @@ fn build_singbox_config(
             "strategy": "ipv4_only"
         },
         "inbounds": [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": TUN_NAME,
-                "address": [tun],
-                // Keep the TUN MTU conservative: Reality-over-TCP plus TUN
-                // overhead can otherwise make page loads stall while large TLS
-                // packets are retried.
-                "mtu": 1280,
-                "auto_route": true,
-                "strict_route": true,
-                "stack": "system",
-                // Cap UDP NAT table for a single desktop (upstream default is 16,384).
-                "udp_nat_max": 256
-            },
+            tun_inbound(tun),
             {
                 // Local SOCKS inbound: the watchdog, the readiness probe and
                 // `probe_vpn_transport()` poll it as the "tunnel is up" signal.
@@ -1243,6 +1288,39 @@ fn build_singbox_config(
     })
 }
 
+/// The TUN inbound of the engine's config.
+///
+/// On the desktop the engine itself owns the device, so the inbound names it, picks its
+/// address and installs the routes. On Android `VpnService.Builder` already created the
+/// device and owns everything about it (`android_tun::tun_inbound`), and the core is
+/// handed the pre-opened descriptor instead of an interface name.
+#[cfg(not(target_os = "android"))]
+fn tun_inbound(tun: &str) -> serde_json::Value {
+    json!({
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": TUN_NAME,
+        "address": [tun],
+        // Keep the TUN MTU conservative: Reality-over-TCP plus TUN
+        // overhead can otherwise make page loads stall while large TLS
+        // packets are retried.
+        "mtu": 1280,
+        "auto_route": true,
+        "strict_route": true,
+        "stack": "system",
+        // Cap UDP NAT table for a single desktop (upstream default is 16,384).
+        "udp_nat_max": 256
+    })
+}
+
+/// Android: the device already exists and carries the address `UniDtkVpnService.kt` gave
+/// it, so the `/30` the desktop scan picks has nothing to do here.
+#[cfg(target_os = "android")]
+fn tun_inbound(_tun: &str) -> serde_json::Value {
+    android_tun::tun_inbound()
+}
+
+
 // ─── Process management (via elevated helper scheduled tasks) ───
 
 // Bumped by `disconnect`/`shutdown` so an in-flight `bring_up` (which runs
@@ -1256,6 +1334,7 @@ static CONNECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 // Distinguishes one fired stop from the next, so `wait_until_stopped` can't
 // mistake an earlier run's done-marker for the one it is waiting on. Paired
 // with the pid, which keeps it unique across app restarts too.
+#[cfg(not(target_os = "android"))]
 static STOP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Set by a manual disconnect() so an in-flight auto_connect_on_startup retry
@@ -1365,7 +1444,7 @@ fn task_start(task_name: &str) -> Result<(), String> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn task_start(_task_name: &str) -> Result<(), String> {
     Err("scheduled tasks are only supported on Windows".into())
 }
@@ -1379,10 +1458,11 @@ fn task_stop(task_name: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn task_stop(_task_name: &str) {}
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 struct AdapterSnapshot {
     friendly_name: String,
     description: String,
@@ -1393,6 +1473,7 @@ struct AdapterSnapshot {
     is_loopback: bool,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct DefaultRouteCandidate {
     if_index: u32,
@@ -1475,19 +1556,43 @@ fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
     Err("GetAdaptersAddresses exceeded retry limit".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
     Ok(Vec::new())
 }
 
+/// Android hides the interface table from an app: the only device this module owns is the
+/// one `VpnService.Builder` established, and its state is the platform bridge's. Reporting
+/// it as an adapter keeps every shared readiness check (`interface_is_connected`,
+/// `interface_has_address`, the shutdown "nothing is up" gate) on one code path.
+#[cfg(target_os = "android")]
+fn query_adapters() -> Result<Vec<AdapterSnapshot>, String> {
+    if !android_tun::is_running() {
+        return Ok(Vec::new());
+    }
+    let address = android_tun::TUN_ADDRESS.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+    Ok(vec![AdapterSnapshot {
+        friendly_name: TUN_NAME.to_string(),
+        description: android_tun::CORE_LIB_FILE.to_string(),
+        oper_up: true,
+        ipv4_addrs: vec![address],
+        if_type: android_tun::TUN_IF_TYPE,
+        ..AdapterSnapshot::default()
+    }])
+}
+
 // IANA interface types excluded from physical WAN readiness gating:
 // `IF_TYPE_PROP_VIRTUAL` (53, Wintun/Tailscale/Happ) and `IF_TYPE_TUNNEL` (131).
+#[cfg(not(target_os = "android"))]
 const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+#[cfg(not(target_os = "android"))]
 const IF_TYPE_TUNNEL: u32 = 131;
 // Overlay adapters such as ZeroTier publish a dummy `0.0.0.0/0` route with
 // metric >= 9000 (e.g. 9999) even before a physical uplink exists.
+#[cfg(not(target_os = "android"))]
 const DUMMY_ROUTE_METRIC_THRESHOLD: u32 = 9000;
 
+#[cfg(not(target_os = "android"))]
 fn is_virtual_or_tunnel_adapter(adapter: &AdapterSnapshot) -> bool {
     if adapter.is_loopback
         || adapter.if_type == IF_TYPE_PROP_VIRTUAL
@@ -1509,6 +1614,7 @@ fn is_virtual_or_tunnel_adapter(adapter: &AdapterSnapshot) -> bool {
         || desc.contains("wireguard")
 }
 
+#[cfg(not(target_os = "android"))]
 fn has_usable_ipv4_default_route(
     adapters: &[AdapterSnapshot],
     routes: &[DefaultRouteCandidate],
@@ -1576,6 +1682,7 @@ fn adapter_matches_connected(adapters: &[AdapterSnapshot], name: &str) -> bool {
         .any(|a| a.oper_up && a.friendly_name.to_ascii_lowercase().contains(&target))
 }
 
+#[cfg(not(target_os = "android"))]
 fn adapter_matches_address(adapters: &[AdapterSnapshot], name: &str, address: &str) -> bool {
     let Ok(want) = address.trim().parse::<std::net::Ipv4Addr>() else {
         return false;
@@ -1597,6 +1704,7 @@ fn interface_is_connected(name: &str) -> Result<bool, String> {
 // modes — this app's own VPN then saw "Happ not active" and raced sing-box
 // against Happ's already-live TUN for the WFP capture. Same substring
 // approach as server.ps1's Get-PreferredPublicGatewayRoute.
+#[cfg(not(target_os = "android"))]
 fn active_happ_tun_present() -> Result<bool, String> {
     interface_is_connected("happ")
 }
@@ -1604,6 +1712,7 @@ fn active_happ_tun_present() -> Result<bool, String> {
 /// Whether the adapter `name` actually carries `address` (the literal chosen for
 /// this connect). A stale adapter from a dead core still reports "connected",
 /// and a TUN sing-box failed to address would otherwise read as ready.
+#[cfg(not(target_os = "android"))]
 fn interface_has_address(name: &str, address: &str) -> bool {
     let Ok(adapters) = query_adapters() else {
         return false;
@@ -1611,12 +1720,14 @@ fn interface_has_address(name: &str, address: &str) -> bool {
     adapter_matches_address(&adapters, name, address)
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Debug, Default)]
 struct PidFileSnapshot {
     content: Option<String>,
     modified: Option<std::time::SystemTime>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn snapshot_pid_file(path: &std::path::Path) -> PidFileSnapshot {
     let content = std::fs::read_to_string(path)
         .ok()
@@ -1626,6 +1737,7 @@ fn snapshot_pid_file(path: &std::path::Path) -> PidFileSnapshot {
     PidFileSnapshot { content, modified }
 }
 
+#[cfg(not(target_os = "android"))]
 fn read_fresh_pid(path: &std::path::Path, prev: &PidFileSnapshot) -> Option<u32> {
     let text = std::fs::read_to_string(path).ok()?;
     let trimmed = text.trim();
@@ -1638,6 +1750,7 @@ fn read_fresh_pid(path: &std::path::Path, prev: &PidFileSnapshot) -> Option<u32>
     changed.then_some(pid)
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessState {
     Running,
@@ -1674,15 +1787,23 @@ fn process_state(pid: u32) -> ProcessState {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn process_state(_pid: u32) -> ProcessState {
     ProcessState::Unknown
 }
 
 /// True if any running VPN core (including a lingering legacy pre-upgrade core) is present.
 /// Used on `bring_up` to skip the ~5-6 s elevated stop task on a clean cold boot.
+#[cfg(not(target_os = "android"))]
 fn any_vpn_core_running() -> bool {
     vpn_core_running(true)
+}
+
+/// Android: the engine is a library of this process, so "a core is running" is the
+/// platform's own answer (`unidtk_vpn_is_running` of the loaded library).
+#[cfg(target_os = "android")]
+fn any_vpn_core_running() -> bool {
+    android_tun::engine_reports_running()
 }
 
 #[cfg(windows)]
@@ -1719,18 +1840,19 @@ fn vpn_core_running(include_legacy: bool) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn vpn_core_running(_include_legacy: bool) -> bool {
     false
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_diagnostic_command(label: &str, program: &str, args: &[&str]) {
     match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_console()
         .output()
     {
         Ok(output) => {
@@ -1748,6 +1870,7 @@ fn run_diagnostic_command(label: &str, program: &str, args: &[&str]) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn log_network_snapshot(label: &str) {
     unidtk_api::log(format!("vpn: network snapshot [{label}] start"));
     run_diagnostic_command(
@@ -1766,6 +1889,17 @@ fn log_network_snapshot(label: &str) {
         &["/C", &format!("netstat -ano | findstr :{SOCKS_PORT}")],
     );
     unidtk_api::log(format!("vpn: network snapshot [{label}] end"));
+}
+
+/// Android has no shell to ask: the snapshot is the two facts a failed connect is
+/// diagnosed by.
+#[cfg(target_os = "android")]
+fn log_network_snapshot(label: &str) {
+    unidtk_api::log(format!(
+        "vpn: network snapshot [{label}] engine_running={} socks_open={}",
+        android_tun::engine_reports_running(),
+        port_is_open(SOCKS_PORT)
+    ));
 }
 
 static SNAPSHOT_IN_PROGRESS: std::sync::atomic::AtomicBool =
@@ -2094,6 +2228,7 @@ fn log_public_ip(label: &str) {
 /// its schema between major versions (e.g. the legacy DNS server form was
 /// removed in 1.14), and a rejected config otherwise surfaces only as an
 /// opaque "TUN never came up". Cheap: one short-lived `sing-box check`.
+#[cfg(not(target_os = "android"))]
 fn validate_singbox_config(path: &std::path::Path) -> Result<(), String> {
     let output = Command::new(singbox_exe())
         .args(["check", "-c"])
@@ -2101,7 +2236,7 @@ fn validate_singbox_config(path: &std::path::Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_console()
         .output()
         .map_err(|e| format!("sing-box check failed to start: {e}"))?;
     if output.status.success() {
@@ -2179,6 +2314,7 @@ fn port_is_open(port: u16) -> bool {
     .is_ok()
 }
 
+#[cfg(not(target_os = "android"))]
 fn ensure_binaries_present() -> Result<(), String> {
     let singbox = singbox_exe();
     if !singbox.exists() {
@@ -2196,6 +2332,20 @@ fn ensure_binaries_present() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Android has no executable to check: the engine is the bundled `libunidtk_vpn_core.so`
+/// next to the app, and loading it is the check.
+#[cfg(target_os = "android")]
+fn ensure_binaries_present() -> Result<(), String> {
+    if android_tun::core_available() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} not found in {} (bundled build missing?)",
+        android_tun::CORE_LIB_FILE,
+        unidtk_api::paths::install_dir().display()
+    ))
 }
 
 /// Outcome of a successful bring-up: the tunnel carried a request. A tunnel whose probe
@@ -2220,6 +2370,7 @@ struct BringUpResult {
 /// `None` means no done-marker will ever appear for this stop (the script
 /// wasn't fired, or its request file couldn't be written), so a waiter has
 /// nothing to wait on beyond the port/TUN going quiet.
+#[cfg(not(target_os = "android"))]
 fn perform_stop() -> Option<String> {
     let nonce = format!(
         "{}-{}",
@@ -2260,6 +2411,16 @@ fn perform_stop() -> Option<String> {
             None
         }
     }
+}
+
+/// Android: the service owns the device, so asking it to stop is the whole teardown:
+/// there is no elevated helper and no done-marker to wait for.
+#[cfg(target_os = "android")]
+fn perform_stop() -> Option<String> {
+    if let Err(error) = android_tun::stop_tunnel() {
+        unidtk_api::log(format!("vpn: the platform refused to stop the tunnel: {error}"));
+    }
+    None
 }
 
 /// Has the elevated stop script fired with this nonce finished its kill?
@@ -2310,12 +2471,17 @@ fn wait_until_stopped(timeout: Duration, stop_nonce: Option<&str>) -> bool {
 
 /// Maximum time `try_adopt_running_core` waits for an already-spawned pre-boot
 /// `sing-box` to finish initializing Wintun and SOCKS before falling back to a clean restart.
+#[cfg(not(target_os = "android"))]
 const ADOPT_READY_MAX: Duration = Duration::from_secs(8);
 /// Portion of `CONNECT_BUDGET` kept free for fallback stop + spawn + TUN + probe.
+#[cfg(not(target_os = "android"))]
 const ADOPT_FALLBACK_RESERVE: Duration = Duration::from_secs(45);
+#[cfg(not(target_os = "android"))]
 const ADOPT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+#[cfg(not(target_os = "android"))]
 const ADOPT_HAPP_RECHECK: Duration = Duration::from_secs(1);
 
+#[cfg(not(target_os = "android"))]
 fn adopt_wait_deadline(now: Instant, deadline: Instant) -> Option<Instant> {
     let reserve_cap = deadline.checked_sub(ADOPT_FALLBACK_RESERVE)?;
     if reserve_cap <= now {
@@ -2330,6 +2496,7 @@ fn adopt_wait_deadline(now: Instant, deadline: Instant) -> Option<Instant> {
 /// `probe_vpn_transport()` confirms end-to-end connectivity. Returns `None`
 /// (invalidating a stale manifest when needed) so the caller falls back cleanly
 /// to a stop + fresh start.
+#[cfg(not(target_os = "android"))]
 fn try_adopt_running_core(
     server: &VpnServer,
     epoch: u64,
@@ -2475,6 +2642,7 @@ fn try_adopt_running_core(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn matches_singbox_boot_plan(server: &VpnServer, cfg: &serde_json::Value) -> bool {
     if cfg.get("engine").is_some() {
         return false;
@@ -2505,6 +2673,7 @@ fn matches_singbox_boot_plan(server: &VpnServer, cfg: &serde_json::Value) -> boo
 /// Bring the tunnel up for `server`. Runs entirely WITHOUT holding the runtime
 /// mutex — the long port/TUN waits and HTTP probe (tens of seconds worst case)
 /// must not block `status()`/`select_server()` polling on the same lock.
+#[cfg(not(target_os = "android"))]
 fn bring_up(
     server: &VpnServer,
     epoch: u64,
@@ -2898,6 +3067,304 @@ fn bring_up(
     })
 }
 
+// --- Android: the tunnel the OS owns ---
+//
+// Everything above brings a desktop tunnel up: an elevated task spawns the engine, the
+// engine owns the adapter, and readiness is read off that adapter. Android inverts all of
+// it. Only a `VpnService` may create a TUN device, the OS asks the person first, and the
+// engine is a library in this process (`android_tun`). What stays identical is the shape:
+// a config is built from the same parsed server and the same split-routing rules, the
+// tunnel must carry a request before it is reported as connected, and the state is
+// published through the same `"vpn"` event.
+
+/// Why the platform last reported the tunnel down (an `android-vpn-state` event with
+/// `running: false`). A connect that is still waiting for the engine reads it and stops
+/// waiting instead of burning its whole budget.
+#[cfg(target_os = "android")]
+static ANDROID_REFUSAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The server a connect asked the platform for. The consent dialog can outlive the command
+/// that raised it, so the state subscriber commits this connect when the OS says the tunnel
+/// is up, after the command has already returned.
+#[cfg(target_os = "android")]
+static ANDROID_PENDING: Mutex<Option<String>> = Mutex::new(None);
+
+/// How often a waiting connect asks the platform whether the engine is up yet.
+#[cfg(target_os = "android")]
+const ANDROID_POLL: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "android")]
+fn clear_android_refusal() {
+    *ANDROID_REFUSAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Forget the connect the platform was asked for: after a deliberate disconnect or a
+/// refusal, a late "running" event must not resurrect a tunnel nobody wants.
+#[cfg(target_os = "android")]
+fn clear_android_pending() {
+    *ANDROID_PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(target_os = "android")]
+fn android_refusal() -> Option<String> {
+    ANDROID_REFUSAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+#[cfg(target_os = "android")]
+fn remember_android_refusal(reason: String) {
+    *ANDROID_REFUSAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
+}
+
+/// The user-facing meaning of a platform state reason (`UniDtkVpnService.publishState` and
+/// `UniDtkBridge.onVpnConsentResult`).
+#[cfg(target_os = "android")]
+fn android_state_message(reason: &str) -> String {
+    match reason {
+        "" => "the system did not grant VPN access".into(),
+        "consent-missing" => {
+            "the system did not grant VPN access: accept the VPN dialog to use the tunnel".into()
+        }
+        "revoked" => "the system revoked the VPN connection".into(),
+        "tun-failed" => "Android could not create the TUN device".into(),
+        "core-failed" => "the VPN engine did not start (see the module log)".into(),
+        other => format!("the VPN stopped ({other})"),
+    }
+}
+
+/// Brings the tunnel up through the platform. The long waits live off the UI thread: the
+/// UI door runs `vpn_connect` as a `long` command (`r[ipc.long-commands-off-thread]`).
+#[cfg(target_os = "android")]
+fn bring_up(
+    server: &VpnServer,
+    epoch: u64,
+    deadline: Instant,
+    _allow_adopt: bool,
+) -> Result<BringUpResult, String> {
+    ensure_binaries_present()?;
+    let superseded = || CONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch;
+    // A core this bring-up started is stopped again before it reports anything: the
+    // disconnect that superseded it may have run its own stop before the start.
+    let abandon = |message: &str| -> String {
+        unidtk_api::log(format!("vpn: {message}; stopping the tunnel this connect started"));
+        let _ = android_tun::stop_tunnel();
+        let _ = wait_until_stopped(Duration::from_secs(5), None);
+        message.to_string()
+    };
+    unidtk_api::log(format!(
+        "vpn: bring_up tag={} engine={} (Android VpnService)",
+        server.tag,
+        android_tun::CORE_LIB_FILE
+    ));
+
+    // Baseline egress reading, in parallel with the start: it is evidence for
+    // `ip_unverified`, never a gate.
+    let pre_ip_handle = std::thread::spawn(|| {
+        let result = fetch_public_ip_direct();
+        match &result {
+            Ok(ip) => unidtk_api::log(format!("vpn: public ip [pre-connect] = {ip}")),
+            Err(error) => {
+                unidtk_api::log(format!("vpn: public ip [pre-connect] lookup failed: {error}"))
+            }
+        }
+        result
+    });
+
+    // A tunnel from a previous session may still be up (the service outlives a dropped
+    // UI): stop it, or the new config would be handed to an engine that is already busy.
+    // The proxy hostname cannot be resolved through the tunnel it opens, and the
+    // teardown below can take seconds: look it up while that runs.
+    let dial_lookup = begin_dial_resolution(&server.host);
+
+    if android_tun::is_running() || android_tun::engine_reports_running() {
+        unidtk_api::log("vpn: a tunnel is already up; stopping it before this connect");
+        let _ = android_tun::stop_tunnel();
+        if !wait_until_stopped(Duration::from_secs(10), None) {
+            return Err("the previous tunnel did not shut down in time; try again".into());
+        }
+    }
+
+    let dial = finish_dial_resolution(dial_lookup)?;
+    let config = build_singbox_config(server, &dial, android_tun::TUN_ADDRESS_CIDR);
+    let body = serde_json::to_string(&config)
+        .map_err(|error| format!("serialize the VPN config failed: {error}"))?;
+    // Kept for diagnostics only: a wrong config surfaces as the engine's own error text.
+    if let Err(error) = std::fs::write(singbox_config_path(), &body) {
+        unidtk_api::log(format!("vpn: could not keep the config for diagnosis: {error}"));
+    }
+    if superseded() {
+        return Err("VPN was disconnected while connecting".into());
+    }
+
+    *ANDROID_PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(server.key.clone());
+    let log_path = singbox_log_path();
+    let log_offset = snapshot_log_offset(&log_path);
+    clear_android_refusal();
+    let consent_pending = match android_tun::start_tunnel(&body) {
+        Ok(android_tun::StartOutcome::Started) => false,
+        Ok(android_tun::StartOutcome::ConsentRequired) => {
+            unidtk_api::log("vpn: the system consent dialog is up; waiting for it to be answered");
+            true
+        }
+        Err(error) => {
+            let _ = abandon("the platform refused to start the tunnel");
+            return Err(error);
+        }
+    };
+
+    // The engine answers once its inbounds are up: the socks port opening is the proof
+    // that `unidtk_vpn_start` got past `box.Start()`.
+    let mut ready = false;
+    let mut refusal = None;
+    while Instant::now() < deadline {
+        if superseded() {
+            return Err(abandon("VPN was disconnected while connecting"));
+        }
+        if let Some(reason) = android_refusal() {
+            refusal = Some(reason);
+            break;
+        }
+        if android_tun::engine_reports_running() && port_is_open(SOCKS_PORT) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(ANDROID_POLL);
+    }
+
+    if let Some(reason) = refusal {
+        unidtk_api::log(format!("vpn: the platform refused the tunnel: {reason}"));
+        clear_android_pending();
+        return Err(reason);
+    }
+    if !ready {
+        let _ = log_singbox_delta("singbox", &log_path, log_offset, 40);
+        if consent_pending {
+            // The dialog is still up. The service starts this very config the moment it is
+            // answered and `android_tunnel_up` commits it then, so the service is left
+            // alone here: stopping it would kill the start this connect just asked for.
+            return Err("the system is still waiting for the VPN permission; accept the dialog \
+                        and the tunnel will connect by itself"
+                .into());
+        }
+        let _ = android_tun::stop_tunnel();
+        return Err("the VPN engine did not come up in time (see the module log)".to_string());
+    }
+    unidtk_api::log("vpn: the Android engine opened its socks port; probing the tunnel");
+
+    let now = Instant::now();
+    let probe_deadline = deadline.max(now + PROBE_MIN_WINDOW).min(now + PROBE_BUDGET);
+    let latency_ms = match probe_vpn_transport(probe_deadline) {
+        Ok(latency_ms) => {
+            unidtk_api::log(format!("vpn: proxy probe OK latency={latency_ms}ms"));
+            latency_ms
+        }
+        Err(error) => {
+            unidtk_api::log(format!("vpn: proxy probe failed: {error}"));
+            let _ = log_singbox_delta("singbox", &log_path, log_offset, 20);
+            return Err(abandon(&format!("the server carries no traffic: {error}")));
+        }
+    };
+    if superseded() {
+        return Err(abandon("VPN was disconnected while connecting"));
+    }
+    spawn_network_snapshot("connected");
+    unidtk_api::log("vpn: bring_up connected OK");
+    Ok(BringUpResult {
+        latency_ms: Some(latency_ms),
+        pre_ip_handle: Some(pre_ip_handle),
+        adopted: false,
+    })
+}
+
+/// The OS says the tunnel is up. During a live connect the reserved one owns the commit;
+/// after the consent dialog outlived that command, this is the commit.
+#[cfg(target_os = "android")]
+fn android_tunnel_up(runtime: &VpnRuntime) {
+    let inner_handle = Arc::clone(&runtime.inner);
+    clear_android_refusal();
+    let pending = ANDROID_PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut inner = runtime.inner.lock().unwrap();
+    if inner.connected || inner.connecting {
+        return;
+    }
+    let Some(key) = pending else { return };
+    let revision = inner.servers_revision;
+    inner.connected = true;
+    inner.connected_revision = revision;
+    inner.selected_tag = Some(key.clone());
+    inner.proxy_error = None;
+    inner.ip_unverified = false;
+    inner.last_error = None;
+    CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    MANUAL_DISCONNECT.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(inner);
+    publish_vpn_state();
+    // Off the emit thread (the service's own main thread): one redb write and one
+    // measurement through the live tunnel.
+    std::thread::spawn(move || {
+        let latency = probe_proxy_get(SOCKS_PORT, SERVER_CHECK_BUDGET).ok();
+        if let Ok(settings_store) = store() {
+            if let Err(error) = settings_store.remember_connected(revision, key) {
+                unidtk_api::log(format!("vpn: could not remember connected server: {error}"));
+            }
+        }
+        if let Ok(mut inner) = inner_handle.lock() {
+            if inner.connected {
+                inner.proxy_latency_ms = latency;
+            }
+        }
+    });
+}
+
+/// The OS says the tunnel is down: refused, revoked, or torn down underneath us.
+#[cfg(target_os = "android")]
+fn android_tunnel_down(runtime: &VpnRuntime, reason: &str) {
+    // Our own teardown is not a refusal: `disconnect()` has already cleared the state.
+    if reason != "stop-request" {
+        remember_android_refusal(android_state_message(reason));
+    }
+    let mut inner = runtime.inner.lock().unwrap();
+    let was_live = inner.connected || inner.connecting;
+    inner.connected = false;
+    inner.connecting = false;
+    inner.proxy_latency_ms = None;
+    inner.proxy_error = None;
+    inner.ip_unverified = false;
+    if was_live && reason != "stop-request" {
+        inner.last_error = Some(android_state_message(reason));
+    }
+    drop(inner);
+    CONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    if was_live {
+        unidtk_api::log(format!("vpn: the platform reports the tunnel down ({reason})"));
+        publish_vpn_state();
+    }
+}
+
+/// Subscribes to the platform's tunnel state once, from `VpnModule::init`, so consent
+/// granted late, a refusal and an OS revoke all reach the UI without polling.
+#[cfg(target_os = "android")]
+fn subscribe_android_state(runtime: VpnRuntime) {
+    unidtk_api::subscribe("android-vpn-state", move |payload| {
+        let running = payload
+            .get("running")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let reason = payload.get("reason").and_then(|value| value.as_str()).unwrap_or("");
+        if running {
+            android_tunnel_up(&runtime);
+        } else {
+            android_tunnel_down(&runtime, reason);
+        }
+    });
+}
+
+
 // ─── Per-server ping (parallel, unelevated) ───
 //
 // Testing a server does NOT need the TUN (and therefore no admin): a plain
@@ -2917,16 +3384,19 @@ pub struct VpnPingResult {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn ping_dir() -> std::path::PathBuf {
     let dir = data_dir().join("ping");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
+#[cfg(not(target_os = "android"))]
 fn port_is_available(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
+#[cfg(not(target_os = "android"))]
 fn find_free_port_range(count: usize) -> u16 {
     for base in (24000..50000).step_by(count + 10) {
         let mut all_free = true;
@@ -2946,6 +3416,7 @@ fn find_free_port_range(count: usize) -> u16 {
 /// One throwaway sing-box with N SOCKS inbounds, each routed to its own server
 /// outbound via `route.rules` — so every server is dialed through its own
 /// inbound and probed in parallel.
+#[cfg(not(target_os = "android"))]
 fn build_multi_ping_config(
     servers: &[VpnServer],
     start_port: u16,
@@ -3076,6 +3547,7 @@ static PING_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Puts a child the kernel itself starts (the server check's sing-box) into a job that
 /// closes with the kernel: its `Drop` guard does not run when the process is killed or
 /// exits, and an orphaned core kept its ports and ~70 MB until the next stop's sweep.
+#[cfg(not(target_os = "android"))]
 #[cfg(windows)]
 fn dies_with_kernel(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
@@ -3106,6 +3578,7 @@ fn dies_with_kernel(child: &std::process::Child) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn ping_all(
     runtime: &VpnRuntime,
     subscription_revision: Option<u64>,
@@ -3159,7 +3632,7 @@ pub fn ping_all(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_console()
         .spawn()
     {
         Ok(child) => {
@@ -3298,6 +3771,151 @@ pub fn ping_all(
         }
     }
     settings_store.with_current_subscription(revision, || Ok(out))
+}
+
+
+/// A bounded TCP handshake to a server's own endpoint.
+///
+/// On Android a second engine cannot be started to measure one server (the platform grants
+/// exactly one device, and starting another would tear the live tunnel down), so the honest
+/// measurement available for the other rows is reaching the endpoint. It says the server is
+/// alive and how far away it is, not that it carries traffic; the connected server is probed
+/// through the live SOCKS port instead, which does measure the tunnel.
+#[cfg(target_os = "android")]
+fn tcp_handshake(dial: &str, port: u16) -> Result<u32, String> {
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+    let address: IpAddr = dial
+        .parse()
+        .map_err(|_| format!("'{dial}' is not an address"))?;
+    let started = Instant::now();
+    TcpStream::connect_timeout(&SocketAddr::new(address, port), SERVER_CHECK_BUDGET)
+        .map(|_| started.elapsed().as_millis().min(u32::MAX as u128) as u32)
+        .map_err(|error| format!("endpoint unreachable: {error}"))
+}
+
+/// The server check on Android. It takes the same guard, the same subscriptions and the
+/// same rows as the desktop one; what differs is only how a row is measured.
+#[cfg(target_os = "android")]
+pub fn ping_all(
+    runtime: &VpnRuntime,
+    subscription_revision: Option<u64>,
+) -> Result<Vec<VpnPingResult>, String> {
+    if PING_IN_PROGRESS
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("ping_all is already in progress".into());
+    }
+    struct PingGuard;
+    impl Drop for PingGuard {
+        fn drop(&mut self) {
+            PING_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = PingGuard;
+
+    let settings_store = store()?;
+    let snapshot = settings_store.snapshot(subscription_revision)?;
+    ensure_servers(runtime, settings_store, &snapshot)?;
+    let (servers, no_servers) = {
+        let inner = runtime.inner.lock().unwrap();
+        (inner.servers.clone(), inner.no_servers())
+    };
+    if servers.is_empty() {
+        return Err(no_servers);
+    }
+    // The live tunnel is the only one this platform grants: the server under it is measured
+    // through its SOCKS port, every other row by its endpoint.
+    let through_tunnel = {
+        let inner = runtime.inner.lock().unwrap();
+        inner
+            .connected
+            .then(|| inner.selected_tag.clone())
+            .flatten()
+            .filter(|_| port_is_open(SOCKS_PORT))
+    };
+    unidtk_api::log(format!(
+        "vpn: ping_all start (Android), {} servers, tunnel_up={}",
+        servers.len(),
+        through_tunnel.is_some()
+    ));
+
+    let dials = resolve_dials(&servers);
+    let results: Mutex<Vec<Option<VpnPingResult>>> = Mutex::new(vec![None; servers.len()]);
+
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let concurrency = servers.len().clamp(1, 32);
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= servers.len() {
+                        break;
+                    }
+                    let server = &servers[index];
+                    let measured = match dials.get(&server.host) {
+                        Some(Err(reason)) => Err(reason.clone()),
+                        Some(Ok(_)) if through_tunnel.as_deref() == Some(server.key.as_str()) => {
+                            probe_proxy_get(SOCKS_PORT, SERVER_CHECK_BUDGET)
+                        }
+                        Some(Ok(dial)) => tcp_handshake(dial, server.port),
+                        None => Err("the server has no address".into()),
+                    };
+                    let result = match measured {
+                        Ok(latency_ms) => VpnPingResult {
+                            key: server.key.clone(),
+                            tag: server.tag.clone(),
+                            latency_ms: Some(latency_ms),
+                            ok: true,
+                            error: None,
+                        },
+                        Err(error) => VpnPingResult {
+                            key: server.key.clone(),
+                            tag: server.tag.clone(),
+                            latency_ms: None,
+                            ok: false,
+                            error: Some(error),
+                        },
+                    };
+                    unidtk_api::log(format!(
+                        "vpn: ping {} -> ok={} latency={:?}",
+                        server.tag, result.ok, result.latency_ms
+                    ));
+                    results.lock().unwrap()[index] = Some(result);
+                });
+            }
+        });
+    }
+
+    let out: Vec<VpnPingResult> = results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            row.unwrap_or_else(|| VpnPingResult {
+                key: servers[index].key.clone(),
+                tag: servers[index].tag.clone(),
+                latency_ms: None,
+                ok: false,
+                error: Some("probe aborted".into()),
+            })
+        })
+        .collect();
+    let ok_count = out.iter().filter(|row| row.ok).count();
+    unidtk_api::log(format!(
+        "vpn: ping_all done: {ok_count} ok, {} failed out of {}",
+        out.len() - ok_count,
+        out.len()
+    ));
+    settings_store.with_current_subscription(snapshot.revision, || Ok(out))
 }
 
 // ─── Public API used by Tauri commands ───
@@ -3891,6 +4509,10 @@ pub fn disconnect(runtime: &VpnRuntime) {
     CONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
     // Bring the managed Telegram VLESS tunnel back the moment VPN is down.
     publish_vpn_state();
+    // Nothing of this connect may outlive it: the platform must not commit a tunnel the
+    // user just dropped.
+    #[cfg(target_os = "android")]
+    clear_android_pending();
     // A connect still bringing its core up sees the new epoch and stops; this stop
     // runs after it, so the core it may have started cannot outlive the switch.
     let _lifecycle = lifecycle();
@@ -3967,6 +4589,8 @@ pub fn shutdown_and_wait(runtime: &VpnRuntime, budget: Duration) -> bool {
         inner.ip_unverified = false;
         CONNECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+    #[cfg(target_os = "android")]
+    clear_android_pending();
     CONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
     publish_vpn_state();
 
@@ -4182,6 +4806,7 @@ impl VpnModule {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
     unidtk_api::manifest::ModuleDependency {
         id: "vpn:sing-box",
@@ -4221,6 +4846,22 @@ pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
     },
 ];
 
+/// Android: the engine is one bundled shared library, and the OS owns the tunnel, so there
+/// is no executable, no elevated helper and no scheduler task to declare.
+#[cfg(target_os = "android")]
+pub static VPN_DEPENDENCIES: &[unidtk_api::manifest::ModuleDependency] = &[
+    unidtk_api::manifest::ModuleDependency {
+        id: "vpn:core",
+        description: "Bundled sing-box TUN/SOCKS core shared library",
+        severity: unidtk_api::manifest::DependencySeverity::Mandatory,
+        kind: unidtk_api::manifest::DependencyKind::DynamicLibrary {
+            file_name: android_tun::CORE_LIB_FILE,
+            companions: &[],
+            min_bytes: 1_000_000,
+        },
+    },
+];
+
 pub fn create_module() -> Box<dyn unidtk_api::Module> {
     Box::new(VpnModule::new())
 }
@@ -4235,6 +4876,10 @@ impl unidtk_api::Module for VpnModule {
     }
 
     fn init(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
+        // The service calls back into this module for every start and stop it performs:
+        // the hooks must exist before any tunnel can be asked for (`android_tun`).
+        #[cfg(target_os = "android")]
+        android_tun::register_hooks();
         if ctx.is_diagnostic() {
             self.diagnostic
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -4267,6 +4912,11 @@ impl unidtk_api::Module for VpnModule {
             .unwrap_or_default();
         sync_vpn_boot_manifest_at(&vpn_boot_path(), auto_connect_on(), &boot_server_key, None);
         publish_vpn_state();
+        // A consent dialog answered after the connect command returned, a refusal and an
+        // OS revoke all arrive as `android-vpn-state`: the panel follows them instead of
+        // polling the service.
+        #[cfg(target_os = "android")]
+        subscribe_android_state(self.runtime.clone());
         auto_connect_on_startup(self.runtime.clone());
         Ok(())
     }

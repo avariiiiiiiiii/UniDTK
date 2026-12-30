@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
     sync::{watch, Semaphore},
 };
@@ -348,7 +348,7 @@ impl SyncManager {
         let result = self.run_yt_dlp(&task).await;
         match &result {
             Ok(Some(run)) => {
-                let (status, message, mark_synced) = run_outcome(run);
+                let (status, _message, mark_synced) = run_outcome(run);
                 unidtk_api::log(format!(
                     "mp3-player: sync task {} ({}): {status}, synced={mark_synced}, downloaded={}, warning={:?}",
                     task.playlist_id, task.label, run.downloaded, run.warning

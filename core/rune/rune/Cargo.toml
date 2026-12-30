@@ -178,6 +178,9 @@ rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-window = { workspace = true, features = ["windows"] }
 rune-win32 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
 

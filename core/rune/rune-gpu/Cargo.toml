@@ -35,6 +35,12 @@ rune-core = { workspace = true }
 rune-win-com = { workspace = true }
 rune-win32 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rune-vk-ffi = { workspace = true }
+
 [lints]
 workspace = true
 

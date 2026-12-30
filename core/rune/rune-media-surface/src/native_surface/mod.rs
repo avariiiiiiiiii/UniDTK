@@ -29,6 +29,12 @@ pub(crate) fn register_builtin_libraries() {
     spv::register_builtin_library();
     crate::dxbc_archive::register_builtin_library();
 }
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod dmabuf_barrier;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod vk_sync_fd;
 #[cfg(target_os = "windows")]
 pub mod windows;
 

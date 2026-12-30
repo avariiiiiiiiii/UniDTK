@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FileInfo {
     pub name: String,
@@ -102,8 +105,8 @@ pub fn is_valid_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn open_with_default(path: &str) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -128,6 +131,39 @@ pub fn open_with_default(path: &str) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Android: hand the file to the system via an `ACTION_VIEW` intent through the
+/// platform bridge (`content://` URI granted by the kernel's FileProvider).
+#[cfg(not(windows))]
+pub fn open_with_default(path: &str) -> Result<(), String> {
+    match unidtk_api::android_bridge::platform() {
+        Some(platform) => {
+            if platform.open_file_external(path) {
+                Ok(())
+            } else {
+                Err(format!("no Android activity can open: {path}"))
+            }
+        }
+        None => Err("android platform bridge is not installed".to_string()),
+    }
+}
+
+/// Whether the app holds MANAGE_EXTERNAL_STORAGE (Android 11+ all-files access).
+#[cfg(not(windows))]
+pub fn has_all_files_access() -> bool {
+    unidtk_api::android_bridge::platform()
+        .map(|p| p.has_all_files_access())
+        .unwrap_or(false)
+}
+
+/// Ask the user to grant all-files access via the system settings page.
+/// Returns true when the bridge could open the settings activity.
+#[cfg(not(windows))]
+pub fn request_all_files_access() -> bool {
+    unidtk_api::android_bridge::platform()
+        .map(|p| p.request_all_files_access())
+        .unwrap_or(false)
 }
 
 pub fn create_directory(path: &str) -> Result<(), String> {
@@ -360,15 +396,24 @@ fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// A drive root (`C:\`, `C:`) or an empty path: never a target for delete.
+#[cfg(windows)]
 fn is_filesystem_root(path: &str) -> bool {
     let trimmed = path.trim().trim_end_matches(['\\', '/']);
     let bytes = trimmed.as_bytes();
     trimmed.is_empty() || (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
+/// Android: the shared storage root and `/` itself are never delete targets.
+#[cfg(not(windows))]
+fn is_filesystem_root(path: &str) -> bool {
+    let trimmed = path.trim().trim_end_matches('/');
+    trimmed.is_empty() || trimmed == "/" || trimmed == "/storage/emulated/0" || trimmed == "/sdcard"
+}
+
 /// Why `path` cannot go to the Recycle Bin, if it cannot. The shell deletes an item
 /// for good, without a word, when its drive has no bin (network shares, removable
 /// drives), and this command's name promises the opposite.
+#[cfg(windows)]
 fn recycle_bin_missing(path: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -390,6 +435,7 @@ fn recycle_bin_missing(path: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 pub fn delete_to_recycle_bin(path: &str) -> Result<(), String> {
     if is_filesystem_root(path) {
         return Err(format!("refusing to delete a drive root: {path:?}"));
@@ -397,7 +443,6 @@ pub fn delete_to_recycle_bin(path: &str) -> Result<(), String> {
     if let Some(reason) = recycle_bin_missing(path) {
         return Err(reason);
     }
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::{
@@ -426,6 +471,23 @@ pub fn delete_to_recycle_bin(path: &str) -> Result<(), String> {
         Err(format!("SHFileOperation failed ({code})"))
     } else {
         Ok(())
+    }
+}
+
+/// Android has no Recycle Bin: delete permanently via `remove_file`/`remove_dir_all`.
+#[cfg(not(windows))]
+pub fn delete_to_recycle_bin(path: &str) -> Result<(), String> {
+    if is_filesystem_root(path) {
+        return Err(format!("refusing to delete a storage root: {path:?}"));
+    }
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(format!("path does not exist: {path}"));
+    }
+    if p.is_dir() {
+        std::fs::remove_dir_all(p).map_err(|e| format!("delete dir: {e}"))
+    } else {
+        std::fs::remove_file(p).map_err(|e| format!("delete file: {e}"))
     }
 }
 
@@ -486,6 +548,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "payload");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_folder_is_not_merged_into_an_existing_one_and_a_failed_copy_leaves_nothing() {
         let root = Scratch::new("copy-merge");
@@ -510,6 +573,7 @@ mod tests {
         assert!(!dst2.exists(), "a failed copy must leave no partial tree");
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_recycle_bin_command_refuses_places_that_have_none() {
         let unc = r"\\no-such-host\share\file.txt";
@@ -520,6 +584,7 @@ mod tests {
         assert!(error.contains("Recycle Bin"), "{error}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn drive_roots_are_never_deleted() {
         for root in ["C:\\", "C:", "d:/", "", "  "] {
@@ -527,6 +592,18 @@ mod tests {
             assert!(delete_to_recycle_bin(root).is_err(), "{root:?} must be refused");
         }
         for ordinary in ["C:\\Users", "D:\\a\\b.txt", "C:\\Windows\\"] {
+            assert!(!is_filesystem_root(ordinary), "{ordinary:?} is not a root");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn storage_roots_are_never_deleted() {
+        for root in ["/", "/storage/emulated/0", "/sdcard", "", "  "] {
+            assert!(is_filesystem_root(root), "{root:?} is a root");
+            assert!(delete_to_recycle_bin(root).is_err(), "{root:?} must be refused");
+        }
+        for ordinary in ["/storage/emulated/0/Download", "/sdcard/Music/a.mp3"] {
             assert!(!is_filesystem_root(ordinary), "{ordinary:?} is not a root");
         }
     }
@@ -571,6 +648,7 @@ mod tests {
         assert!(from.exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn rename_allows_a_case_only_change_on_the_same_file() {
         let root = Scratch::new("rename-case");
@@ -652,6 +730,7 @@ mod tests {
         std::fs::remove_dir(&junction).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn rename_rejects_parent_traversal_and_invalid_names() {
         let root = Scratch::new("rename-guard");

@@ -6,6 +6,10 @@
 
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
+#[path = "spv_table.rs"]
+mod table;
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) static LIBRARY: &rune_gpu::AlignedSpv<[u8]> =
     &rune_gpu::AlignedSpv(*include_bytes!("../../shaders/vulkan/grade_vulkan.spv"));
 

@@ -199,6 +199,7 @@ impl RingBuffer {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn push_silent(&mut self, count: usize) {
         for _ in 0..count {
             if self.samples.len() == self.capacity {
@@ -437,19 +438,70 @@ fn run_capture_loop(
 
 #[cfg(not(target_os = "windows"))]
 fn run_capture_loop(
-    _ring: Arc<Mutex<RingBuffer>>,
-    _sample_rate: Arc<AtomicU32>,
+    ring: Arc<Mutex<RingBuffer>>,
+    sample_rate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     gate: Arc<InterestGate>,
 ) -> Result<(), String> {
+    // Android: no WASAPI loopback. Instead, the playback engine pushes its
+    // decoded PCM samples into ANDROID_SPECTRUM_TAP (see push_spectrum_samples);
+    // this loop drains that tap into the FFT ring so the visualizer animates
+    // to the music actually playing.
     while !stop.load(Ordering::Relaxed) {
         if !gate.wait_until_active(&stop) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(250));
+        // Drain the engine's spectrum tap into the FFT ring.
+        {
+            let mut tap = ANDROID_SPECTRUM_TAP.lock().unwrap_or_else(|e| e.into_inner());
+            if !tap.samples.is_empty() {
+                if let Ok(mut ring_guard) = ring.lock() {
+                    for &s in tap.samples.iter() {
+                        if ring_guard.samples.len() == ring_guard.capacity {
+                            ring_guard.samples.pop_front();
+                        }
+                        ring_guard.samples.push_back(s);
+                    }
+                }
+                sample_rate.store(tap.sample_rate.max(1), Ordering::Relaxed);
+                tap.samples.clear();
+            }
+        }
+        thread::sleep(TICK);
     }
     Ok(())
 }
+
+/// Android spectrum tap: the playback engine pushes decoded mono `f32` samples
+/// here; the capture loop drains them into the FFT ring. Only used on
+/// non-Windows targets where WASAPI loopback does not exist.
+#[cfg(not(target_os = "windows"))]
+pub struct SpectrumTap {
+    samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+#[cfg(not(target_os = "windows"))]
+static ANDROID_SPECTRUM_TAP: Mutex<SpectrumTap> = Mutex::new(SpectrumTap {
+    samples: Vec::new(),
+    sample_rate: 48_000,
+});
+
+/// Push decoded mono samples into the Android spectrum tap. Called from the
+/// playback engine's decode loop on non-Windows targets. Bounded to ~8192
+/// samples so a stalled visualizer cannot grow memory without limit.
+#[cfg(not(target_os = "windows"))]
+pub fn push_spectrum_samples(samples: &[f32], sample_rate: u32) {
+    const MAX_TAP_SAMPLES: usize = 8192;
+    let mut tap = ANDROID_SPECTRUM_TAP.lock().unwrap_or_else(|e| e.into_inner());
+    tap.sample_rate = sample_rate;
+    let room = MAX_TAP_SAMPLES.saturating_sub(tap.samples.len());
+    let take = room.min(samples.len());
+    tap.samples.extend_from_slice(&samples[..take]);
+}
+
+#[cfg(target_os = "windows")]
+pub fn push_spectrum_samples(_samples: &[f32], _sample_rate: u32) {}
 
 #[cfg(target_os = "windows")]
 mod windows_loopback {

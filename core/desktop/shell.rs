@@ -33,6 +33,24 @@ pub(crate) const DESK_INSET: f32 = 28.0;
 /// Wheel units in one notch (`WHEEL_DELTA`), as `wheelNotches` counts them.
 const WHEEL_NOTCH: f32 = 120.0;
 
+/// Desk insets `[top, right, bottom, left]` from the window's safe-area insets: the system's own
+/// furniture keeps its room, so no card and no ambient run is drawn under the Android status bar
+/// or under the navigation bar and the App Drawer pill that sits in front of it.
+///
+/// Pure and platform-free so the mapping is checked on any host
+/// (`desk_insets_follow_the_safe_area`); only Android has insets to give.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn desk_insets_from_safe_area([top, right, bottom, left]: [f32; 4]) -> [f32; 4] {
+    // The gesture bar plus the dock pill (`AppDrawer::pill_rect`: 38 pt tall, 14 pt above the
+    // bar) need more room at the bottom than the bar alone reports.
+    [
+        DESK_INSET.max(top + 12.0),
+        DESK_INSET.max(right + 8.0),
+        DESK_INSET.max(bottom + 58.0),
+        DESK_INSET.max(left + 8.0),
+    ]
+}
+
 /// `wheelNotches`: the whole notches in `carry + delta`, and what is left over for the next turn.
 fn take_notches(carry: f32, delta: f32) -> (i32, f32) {
     let travel = carry + delta;
@@ -215,6 +233,11 @@ pub struct Host {
     pub(crate) backdrop: Pixels,
     pub(crate) backdrop_for: Option<(crate::wallpaper::Source, u32, (i32, i32), u32)>,
     backdrop_making: bool,
+    /// Android Launcher App Drawer & live display safe-area insets `[top, right, bottom, left]`.
+    #[cfg(target_os = "android")]
+    pub(crate) app_drawer: crate::app_drawer::AppDrawer,
+    #[cfg(target_os = "android")]
+    pub(crate) safe_insets: [f32; 4],
 }
 
 impl Host {
@@ -296,6 +319,10 @@ impl Host {
             backdrop: Pixels::new(),
             backdrop_for: None,
             backdrop_making: false,
+            #[cfg(target_os = "android")]
+            app_drawer: crate::app_drawer::AppDrawer::default(),
+            #[cfg(target_os = "android")]
+            safe_insets: [24.0, 0.0, 24.0, 0.0],
         };
         if probe_native_online {
             crate::desktop_host::refresh_online_async();
@@ -524,8 +551,33 @@ impl Host {
     }
 
     /// The widgets' canvas in the window (`#widgets`): what records are relative to.
+    ///
+    /// `[top, right, bottom, left]` from each window edge. A desktop window is ours alone, so the
+    /// desk is `DESK_INSET` from every side. An Android window is not: the system draws the status
+    /// bar over its top and the gesture bar with the App Drawer pill over its bottom, which Rune
+    /// reports as its `safe_area` insets (`r[desk.positions]`). A desk that ignores them puts the
+    /// first row of every widget — Micrographics' date run included — under the status bar, where
+    /// it is clipped, and the bottom row under the navigation bar. Records stay area-relative, so
+    /// a later inset change moves cards without resetting them (`r[desk.relayout-not-reset]`).
+    fn desk_insets(&self) -> [f32; 4] {
+        #[cfg(target_os = "android")]
+        {
+            desk_insets_from_safe_area(self.safe_insets)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            [DESK_INSET; 4]
+        }
+    }
+
     pub(crate) fn desk_area(&self) -> Placement {
-        Placement { x: DESK_INSET, y: DESK_INSET, w: (self.canvas.0 - 2.0 * DESK_INSET).max(0.0), h: (self.canvas.1 - 2.0 * DESK_INSET).max(0.0) }
+        let [top, right, bottom, left] = self.desk_insets();
+        Placement {
+            x: left,
+            y: top,
+            w: (self.canvas.0 - left - right).max(0.0),
+            h: (self.canvas.1 - top - bottom).max(0.0),
+        }
     }
 
     /// Adjusts a resting tile when its widget enforces canonical geometry (`Widget::normalize_size`),
@@ -1693,10 +1745,34 @@ impl Host {
                 morph.sync_frame(frame, tile);
             }
         }
+        let insets = self.safe_insets();
         if let Some(panel) = self.menu.panel_morph.as_mut() {
-            let (frame, opener) = crate::menu::panel_geometry(self.canvas);
+            let (frame, opener) = crate::menu::panel_geometry_with_insets(self.canvas, insets);
             panel.sync_frame(frame, opener);
         }
+        #[cfg(target_os = "android")]
+        self.app_drawer
+            .sync_geometry(self.canvas, self.safe_insets[0], self.safe_insets[2]);
+    }
+
+    /// Handles Android Home button press while already on the launcher: folds App Drawer,
+    /// side menu, arrange mode, and any open card back to the clean desk (`r[motion.lifo-stack]`).
+    #[cfg(target_os = "android")]
+    pub(crate) fn handle_android_home(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = self.app_drawer.close_all(tx);
+        if self.menu.open {
+            menu::close(self, tx);
+            changed = true;
+        }
+        if self.arrange.is_some() {
+            self.finish_arrange(false, tx);
+            changed = true;
+        }
+        if self.open.is_some() {
+            self.close_card(tx);
+            changed = true;
+        }
+        changed
     }
 
     /// Syncs the attached desktop child HWND, logical canvas, DPI scale, and Rune swapchain
@@ -1985,6 +2061,17 @@ impl MenuHost for Host {
 
     fn canvas(&self) -> (f32, f32) {
         self.canvas
+    }
+
+    fn safe_insets(&self) -> [f32; 4] {
+        #[cfg(target_os = "android")]
+        {
+            self.safe_insets
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            [0.0; 4]
+        }
     }
 
     fn desk_size(&self) -> (f32, f32) {
@@ -2478,8 +2565,9 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     } else if arranging {
         // Inert at 40 % while arranging (`body.edit-mode .topbar-actions`).
         let lines = [([3.0, 12.0], [21.0, 12.0]), ([3.0, 6.0], [21.0, 6.0]), ([3.0, 18.0], [21.0, 18.0])];
+        let (_, opener_rect) = menu::panel_geometry_with_insets(state.canvas, state.safe_insets());
         root = root.child(
-            col().key("hit:menu-button-inert").absolute(state.canvas.0 - 54.0, 18.0).size(36.0, 36.0).radius(11.0).opacity(0.4)
+            col().key("hit:menu-button-inert").absolute(opener_rect.x, opener_rect.y).size(opener_rect.w, opener_rect.h).radius(11.0).opacity(0.4)
                 .fill(theme.bg_base.alpha(0.78)).border(1.0, theme.bg_elevated.alpha(0.08)).items_center().justify_center()
                 .on_press(|_: &mut Host| {})
                 .child(el().size(18.0, 18.0).shape(controls::glyph(&lines, theme.fg.alpha(0.45), 2.0))),
@@ -2489,6 +2577,14 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
         root = root.child(bar);
     }
     let canvas = state.canvas;
+    #[cfg(target_os = "android")]
+    if state.arrange.is_none() && state.open.is_none() && !state.menu.open {
+        root = root.child(
+            state
+                .app_drawer
+                .view_dock_pill(&theme, canvas, state.safe_insets[2]),
+        );
+    }
     if let Some(popover) = arrange_add_popover(state, &theme) {
         root = root.child(popover);
     }
@@ -2503,6 +2599,13 @@ pub(crate) fn view(state: &Host, cx: &mut rune::runtime::Cx<Host>) -> El {
     }
     if let Some(popup) = desk_cards::folder_menu(state, &theme, canvas) {
         root = root.child(popup);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backdrop_ref = (state.backdrop.size().0 > 0).then_some(&state.backdrop);
+        if let Some(drawer) = state.app_drawer.view_overlay(&theme, canvas, backdrop_ref) {
+            root = root.child(drawer);
+        }
     }
     if !picker_surfaces.is_empty() {
         if state.file_pick.is_some() {
@@ -2761,6 +2864,13 @@ pub(crate) fn on_key(state: &mut Host, event: &rune::KeyEvent, tx: &mut Tx) -> b
         }
         return false;
     }
+    #[cfg(target_os = "android")]
+    if state.app_drawer.is_open() {
+        let motion = state.motion;
+        if state.app_drawer.close(&motion, tx) {
+            return true;
+        }
+    }
     if state.folder_menu.is_some() {
         desk_cards::close_folder_menu(state, tx);
         return true;
@@ -2954,7 +3064,14 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     let local_before = state.local_morphs.len();
     state.local_morphs.retain(|m| m.morph.is_open() || !m.morph.pose(instant).done);
     let local_dropped = state.local_morphs.len() != local_before;
-    let running = menu_running || arrange_running || folder_running || local_running || state.morphs.iter().any(|m| !m.pose(instant).done);
+    #[cfg(target_os = "android")]
+    let drawer_changed = state.app_drawer.poll(instant, tx);
+    #[cfg(target_os = "android")]
+    let drawer_running = state.app_drawer.has_active_animation(instant);
+    #[cfg(not(target_os = "android"))]
+    let (drawer_changed, drawer_running) = (false, false);
+    changed |= drawer_changed;
+    let running = menu_running || arrange_running || folder_running || local_running || drawer_running || state.morphs.iter().any(|m| !m.pose(instant).done);
     let finished_overlays: Vec<String> = state.morphs.iter()
         .filter(|m| m.is_overlay() && !m.is_open() && m.pose(instant).done)
         .map(|m| m.id.clone()).collect();
@@ -3084,6 +3201,29 @@ mod tests {
     #[test]
     fn instance_ids_are_uuid_shaped() {
         assert_eq!(super::uuid_like().len(), 36);
+    }
+
+    #[test]
+    fn desk_insets_follow_the_safe_area() {
+        // OnePlus Pad 2 at 2.625: the status bar reports ~41 pt of top inset and the gesture bar
+        // ~46 pt at the bottom. The desk must start below the first and end above the second,
+        // leaving room for the App Drawer pill in that bottom band — Micrographics' first run used
+        // to be drawn under the status bar at `y = DESK_INSET`.
+        let [top, right, bottom, left] = super::desk_insets_from_safe_area([41.0, 0.0, 46.0, 0.0]);
+        assert_eq!((top, bottom), (53.0, 104.0));
+        assert_eq!((left, right), (super::DESK_INSET, super::DESK_INSET));
+        assert!(top > 41.0 && bottom > 46.0, "system chrome keeps its room");
+        // A tablet that reports no insets still keeps the desk above the App Drawer pill's band:
+        // the pill is ours and sits on every Android window, reported or not.
+        assert_eq!(
+            super::desk_insets_from_safe_area([0.0, 0.0, 0.0, 0.0]),
+            [super::DESK_INSET, super::DESK_INSET, 58.0, super::DESK_INSET]
+        );
+        // Negative or not-yet-reported insets never pull the desk outward.
+        assert_eq!(
+            super::desk_insets_from_safe_area([-40.0, -40.0, -40.0, -40.0]),
+            [super::DESK_INSET; 4]
+        );
     }
 
     #[test]

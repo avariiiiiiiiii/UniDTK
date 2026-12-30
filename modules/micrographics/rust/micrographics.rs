@@ -734,6 +734,14 @@ struct IpApiLocation {
     success: Option<bool>,
     #[serde(default)]
     error: Option<bool>,
+    /// Present in ipapi.co / ipwho.is answers; used only by the Android
+    /// IP-coordinate fallback, never by the Windows IP indicator.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[serde(default)]
+    longitude: Option<f64>,
 }
 
 // Provider refusal/rate limits survive network wake-ups; changing routes is
@@ -780,6 +788,17 @@ fn lookup_ip_location() -> Result<IpLocation, String> {
                 .map_err(|fallback| format!("{primary}; fallback: {fallback}"))
         }
     }
+}
+
+/// Where the current fix came from, as published in the snapshot metadata.
+#[cfg(windows)]
+fn location_source_label() -> &'static str {
+    "windows"
+}
+
+#[cfg(not(windows))]
+fn location_source_label() -> &'static str {
+    "android"
 }
 
 fn accepts_position_source(source: i32) -> bool {
@@ -851,12 +870,26 @@ pub fn request_location_access_on_ui(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 pub fn request_location_access_on_ui(
     _: Arc<AtomicBool>,
     _: impl FnOnce(&'static str) + Send + 'static,
 ) -> Result<(), String> {
     Err("Windows location permission is unavailable on this platform".into())
+}
+
+/// Android: the OS owns the runtime permission and the core bridge surfaces the
+/// result per call (`get_location_json` → `ok: false` when not granted), so
+/// there is no in-process consent window to host. The kernel's Android
+/// `weather_location::request` answers `granted` without calling this; the
+/// module grants itself the permission state in `init` and the per-call bridge
+/// result decides between the device fix and the IP fallback.
+#[cfg(target_os = "android")]
+pub fn request_location_access_on_ui(
+    _: Arc<AtomicBool>,
+    _: impl FnOnce(&'static str) + Send + 'static,
+) -> Result<(), String> {
+    Err("Android location permission is managed by the OS, not by a consent window".into())
 }
 
 #[cfg(windows)]
@@ -969,7 +1002,127 @@ fn device_location(
     Ok(location)
 }
 
-#[cfg(not(windows))]
+/// Android: one call into the core JNI bridge. A granted fix becomes the device
+/// fix; a missing permission (`ok: false`) falls back to public-IP coordinates
+/// so the weather widget still shows live weather on the tablet — the IP source
+/// is published honestly (`method: "ip"`) and is ignored while the VPN is
+/// active, mirroring the Windows rule.
+#[cfg(target_os = "android")]
+fn device_location(
+    stop: &AtomicBool,
+    access: &AtomicBool,
+    _revision: &AtomicU32,
+    _expected: u32,
+    vpn_active: &AtomicBool,
+) -> Result<Location, LocationError> {
+    if stop.load(Ordering::Acquire) || !access.load(Ordering::Acquire) {
+        return Err(LocationError::Unavailable("Android positioning cancelled".into()));
+    }
+    let platform = unidtk_api::android_bridge::platform().ok_or_else(|| {
+        LocationError::Unavailable("Android platform bridge is not installed".into())
+    })?;
+    let text = platform.get_location_json();
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        LocationError::Unavailable(format!("location bridge returned invalid JSON: {error}"))
+    })?;
+    if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        let latitude = parsed.get("lat").and_then(serde_json::Value::as_f64);
+        let longitude = parsed.get("lon").and_then(serde_json::Value::as_f64);
+        let location = Location {
+            latitude: latitude.unwrap_or(f64::NAN),
+            longitude: longitude.unwrap_or(f64::NAN),
+            name: String::new(),
+            method: Some("device".into()),
+            accuracy_m: None,
+            resolved_at: now_unix(),
+        };
+        if !location.is_plausible() {
+            return Err("Android bridge returned invalid coordinates".into());
+        }
+        unidtk_api::log("micrographics: Android device fix acquired (method=device)");
+        return Ok(location);
+    }
+    lookup_ip_coordinates(vpn_active)
+}
+
+/// Approximate coordinates from the public IP, using the same provider chain
+/// and cooldowns as the IP indicator, then the ordinary Open-Meteo pipeline
+/// serves the observation for them.
+#[cfg(target_os = "android")]
+fn lookup_ip_coordinates(vpn_active: &AtomicBool) -> Result<Location, LocationError> {
+    if vpn_active.load(Ordering::Acquire) {
+        return Err(LocationError::Unavailable(
+            "Android device location is unavailable and IP coordinates are ignored while VPN is active".into(),
+        ));
+    }
+    let mut primary_error: Option<String> = None;
+    for (url, cooldown, label) in [
+        ("https://ipapi.co/json/", &PRIMARY_IP_COOLDOWN, "ipapi.co"),
+        ("https://ipwho.is/", &FALLBACK_IP_COOLDOWN, "ipwho.is"),
+    ] {
+        match lookup_ip_coordinates_provider(url, cooldown) {
+            Ok(location) => {
+                unidtk_api::log(format!(
+                    "micrographics: Android weather falls back to IP coordinates via {label}"
+                ));
+                return Ok(location);
+            }
+            Err(error) => {
+                if primary_error.is_none() {
+                    primary_error = Some(error.to_string());
+                }
+            }
+        }
+    }
+    Err(LocationError::Unavailable(format!(
+        "Android device location unavailable; IP coordinate fallback failed: {}",
+        primary_error.unwrap_or_default()
+    )))
+}
+
+#[cfg(target_os = "android")]
+fn lookup_ip_coordinates_provider(
+    url: &str,
+    cooldown: &AtomicU64,
+) -> Result<Location, LocationError> {
+    if cooldown.load(Ordering::Acquire) > now_unix() {
+        return Err(LocationError::Unavailable("IP provider is cooling down".into()));
+    }
+    let response = http_agent().get(url).set("User-Agent", UA).call().map_err(|error| {
+        if let ureq::Error::Status(status, response) = &error {
+            if matches!(status, 403 | 429) {
+                let retry = response
+                    .header("Retry-After")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(if *status == 429 { 86400 } else { LOCATION_FOR })
+                    .clamp(60, 86400);
+                cooldown.store(now_unix().saturating_add(retry), Ordering::Release);
+            }
+        }
+        LocationError::Unavailable(redact_query(&format!("IP provider request failed: {error}")))
+    })?;
+    let body = response
+        .into_string()
+        .map_err(|error| LocationError::Unavailable(format!("IP provider read failed: {error}")))?;
+    let parsed: IpApiLocation = serde_json::from_str(&body)
+        .map_err(|error| LocationError::Unavailable(format!("IP provider parse failed: {error}")))?;
+    let location = Location {
+        latitude: parsed.latitude.unwrap_or(f64::NAN),
+        longitude: parsed.longitude.unwrap_or(f64::NAN),
+        name: String::new(),
+        method: Some("ip".into()),
+        accuracy_m: None,
+        resolved_at: now_unix(),
+    };
+    if !location.is_plausible() {
+        return Err(LocationError::Unavailable(
+            "IP provider carried no usable coordinates".into(),
+        ));
+    }
+    Ok(location)
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn device_location(
     _: &AtomicBool,
     _: &AtomicBool,
@@ -1130,7 +1283,7 @@ fn snapshot_from_response(
         observed_at,
         stale: false,
         weather_available: true,
-        location_source: Some("windows".into()),
+        location_source: Some(location_source_label().into()),
         location_method: location.method.clone(),
         accuracy_m: location.accuracy_m,
         location_status: "available".into(),
@@ -1733,7 +1886,7 @@ impl WeatherState {
                 snapshot.clear_weather("available");
             }
             snapshot.location_status = "available".into();
-            snapshot.location_source = Some("windows".into());
+            snapshot.location_source = Some(location_source_label().into());
             snapshot.location_method = fix.method.clone();
             snapshot.accuracy_m = fix.accuracy_m;
             match &fresh {
@@ -1873,7 +2026,7 @@ impl WeatherState {
         if let Ok(mut guard) = self.snapshot.lock() {
             let snapshot = guard.get_or_insert_with(|| WeatherSnapshot::empty("available"));
             snapshot.location_status = "available".into();
-            snapshot.location_source = Some("windows".into());
+            snapshot.location_source = Some(location_source_label().into());
             snapshot.stale |= snapshot.temp_c.is_some()
                 && now_unix().saturating_sub(snapshot.observed_at) > FRESH_FOR;
             snapshot.weather_available = snapshot.temp_c.is_some();
@@ -2197,6 +2350,15 @@ impl unidtk_api::Module for MicrographicsModule {
             .map_err(|e| format!("weather thread spawn failed: {e}"))?;
         *thread_slot = Some(handle);
         drop(thread_slot);
+        // Android: the kernel's `weather_location::request` answers `granted`
+        // without touching this runtime, so the module grants its own permission
+        // state here. The OS-level decision stays with the bridge: a denied
+        // permission is reported per call (`ok: false`) and the weather loop
+        // falls back to IP coordinates instead of idling on "permission-required".
+        #[cfg(target_os = "android")]
+        if let Err(error) = self.runtime.set_location_access("allowed") {
+            unidtk_api::log(format!("micrographics: Android location grant failed: {error}"));
+        }
         unidtk_api::log("micrographics: weather refresh started");
         Ok(())
     }

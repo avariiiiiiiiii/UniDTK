@@ -74,13 +74,52 @@ fn rule_v(ink: Color) -> El {
     el().w(1.0).h_full().fill(ink.alpha(0.09))
 }
 
+// Geometric glyphs in a 24-unit box, so a control's mark is centred by construction instead of
+// by a font's ascent, descent and leading (`r[theme.tokens-only]`: the colour is the only token).
+const GLYPH_BOX: f32 = 24.0;
+
+fn stroked(strokes: &[([f32; 2], [f32; 2])], color: Color, width: f32) -> rune::Shape {
+    strokes
+        .iter()
+        .fold(rune::Shape::new().view_box(GLYPH_BOX, GLYPH_BOX), |shape, (a, b)| {
+            shape.line(*a, *b, width, rune::LineCap::Round, color)
+        })
+}
+
+/// The composer's attach mark: two strokes crossing at the exact centre of the box.
+fn plus_glyph(color: Color) -> rune::Shape {
+    stroked(&[([12.0, 5.0], [12.0, 19.0]), ([5.0, 12.0], [19.0, 12.0])], color, 2.0)
+}
+
+/// The send mark: a filled triangle whose centroid sits on the box centre, so it stays centred
+/// whether the button paints it at 12 pt or 16 pt.
+fn send_glyph(color: Color) -> rune::Shape {
+    rune::Shape::new()
+        .view_box(GLYPH_BOX, GLYPH_BOX)
+        .fill([[6.5, 4.0], [20.0, 12.0], [6.5, 20.0]], color)
+}
+
+fn pin_glyph(color: Color) -> rune::Shape {
+    stroked(&[([12.0, 3.5], [12.0, 16.0]), ([8.5, 16.0], [15.5, 16.0]), ([12.0, 16.0], [12.0, 20.5])], color, 2.0)
+}
+
+fn chevron_glyph(color: Color) -> rune::Shape {
+    stroked(&[([9.0, 5.0], [15.5, 12.0]), ([15.5, 12.0], [9.0, 19.0])], color, 2.4)
+}
+
+fn cross_glyph(color: Color) -> rune::Shape {
+    stroked(&[([6.0, 6.0], [18.0, 18.0]), ([18.0, 6.0], [6.0, 18.0])], color, 2.2)
+}
+
 /// Collapsed vertical dock strip of chat avatars anchored on the desk edge.
 pub(crate) fn strip(v: &View<'_>, model: &Rc<RefCell<Model>>) -> El {
     let tile = v.tile;
     let model = model.borrow();
     let pad = 6.0;
     let gap = 8.0;
-    let avatar = (tile.w - pad * 2.0).clamp(20.0, 46.0);
+    // Whole points: the strip's width follows the card, and a fractional avatar would ask the
+    // image cache for a new decode on every pixel of a resize.
+    let avatar = ((tile.w - pad * 2.0).clamp(20.0, 46.0)).round();
     let step = avatar + gap;
     let fit = (((tile.h - pad * 2.0 + gap) / step).floor() as usize).max(1);
     let mut bar = col()
@@ -162,6 +201,14 @@ fn strip_avatar(v: &View<'_>, model: &Model, chat: &Chat, side: f32) -> El {
     holder
 }
 
+/// The decode target for an avatar: `side` snapped to whole points so a dock strip that resizes
+/// with the card reuses one `ImageCache` entry per size step instead of one per pixel width.
+/// Rune decodes straight to this box at the host scale (`ImageCache::file_resized`), so a 32-44 pt
+/// avatar never pulls a full-resolution JPEG into memory.
+fn avatar_px(side: f32) -> f32 {
+    side.round().clamp(12.0, 64.0)
+}
+
 fn avatar_el(v: &View<'_>, chat: &Chat, side: f32, dim: bool, saved: bool) -> El {
     let alpha = if dim { 0.52 } else { 1.0 };
     if saved {
@@ -179,14 +226,37 @@ fn avatar_el(v: &View<'_>, chat: &Chat, side: f32, dim: bool, saved: bool) -> El
             .label("Избранное");
     }
     if let Some(path) = &chat.photo_path {
-        if let Some(image) = v.image_file_fit(path, [side, side], rune::SurfaceFit::Fill) {
+        let box_px = avatar_px(side);
+        if let Some(image) = v.image_file_fit(path, [box_px, box_px], rune::SurfaceFit::Fill) {
             if image.error().is_none() {
-                return el()
-                    .size(side, side)
-                    .radius(side / 2.0)
-                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-                    .opacity(alpha)
-                    .label(chat.title.clone());
+                let paint = |opacity: f32| {
+                    el()
+                        .size(side, side)
+                        .radius(side / 2.0)
+                        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+                        .opacity(opacity)
+                };
+                if v.theme.folder_icons_mono {
+                    // `folderIcons: mono` (Nothing Classic) washes chat photos toward the theme
+                    // ink so the dock, the list and the header read as one monochrome set, while
+                    // `color` (Sea Glass) keeps them. Both stay on theme tokens
+                    // (`r[theme.tokens-only]`) and keep the disc's contrast (`r[theme.contrast]`).
+                    return el()
+                        .size(side, side)
+                        .radius(side / 2.0)
+                        .fill(v.ink.alpha(0.16 * alpha))
+                        .border(1.0, v.ink.alpha(0.16 * alpha))
+                        .child(paint(0.62 * alpha))
+                        .child(
+                            el()
+                                .absolute(0.0, 0.0)
+                                .size(side, side)
+                                .radius(side / 2.0)
+                                .fill(v.ink.alpha(0.30 * alpha)),
+                        )
+                        .label(chat.title.clone());
+                }
+                return paint(alpha).label(chat.title.clone());
             }
         }
     }
@@ -732,7 +802,7 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
 
 fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
     let mut pane = col().key("telegram-main-pane").w_full().h_full();
-    pane = pane.child(main_header(v, model, body, ink));
+    pane = pane.child(main_header(v, widget, model, body, ink));
     pane = pane.child(rule_h(ink).key("telegram-rule-top"));
 
     if model.open_chat.is_none() || model.show_settings {
@@ -812,7 +882,7 @@ fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: 
     pane.child(composer(v, widget, model, chat_id, body, ink))
 }
 
-fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
+fn main_header(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {
     let mut bar = row().key("telegram-header").w_full().h(48.0).px(12.0).items_center().gap(8.0);
     if model.show_settings {
         bar = bar
@@ -878,7 +948,8 @@ fn main_header(v: &View<'_>, model: &Model, body: Family, ink: Color) -> El {
             meta = meta.child(text(status).key("telegram-status-banner")
                 .font(TextStyle::new(11.0, 500.0).family(body)).color(color).single_line().truncate());
         } else if let Some(pin) = model.pinned.as_ref().filter(|_| !model.show_topics && !accent_sub) {
-            meta = meta.child(pin_bar(v, pin, body));
+            let can_unpin = widget.interaction.may(&pin.id, "can_be_pinned");
+            meta = meta.child(pin_bar(v, model, pin, can_unpin, body));
         } else if !subtitle.is_empty() {
             meta = meta.child(
                 text(subtitle)
@@ -1158,16 +1229,80 @@ fn in_chat_search_bar(v: &View<'_>, widget: &Telegram, model: &Model, body: Fami
         .child(icon_btn(v, "×", "Закрыть поиск", false, v.on::<Telegram>(|t, act| t.toggle_in_chat_search(act))))
 }
 
-fn pin_bar(v: &View<'_>, pinned: &Message, body: Family) -> El {
+/// The pin bar lives in the header's second line, whose height the header already reserves, so
+/// a pin arriving late (or a second pin) never moves the reading position
+/// (`r[motion.widget-integrity]`). Pressing it jumps to the shown pin, `›` pages through the
+/// other pins, and `×` unpins it when the account has the right.
+fn pin_bar(v: &View<'_>, model: &Model, pinned: &Message, can_unpin: bool, body: Family) -> El {
+    let ink = v.ink;
+    let accent = v.accent_ink();
     let hidden_spoiler = pinned.entities.as_deref().unwrap_or_default().iter().any(|e| e["kind"] == "spoiler");
     let preview = if hidden_spoiler { "Спойлер".into() } else if pinned.text.is_empty() {
         pinned.attachment.clone().unwrap_or_else(|| "Вложение".into())
     } else { model::flatten_line_breaks(&pinned.text) };
     let id = pinned.id.clone();
-    text(format!("Закреплено · {preview}")).key("telegram-pin-bar")
-        .font(TextStyle::new(11.0, 500.0).family(body)).color(v.accent_ink())
-        .single_line().truncate().label("Перейти к закреплённому сообщению")
-        .on_press(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)))
+    let total = model.pins.len();
+    let shown = model.pin_index.min(total.saturating_sub(1)) + 1;
+    let mut bar = row()
+        .key("telegram-pin-bar")
+        .w_full()
+        .h(16.0)
+        .gap(3.0)
+        .items_center()
+        .label(format!("Закреплённое сообщение: {preview}"))
+        .child(el().size(9.0, 9.0).shape(pin_glyph(accent)))
+        .child(
+            text("Закреплено")
+                .font(TextStyle::new(10.5, 600.0).family(body))
+                .color(accent)
+                .single_line(),
+        )
+        .child(
+            text(format!("· {preview}"))
+                .font(TextStyle::new(10.5, 400.0).family(body))
+                .color(ink.alpha(0.66))
+                .single_line()
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .on_press(v.on::<Telegram>(move |t, act| t.jump_to_message(id.clone(), act)));
+    if total > 1 {
+        bar = bar
+            .child(
+                text(format!("{shown}/{total}"))
+                    .font(TextStyle::new(9.5, 500.0).family(body))
+                    .color(ink.alpha(0.55))
+                    .single_line(),
+            )
+            .child(
+                el().key("telegram-pin-next")
+                    .size(16.0, 16.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .label("Следующее закреплённое сообщение")
+                    .hover_fill(ink.alpha(0.12))
+                    .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                    .child(el().size(8.0, 8.0).shape(chevron_glyph(accent)))
+                    .on_press(v.on::<Telegram>(|t, act| t.step_pinned(1, act))),
+            );
+    }
+    if can_unpin {
+        bar = bar.child(
+            el().key("telegram-pin-unpin")
+                .size(16.0, 16.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .label("Открепить сообщение")
+                .hover_fill(ink.alpha(0.12))
+                .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .child(el().size(8.0, 8.0).shape(cross_glyph(ink.alpha(0.72))))
+                .on_press(v.on::<Telegram>(|t, act| t.unpin_shown(act))),
+        );
+    }
+    bar
 }
 
 fn thread_view(
@@ -1606,7 +1741,7 @@ fn media_dimensions(kind: &str, width: Option<i32>, height: Option<i32>) -> (f32
 
 fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: bool, body: Family, ink: Color) -> El {
     let kind = msg.attachment_kind.as_deref().unwrap_or("document");
-    let is_visual = matches!(kind, "photo" | "sticker");
+    let is_visual = matches!(kind, "photo" | "sticker" | "video" | "video_note" | "animation");
     if is_visual {
         // Reserve the TDLib dimensions before the first decoder or download callback.
         // The image, timeout and retry label share a keyed, fixed-size surface.
@@ -1616,17 +1751,47 @@ fn attachment_block(v: &View<'_>, msg: &Message, downloading: bool, can_export: 
             .instant_changes().radius(9.0).items_center().justify_center()
             .fill(ink.alpha(0.055))
             .on_press(v.on::<Telegram>(move |t, act| t.activate_media(mid.clone(), act)));
-        for path in [msg.attachment_path.as_deref(), msg.thumbnail_path.as_deref()].into_iter().flatten() {
-            if let Some(img) = v.image_file(path, w) {
-                if img.error().is_none() {
-                    return surface.pixels_fit(img.pixels(), rune::SurfaceFit::Fit);
+        // A video and a GIF draw their poster frame at the reserved size, so the row never jumps
+        // when the file or its thumbnail lands and the play control appears over a real still.
+        let painted = [msg.attachment_path.as_deref(), msg.thumbnail_path.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|path| v.image_file_fit(path, [w, h], rune::SurfaceFit::Fit))
+            .filter(|img| img.error().is_none());
+        if let Some(img) = painted.as_ref() {
+            surface = surface.pixels_fit(img.pixels(), rune::SurfaceFit::Fit);
+        }
+        if painted.is_some() {
+            let badge = match kind {
+                "video" | "video_note" => Some("▶"),
+                "animation" => Some("GIF"),
+                _ => None,
+            };
+            if let Some(badge) = badge {
+                surface = surface.child(
+                    el().key(format!("telegram-play-badge:{}", msg.id)).size(38.0, 38.0).radius(19.0)
+                        .items_center().justify_center()
+                        .fill(v.theme.surface.alpha(0.72))
+                        .child(text(badge).font(TextStyle::new(if badge == "GIF" { 9.5 } else { 13.0 }, 700.0).family(body))
+                            .color(v.accent_ink()).single_line()),
+                );
+                if let Some(dur) = msg.attachment_duration.filter(|&d| d > 0) {
+                    surface = surface.child(
+                        el().absolute(w - 46.0, h - 22.0).h(17.0).px(5.0).radius(6.0)
+                            .items_center().justify_center()
+                            .fill(v.theme.surface.alpha(0.82))
+                            .child(text(model::format_duration(dur))
+                                .font(TextStyle::new(10.0, 600.0).family(body))
+                                .color(ink.alpha(0.9)).single_line()),
+                    );
                 }
             }
+        } else {
+            let label = if downloading { "Загрузка…" } else if msg.attachment_path.is_some() {
+                "Нет превью" } else if msg.attachment_file_id.is_some() { "↓ Загрузить" } else { "Недоступно" };
+            surface = surface.child(text(label).font(TextStyle::new(11.0, 500.0).family(body))
+                .color(ink.alpha(0.66)).single_line().truncate());
         }
-        let label = if downloading { "Загрузка…" } else if msg.attachment_path.is_some() {
-            "Нет превью" } else if msg.attachment_file_id.is_some() { "↓ Загрузить" } else { "Недоступно" };
-        surface = surface.child(text(label).font(TextStyle::new(11.0, 500.0).family(body))
-            .color(ink.alpha(0.66)).single_line().truncate());
         return surface;
     }
 
@@ -1901,47 +2066,66 @@ fn composer(v: &View<'_>, widget: &Telegram, model: &Model, chat_id: &str, body:
         .w_full()
         .min_w(0.0);
 
-    let attach_btn = icon_btn(
-        v,
-        if widget.picking_file { "…" } else { "+" },
-        "Прикрепить файл",
-        attachment.is_some(),
-        v.on::<Telegram>(|t, act| t.pick_attachment(act)),
-    );
+    // The attach mark is a vector cross centred in its own box: a font's `+` sits on the line
+    // box, not on the button's centre, and that offset differs between Inter, Geist and Ndot 55.
+    let attach = el()
+        .key("telegram-attach-btn")
+        .size(30.0, 30.0)
+        .radius(9.0)
+        .items_center()
+        .justify_center()
+        .label("Прикрепить файл")
+        .fill(if attachment.is_some() { v.accent_ink().alpha(0.18) } else { Color::TRANSPARENT })
+        .hover_fill(if attachment.is_some() { v.accent_ink().alpha(0.24) } else { ink.alpha(0.10) })
+        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .child(if widget.picking_file {
+            text("…").font(TextStyle::new(13.0, 600.0).family(body)).color(v.accent_ink()).single_line()
+        } else {
+            el().key("telegram-attach-glyph").size(12.0, 12.0)
+                .shape(plus_glyph(if attachment.is_some() { v.accent_ink() } else { ink.alpha(0.84) }))
+        })
+        .on_press(v.on::<Telegram>(|t, act| t.pick_attachment(act)));
+
     let can_send = !widget.sending && (!widget.draft.text.trim().is_empty() || attachment.is_some());
-    let send_glyph = if widget.sending {
-        "…"
-    } else if model.editing.is_some() {
-        "✓"
-    } else {
-        "➤"
-    };
-    let send_btn = el()
+    let mut send_btn = el()
         .key("telegram-send-btn")
         .size(32.0, 32.0)
         .radius(16.0)
         .items_center()
         .justify_center()
         .label(if model.editing.is_some() { "Сохранить" } else { "Отправить" })
-        .fill(if can_send { v.theme.accent } else { ink.alpha(0.12) })
-        .child(
-            text(send_glyph)
-                .font(TextStyle::new(14.5, 600.0).family(body))
-                .color(if can_send { v.theme.on_accent } else { ink.alpha(0.42) }),
-        )
-        .on_press(v.on::<Telegram>(|t, act| t.send(act)));
+        .fill(if can_send { v.theme.accent } else { ink.alpha(0.12) });
+    send_btn = send_btn.child(if widget.sending {
+        text("…").font(TextStyle::new(14.0, 600.0).family(body))
+            .color(if can_send { v.theme.on_accent } else { ink.alpha(0.42) })
+    } else if model.editing.is_some() {
+        text("✓").font(TextStyle::new(14.5, 600.0).family(body))
+            .color(if can_send { v.theme.on_accent } else { ink.alpha(0.42) })
+    } else {
+        el().key("telegram-send-glyph").size(13.0, 13.0)
+            .shape(send_glyph(if can_send { v.theme.on_accent } else { ink.alpha(0.42) }))
+    });
+    send_btn = send_btn.on_press(v.on::<Telegram>(|t, act| t.send(act)));
 
-    wrap.child(
-        row().key("telegram-composer-row").w_full().gap(7.0).items_end()
-            .child(if editing || model.can_post == Some(false) { el() } else { attach_btn })
-            .child(
-                el().grow(1.0).min_w(0.0).min_h(34.0).px(10.0).py(6.0).radius(12.0)
-                    .border(1.0, ink.alpha(0.15)).border_layout().fill(ink.alpha(0.05))
-                    .items_center()
-                    .child(field),
-            )
-            .child(send_btn),
-    )
+    // One row, bottom-aligned: a growing multi-line draft pushes the field up while the two
+    // round buttons stay on its last line, as Telegram draws them. A hidden button takes no
+    // slot, so the row does not keep a phantom gap in edit mode.
+    let mut line = row().key("telegram-composer-row").w_full().gap(7.0).items_end();
+    if !editing && model.can_post != Some(false) {
+        line = line.child(attach);
+    }
+    line = line
+        .child(
+            el().key("telegram-composer-box")
+                .grow(1.0).min_w(0.0).min_h(34.0).px(10.0).py(6.0).radius(12.0)
+                .border(1.0, ink.alpha(0.15)).border_layout().fill(ink.alpha(0.05))
+                // `:focus-within`: the box lights while the field inside holds the keyboard.
+                .focus_within_ring(1.0, -1.0, v.accent_ink().alpha(0.75))
+                .items_center()
+                .child(field),
+        )
+        .child(send_btn);
+    wrap.child(line)
 }
 
 fn composer_chip(

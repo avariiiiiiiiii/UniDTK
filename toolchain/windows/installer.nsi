@@ -15,7 +15,7 @@ RequestExecutionLevel admin
   !define PRODUCT_VERSION "0.1.0"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "${REPO_ROOT}\target\release\bundle\nsis\UniDTK_${PRODUCT_VERSION}_x64-setup.exe"
+  !define OUT_FILE "${REPO_ROOT}\target\windows\release\bundle\nsis\UniDTK_${PRODUCT_VERSION}_x64-setup.exe"
 !endif
 
 !define PRODUCT_NAME "UniDTK"
@@ -59,11 +59,11 @@ Section "Install"
   !insertmacro NSIS_HOOK_PREINSTALL
 
   ; Core native binaries and runtime DLLs.
-  File "${REPO_ROOT}\target\release\unidtk.exe"
-  File "${REPO_ROOT}\target\release\unidtk-desktop.exe"
-  File "${REPO_ROOT}\target\release\unidtk-tg-worker.exe"
-  File "${REPO_ROOT}\target\release\udtk.exe"
-  File "${REPO_ROOT}\target\release\vpn-helper.exe"
+  File "${REPO_ROOT}\target\windows\release\unidtk.exe"
+  File "${REPO_ROOT}\target\windows\release\unidtk-desktop.exe"
+  File "${REPO_ROOT}\target\windows\release\unidtk-tg-worker.exe"
+  File "${REPO_ROOT}\target\windows\release\udtk.exe"
+  File "${REPO_ROOT}\target\windows\release\vpn-helper.exe"
   File "/oname=unidtk-vpn-core.exe" "${REPO_ROOT}\opt\singbox\sing-box.exe"
   File "${REPO_ROOT}\opt\singbox\wintun.dll"
   File "${REPO_ROOT}\opt\tdlib-native\win32-x64\tdjson.dll"

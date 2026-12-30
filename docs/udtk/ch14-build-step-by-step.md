@@ -1,19 +1,32 @@
 # Chapter 14. `build`, step by step
 
-`udtk build` is the only way to make a release. It builds the four binaries and the NSIS installer in one tauri pass, installs the installer silently into `C:\Program Files\UniDTK`, proves the install by hashes, restarts the app, and checks it over IPC. Do not run `cargo build` by hand, and do not copy binaries into `Program Files`. Both skip the installer, and the scheduled tasks and the PATH are registered by the installer.
+`udtk build` is the only way to make a release. Without a platform flag it builds **both** Windows (`target/windows/release/`) and Android (`target/android/release/`); pass `-windows` / `--windows` or `-android` / `--android` to build one target. On Windows it builds the native binaries and the standalone NSIS installer (`makensis`, zero Tauri), installs silently into `C:\Program Files\UniDTK`, proves the install by hashes, restarts the app, and checks it over IPC. On Android it runs the pure-Rust zero-Gradle APK pipeline in [opt/cli/android.rs](../../opt/cli/android.rs). Do not run `cargo build` by hand, and do not copy binaries into `Program Files`. Both skip the installer, and the scheduled tasks and the PATH are registered by the installer.
 
 ```bash
-udtk build          # thread count from .cargo/config.toml
-udtk build -j 1    # one compiler thread, for a machine low on memory
+udtk build                   # builds both Windows and Android
+udtk build -windows          # Windows release + silent NSIS install
+udtk build -android          # Android arm64 release APK (zero Gradle)
+udtk build -windows -j 1     # one compiler thread, for a machine low on memory
 ```
 
-The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. `.cargo/config.toml` sets `[build] jobs = 2` and the `RUST_MIN_STACK` stack size for the compiler. The lessons behind those numbers are in 14.3.
+The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. `.cargo/config.toml` sets `[build] jobs = 2`, `target-dir = "target/windows"`, and `RUST_MIN_STACK` for the compiler. The lessons behind those numbers are in 14.3.
 
 ## 14.1 Preconditions
 
-- The `udtk.exe` that runs the command must **not** be in `Program Files`. If it is, the command refuses with `udtk build cannot self-build from Program Files (ACL). Run it from the checkout's target\release\udtk.exe`. The reason is that the directory is read-only for the user.
+- The `udtk.exe` that runs the command must **not** be in `Program Files`. If it is, the command refuses with `udtk build cannot self-build from Program Files (ACL). Run it from the checkout's target\windows\release\udtk.exe`. The reason is that the directory is read-only for the user.
 - The working copy must be a checkout with a `toolchain/` directory. Otherwise the command fails with `toolchain not found (run from repo root)`.
 - The compiler is the one `toolchain/rust-toolchain.toml` names (1.99.1), whatever `rustup` calls stable. Cargo 1.100 moved build-script output one directory deeper, and the build script of `ort-sys 2.0.0-rc.13` then copies the ONNX Runtime DLLs into a directory that does not exist; the file says when the pin can go.
+- For `-android`, the Android SDK (`platform-tools`, `build-tools`, `platforms/android-36`, NDK 27 `aarch64-linux-android29-clang` + `llvm-ar` + `llvm-strip`) and `kotlinc` / JDK (`jar`, `keytool`) are discovered automatically by [opt/cli/android.rs](../../opt/cli/android.rs).
+
+## 14.2a Android APK pipeline (`udtk build -android`)
+
+The Android build never stops the running Windows desktop app and does not use Gradle or AndroidX:
+1. Cross-compiles `toolchain/Cargo.toml --target aarch64-linux-android --lib --release` with `CARGO_TARGET_DIR=target/android` and 16 KiB ELF `LOAD` alignment (`-Wl,-z,max-page-size=16384`).
+2. Strips debug symbols from `libunidtk_android.so` via `llvm-strip --strip-debug` and stages it alongside `opt/singbox/android-arm64/libunidtk_vpn_core.so` into `target/android/staging/lib/arm64-v8a/`.
+3. Compiles all `.kt` files under `core/rune/rune/android/src/main/java/dev/rune` and `toolchain/android/kotlin` with `kotlinc -jvm-target 17` and converts them with `d8 --min-api 29`.
+4. Compiles and links `toolchain/android/res` and `toolchain/android/AndroidManifest.xml` with `aapt2` (`--min-sdk-version 29 --target-sdk-version 36`).
+5. Packs `classes*.dex` and `lib/` with `jar uf0M` (uncompressed `STORE` entries, no extra manifest) from `staging`, aligns to 16 KiB via `zipalign -f -P 16 4`, and signs into `target/android/release/unidtk-android.apk` with `apksigner` using the cached debug keystore (`target/android/debug.keystore`).
+6. Deploy and inspect via `udtk run -android`, `udtk shot -android`, and `udtk logs -android`.
 
 ## 14.2 The steps
 

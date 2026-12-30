@@ -15,12 +15,22 @@ path = "vpn.rs"
 unidtk-api = { path = "../../../core/api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ureq = { version = "2", features = ["socks-proxy"] }
 base64 = "0.22"
 # The device id a provider's device limit counts (`hwid.rs`); the workspace already
 # builds sha2 0.10, so this adds no crate.
 sha2 = "0.10"
+
+# The stop request's RFC 3339 timestamp: only the desktop's elevated stop writes it, and
+# the Android engine is a library with no helper to hand a marker to.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# Android: the tunnel engine is a bundled shared library (`libunidtk_vpn_core.so`)
+# loaded at runtime through `dlopen`/`dlsym` (`android_tun.rs`). `libc` is the
+# workspace's own dependency, so this adds no crate.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { workspace = true }
 
 # `GetAdaptersAddresses`: which IPv4 ranges an adapter already holds, so the TUN
 # never asks for an address another client (Happ, Tailscale, ZeroTier) owns.

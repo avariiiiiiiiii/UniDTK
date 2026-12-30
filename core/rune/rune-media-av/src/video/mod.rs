@@ -44,6 +44,8 @@
 
 #[cfg(target_os = "android")]
 use self::android as backend;
+#[cfg(target_os = "android")]
+mod android;
 mod control;
 #[cfg(target_os = "linux")]
 use self::linux as backend;

@@ -1,33 +1,52 @@
 ﻿<#
 .SYNOPSIS
-    Reproducible builder for UniDTK's memory-optimized Go VPN core (`opt/singbox/sing-box.exe` + `wintun.dll`).
+    Reproducible builder for UniDTK's memory-optimized Go VPN core.
+    -Target windows-x64 (default): `opt/singbox/sing-box.exe` + `wintun.dll`.
+    -Target android-arm64: `opt/singbox/android-arm64/libunidtk_vpn_core.so` (c-shared for Android VpnService).
 
 .DESCRIPTION
     Builds `shtorm-7/sing-box-extended` (v1.14.6-extended-2.7.4) with:
       1. Go stdlib `-overlay` (zero GOROOT mutation):
          - Lazy FIPS 140-3 DRBG scratch buffer (eliminates 32 MiB static `.bss` Windows commit).
-         - Compact 2-level heap arena & pageAlloc indexes (`arenaL1Bits=12`, `pallocChunksL1Bits=16`: -8.7 MiB commit).
-      2. `GOEXPERIMENT=heapminimum512kib` + `-tags "with_utls,with_low_memory"`.
+         - Compact 2-level heap arena & pageAlloc indexes (`arenaL1Bits=12` Windows-only, `pallocChunksL1Bits=16`: -8.7 MiB commit).
+      2. `GOEXPERIMENT=heapminimum512kib` + `-tags "with_utls,with_low_memory"` (Android adds `with_gvisor`).
       3. Patched `sing` (`with_low_memory` disables 64 KiB `IncreaseBuffer` and Windows 8x64 KiB vectorised read batch,
          caps `DefaultAllocator` pool at 32 KiB, single-shard `freelru` at `GOMAXPROCS<=1`, `json.ClearCache()`).
-      4. Patched `sing-tun` (`0x40000` = 256 KiB Wintun rings per direction, external `wintun.dll` loaded via
+      4. Patched `sing-tun` (Windows only: `0x40000` = 256 KiB Wintun rings per direction, external `wintun.dll` loaded via
          `LoadLibraryExW` instead of `memmod`, no COM `go-ole` firewall call in core — handled by `vpn-helper.exe`).
+         Android uses the unpatched sing-tun with `FileDescriptor` from VpnService.Builder.establish().
       5. Dead transitive package decoupling inside the temporary build tree (`windivert`, `bbolt`, `quic-go`/`http3`,
          `sing-mux`/`rmux`/`smux`/`yamux`, `sing-snell`, `v2raykcp`, `dnscrypt`, `pprof`/`powerreport`, `go-chi`).
+      6. Android ARM64: CGO c-shared build via NDK clang (aarch64-linux-android29), 16 KiB ELF page alignment
+         (`-extldflags=-Wl,-z,max-page-size=16384`) for Android 15/16 compatibility, plus
+         `-Wl,--gc-sections -Wl,--as-needed` (verified against NDK 27 LLD: exports stay in .dynsym)
+         and a post-link `llvm-strip --strip-unneeded` (removes the ELF .symtab the external cgo
+         link leaves behind; Go's `-s -w` only strips the Go symbol table/DWARF).
 #>
 param(
     [string]$Tag = "v1.14.6-extended-2.7.4",
     [string]$WintunRingHex = "0x40000",
     [string]$WorkDir = "",
-    [switch]$KeepWorkDir
+    [switch]$KeepWorkDir,
+    [ValidateSet("windows-x64", "android-arm64")][string]$Target = "windows-x64"
 )
 
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$entrySrc = Join-Path $scriptDir "unidtk_vpn_core_main.go"
-$outExe = Join-Path $scriptDir "sing-box.exe"
-$outDll = Join-Path $scriptDir "wintun.dll"
+
+if ($Target -eq "windows-x64") {
+    $entrySrc = Join-Path $scriptDir "unidtk_vpn_core_main.go"
+    $outExe = Join-Path $scriptDir "sing-box.exe"
+    $outDll = Join-Path $scriptDir "wintun.dll"
+    $cmdDirName = "unidtk-vpn-core"
+} else {
+    $entrySrc = Join-Path $scriptDir "unidtk_vpn_core_android.go"
+    $outDir = Join-Path $scriptDir "android-arm64"
+    $outSo = Join-Path $outDir "libunidtk_vpn_core.so"
+    $cmdDirName = "unidtk-vpn-core-android"
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+}
 
 if (!(Test-Path $entrySrc)) {
     throw "Missing entrypoint: $entrySrc"
@@ -138,6 +157,7 @@ func ClearCache() {
 '@
     [System.IO.File]::WriteAllText((Join-Path $singPatched "common\json\clear_cache.go"), $jsonClear, (New-Object System.Text.UTF8Encoding($false)))
 
+    if ($Target -eq "windows-x64") {
     Write-Host "[3/6] Patching sing-tun ($tunMod): Wintun ring=$WintunRingHex, disk wintun.dll, no COM winfw ..."
     Copy-WritableTree $tunSrc $tunPatched
 
@@ -274,6 +294,10 @@ func retryableListenError(err error) bool {
 }
 '@
     [System.IO.File]::WriteAllText((Join-Path $tunPatched "stack_system_windows.go"), $stackSysWin, (New-Object System.Text.UTF8Encoding($false)))
+    } else {
+    Write-Host "[3/6] Skipping sing-tun Windows patches for -Target android-arm64 (keeping sing-tun unpatched) ..."
+    Copy-WritableTree $tunSrc $tunPatched
+    }
 
     Write-Host "[4/6] Decoupling dead transitive packages in sing-box-extended ..."
 
@@ -560,6 +584,16 @@ func NewClientTransport(ctx context.Context, logger log.ContextLogger, dialer N.
         "cacheCapacity := max(options.CacheCapacity, 1024)" `
         "cacheCapacity := options.CacheCapacity`r`n`tif cacheCapacity == 0 {`r`n`t`tcacheCapacity = 256`r`n`t}"
 
+    if ($Target -eq "android-arm64") {
+        # 4i. Android: stub out systemd-resolved (meaningless on Android, and it references
+        #     dnsTransport.NewTLSRaw from the removed tls.go). Android satisfies the `linux`
+        #     build tag, so local_resolved_linux.go would otherwise be compiled.
+        Remove-Item -Force (Join-Path $sbDir "dns\transport\local\local_resolved_linux.go")
+        Replace-Exact (Join-Path $sbDir "dns\transport\local\local_resolved_stub.go") `
+            "//go:build !linux" `
+            "//go:build !linux || android"
+    }
+
     # Wire local replace directives for sing + sing-tun in go.mod
     Push-Location $sbDir
     go mod edit -replace "github.com/sagernet/sing=$singPatched"
@@ -567,7 +601,7 @@ func NewClientTransport(ctx context.Context, logger log.ContextLogger, dialer N.
     Pop-Location
 
     # Copy custom entrypoint
-    $cmdDir = Join-Path $sbDir "cmd\unidtk-vpn-core"
+    $cmdDir = Join-Path $sbDir "cmd\$cmdDirName"
     New-Item -ItemType Directory -Force $cmdDir | Out-Null
     Copy-Item -Force $entrySrc (Join-Path $cmdDir "main.go")
 
@@ -612,12 +646,6 @@ func getEntropy() *[SeedSize]byte {
 '@
     [System.IO.File]::WriteAllText($entropyLazy, $entropyCode, (New-Object System.Text.UTF8Encoding($false)))
 
-    $mallocOverlay = Join-Path $overlayDir "malloc.go"
-    Copy-Item -Force $mallocOrig $mallocOverlay
-    Replace-Exact $mallocOverlay `
-        "arenaL1Bits = 6 * (_64bit * goos.IsWindows)" `
-        "arenaL1Bits = 12 * (_64bit * goos.IsWindows)"
-
     $pallocOverlay = Join-Path $overlayDir "mpagealloc_64bit.go"
     Copy-Item -Force $pallocOrig $pallocOverlay
     Replace-Exact $pallocOverlay `
@@ -625,15 +653,32 @@ func getEntropy() *[SeedSize]byte {
         "pallocChunksL1Bits = 16"
 
     $overlayJson = Join-Path $overlayDir "overlay.json"
-    $overlayObj = @{
-        Replace = @{
-            $entropyOrig = $entropyLazy
-            $mallocOrig  = $mallocOverlay
-            $pallocOrig  = $pallocOverlay
+    if ($Target -eq "windows-x64") {
+        # malloc.go arenaL1Bits patch is Windows-only (goos.IsWindows multiplier);
+        # on Android it evaluates to 0 either way, so skip it.
+        $mallocOverlay = Join-Path $overlayDir "malloc.go"
+        Copy-Item -Force $mallocOrig $mallocOverlay
+        Replace-Exact $mallocOverlay `
+            "arenaL1Bits = 6 * (_64bit * goos.IsWindows)" `
+            "arenaL1Bits = 12 * (_64bit * goos.IsWindows)"
+        $overlayObj = @{
+            Replace = @{
+                $entropyOrig = $entropyLazy
+                $mallocOrig  = $mallocOverlay
+                $pallocOrig  = $pallocOverlay
+            }
+        }
+    } else {
+        $overlayObj = @{
+            Replace = @{
+                $entropyOrig = $entropyLazy
+                $pallocOrig  = $pallocOverlay
+            }
         }
     }
     [System.IO.File]::WriteAllText($overlayJson, ($overlayObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 
+    if ($Target -eq "windows-x64") {
     Write-Host "[6/6] Building opt/singbox/sing-box.exe ..."
     Push-Location $sbDir
     $env:CGO_ENABLED  = "0"
@@ -680,6 +725,112 @@ func getEntropy() *[SeedSize]byte {
         $vsize = [BitConverter]::ToUInt32($bytes, $o + 8)
         $rsize = [BitConverter]::ToUInt32($bytes, $o + 16)
         "{0,-10} VirtualSize={1,10:N0} ({2,6:F2} MiB)  RawSize={3,10:N0} ({4,6:F2} MiB)" -f $name, $vsize, ($vsize/1MB), $rsize, ($rsize/1MB)
+    }
+    } else {
+    # --- Android ARM64 c-shared build ---
+    Write-Host "[6/6] Building opt/singbox/android-arm64/libunidtk_vpn_core.so ..."
+
+    # Locate NDK clang (aarch64-linux-android29 for 16 KiB page alignment support).
+    # Same discovery chain as opt/cli/android.rs (r[install.no-absolute-paths]: no
+    # hardcoded absolute SDK paths): ANDROID_HOME, the default Studio install under
+    # %LOCALAPPDATA%, then the per-user dev-home copy.
+    $ndkClang = $null
+    $ndkRoots = @()
+    if ($env:ANDROID_HOME) { $ndkRoots += Join-Path $env:ANDROID_HOME "ndk" }
+    if ($env:LOCALAPPDATA) { $ndkRoots += Join-Path $env:LOCALAPPDATA "Android\Sdk\ndk" }
+    if ($env:USERPROFILE) { $ndkRoots += Join-Path $env:USERPROFILE "_devhome\android-build\sdk\ndk" }
+    foreach ($root in $ndkRoots) {
+        if (Test-Path $root) {
+            $candidate = Get-ChildItem -Path $root -Directory |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang.cmd" } |
+                Where-Object { Test-Path $_ } |
+                Select-Object -First 1
+            if ($candidate) { $ndkClang = $candidate; break }
+        }
+    }
+    if (!$ndkClang) {
+        throw "NDK clang not found (aarch64-linux-android29-clang.cmd). Set ANDROID_HOME or install NDK."
+    }
+    Write-Host "NDK clang     : $ndkClang"
+
+    Push-Location $sbDir
+    $env:CGO_ENABLED  = "1"
+    $env:GOOS         = "android"
+    $env:GOARCH       = "arm64"
+    $env:CC           = $ndkClang
+    $env:GOFIPS140    = "off"
+    $env:GOEXPERIMENT = "heapminimum512kib"
+
+    $versionStr = ($Tag.TrimStart('v')) + "-unidtk-android"
+    go build -trimpath -overlay $overlayJson -buildmode=c-shared `
+        -tags "with_utls,with_low_memory,with_gvisor" `
+        -ldflags "-X github.com/sagernet/sing-box/constant.Version=$versionStr -s -w -buildid= -extldflags '-Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--as-needed'" `
+        -o $outSo ./cmd/$cmdDirName
+    $buildExit = $LASTEXITCODE
+    $env:GOEXPERIMENT = ""
+    $env:GOFIPS140    = ""
+    $env:CC           = ""
+    if ($buildExit -ne 0) {
+        throw "go build failed with exit code $buildExit"
+    }
+
+    $depCount = (go list -mod=readonly -overlay $overlayJson -tags "with_utls,with_low_memory,with_gvisor" -deps ./cmd/$cmdDirName).Count
+    Pop-Location
+
+    # Remove the generated header — only the .so is needed (JNI loads it directly).
+    $headerFile = Join-Path $outDir "libunidtk_vpn_core.h"
+    if (Test-Path $headerFile) { Remove-Item -Force $headerFile }
+
+    $ndkBin = Split-Path -Parent $ndkClang
+
+    # Strip the ELF .symtab the external cgo link leaves behind (Go's -s -w only
+    # strips the Go symbol table and DWARF). --strip-unneeded keeps .dynsym, so the
+    # four C ABI exports verified below survive the strip.
+    $stripTool = Join-Path $ndkBin "llvm-strip.exe"
+    if (Test-Path $stripTool) {
+        & $stripTool --strip-unneeded $outSo
+        if ($LASTEXITCODE -ne 0) { throw "llvm-strip --strip-unneeded failed with exit code $LASTEXITCODE" }
+        Write-Host "Stripped ELF .symtab via llvm-strip --strip-unneeded"
+    }
+
+    $soInfo = Get-Item $outSo
+    $soSha  = (Get-FileHash -Algorithm SHA256 $outSo).Hash.ToLowerInvariant()
+
+    # DEFLATE size: the APK stores the .so deflated, so this is the size that
+    # actually ships to the device.
+    Add-Type -AssemblyName System.IO.Compression
+    $soBytes = [System.IO.File]::ReadAllBytes($outSo)
+    $ms = New-Object System.IO.MemoryStream
+    $gz = New-Object System.IO.Compression.GzipStream($ms, [System.IO.Compression.CompressionLevel]::Optimal)
+    $gz.Write($soBytes, 0, $soBytes.Length)
+    $gz.Dispose()
+    # GzipStream.Dispose() closes the underlying MemoryStream, and .Length then
+    # returns $null; ToArray() is documented to work on a closed MemoryStream.
+    $gzipSize = $ms.ToArray().Length
+    $ms.Dispose()
+
+    Write-Host "`n=== Build succeeded ==="
+    Write-Host ("Packages linked : {0}" -f $depCount)
+    Write-Host ("libunidtk_vpn_core.so : {0:N0} bytes ({1:F2} MiB) raw, {2:N0} bytes ({3:F2} MiB) gzip  sha256={4}" -f $soInfo.Length, ($soInfo.Length/1MB), $gzipSize, ($gzipSize/1MB), $soSha)
+
+    # Verify 16 KiB LOAD alignment (Android 15/16 direct-APK-mmap requirement).
+    $readelfTool = Join-Path $ndkBin "llvm-readelf.exe"
+    if (Test-Path $readelfTool) {
+        Write-Host "`n=== LOAD segments (Align must be 0x4000) ==="
+        & $readelfTool -l -W $outSo | Select-String "LOAD" | ForEach-Object { Write-Host $_.Line }
+    }
+
+    # Verify all four exported C ABI symbols via NDK nm (the JNI dlsym contract).
+    $nmTool = Join-Path $ndkBin "llvm-nm.exe"
+    if (Test-Path $nmTool) {
+        Write-Host "`n=== Exported unidtk_vpn_* symbols (all 4 required) ==="
+        $symLines = @(& $nmTool -D --defined-only $outSo 2>$null | Select-String "unidtk_vpn" | ForEach-Object { $_.Line })
+        $symLines | ForEach-Object { Write-Host $_ }
+        foreach ($sym in @("unidtk_vpn_start", "unidtk_vpn_stop", "unidtk_vpn_is_running", "unidtk_vpn_version")) {
+            if (-not ($symLines -match (' T ' + $sym + '$'))) { throw "missing required export: $sym" }
+        }
+    }
     }
 } finally {
     if (!$KeepWorkDir -and (Test-Path $WorkDir)) {

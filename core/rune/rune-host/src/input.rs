@@ -10,6 +10,7 @@
 #[doc(hidden)] pub mod keycaps;
 #[doc(hidden)] pub mod keymap;
 #[doc(hidden)] pub mod media_keys;
+#[doc(hidden)] pub mod mobile_key_code;
 #[doc(hidden)] pub mod physical_input;
 #[doc(hidden)] pub mod pointer_input;
 #[cfg(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]

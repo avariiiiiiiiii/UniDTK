@@ -91,6 +91,10 @@ pub fn get_drive_space(path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+/// Normalize a directory path. On Windows, single letters and `X:` forms expand
+/// to the drive root (`c` → `C:\`). On POSIX (Android) the path passes through
+/// unchanged — there are no drive letters.
+#[cfg(windows)]
 pub fn normalize_dir_path(path: &str) -> PathBuf {
     let trimmed = path.trim();
     if trimmed.len() == 1 {
@@ -118,6 +122,11 @@ pub fn normalize_dir_path(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(trimmed)
+}
+
+#[cfg(not(windows))]
+pub fn normalize_dir_path(path: &str) -> PathBuf {
+    PathBuf::from(path.trim())
 }
 
 pub fn calculate_folder_size(path: &Path) -> u64 {
@@ -223,6 +232,7 @@ impl FileItem {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn test_normalize_dir_path_drive_letters() {
         assert_eq!(normalize_dir_path("C:"), PathBuf::from("C:\\"));
@@ -234,6 +244,15 @@ mod tests {
         assert_eq!(normalize_dir_path("D:"), PathBuf::from("D:\\"));
         assert_eq!(normalize_dir_path("C:\\"), PathBuf::from("C:\\"));
         assert_eq!(normalize_dir_path("C:\\Users"), PathBuf::from("C:\\Users"));
+        assert_eq!(normalize_dir_path(""), PathBuf::from(""));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_normalize_dir_path_posix_passthrough() {
+        assert_eq!(normalize_dir_path("/storage/emulated/0"), PathBuf::from("/storage/emulated/0"));
+        assert_eq!(normalize_dir_path("/sdcard/Download"), PathBuf::from("/sdcard/Download"));
+        assert_eq!(normalize_dir_path("  /data  "), PathBuf::from("/data"));
         assert_eq!(normalize_dir_path(""), PathBuf::from(""));
     }
 

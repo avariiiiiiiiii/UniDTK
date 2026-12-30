@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::Value;
 
+pub mod android_bridge;
 pub mod async_runtime;
 pub mod commands;
 pub mod manifest;

@@ -57,6 +57,8 @@ const TYPING_THROTTLE: Duration = Duration::from_secs(4);
 const PEER_ACTION_TTL: Duration = Duration::from_secs(6);
 const MAX_DOWNLOAD_IN_FLIGHT: usize = 2;
 const MAX_REPLY_FETCH: usize = 6;
+/// Newest pinned messages the bar pages through; the worker clamps this to its own ceiling.
+const PIN_LIMIT: u32 = 8;
 
 pub static WIDGET: WidgetType = WidgetType {
     id: "telegram",
@@ -927,7 +929,7 @@ impl Telegram {
         m.open_thread_id = None;
         m.open_thread_title = None;
         m.messages.clear();
-        m.pinned = None;
+        m.clear_pins();
         m.reply_to = None;
         m.editing = None;
         m.show_in_chat_search = false;
@@ -1019,7 +1021,7 @@ impl Telegram {
             m.search_results.clear();
             m.search_cursor = 0;
             m.highlighted_msg = None;
-            m.pinned = None;
+            m.clear_pins();
             m.revealed_spoilers.clear();
             m.downloading_ids.clear();
             m.download_requested.clear();
@@ -1228,13 +1230,9 @@ impl Telegram {
                     self.player_closing = None;
                     self.player = Some(playback);
                     let video = matches!(kind.as_str(), "video" | "video_note" | "videoNote" | "animation");
-                    let card_h = if video { 436.0 } else { 148.0 };
-                    let target = Placement {
-                        x: (PANEL_W - PLAYER_W) * 0.5,
-                        y: ((PANEL_H - card_h) * 0.5).max(0.0),
-                        w: PLAYER_W,
-                        h: card_h,
-                    };
+                    // One source of truth for the popup box: the opening morph and the drawn
+                    // card must agree, or the fold-back leaves a gap.
+                    let target = player::card_rect(video);
                     let media_key = format!("telegram-media:{msg_id}");
                     let row_key = format!("telegram-message:{msg_id}");
                     let origin = self.menu_anchor.local_rect(&media_key)
@@ -1509,9 +1507,13 @@ impl Telegram {
                 .map(model::Message::timeline_row_key) {
                 m.loading_messages = false;
                 m.highlighted_msg = Some(message_id);
+                // An explicit jump leaves the reading position: the viewport must stop
+                // following the bottom, or the next message would pull the pinned row away
+                // and the glide would be undone in the same frame.
+                m.detached_history = true;
                 m.revision += 1;
                 drop(m);
-                act.tx.scroll_center_in_instant("telegram-thread-scroll", key);
+                act.tx.scroll_center_unless_visible_in("telegram-thread-scroll", key);
                 act.redraw();
                 return;
             }
@@ -1535,7 +1537,7 @@ impl Telegram {
                         let key = t.model.borrow().messages.iter()
                             .find(|message| message.id == message_id).map(model::Message::timeline_row_key);
                         if let Some(key) = key {
-                            act.tx.scroll_center_in_instant("telegram-thread-scroll", key);
+                            act.tx.scroll_center_unless_visible_in("telegram-thread-scroll", key);
                         }
                         t.queue_missing_downloads(act);
                         t.fetch_missing_reply_previews(act);
@@ -2241,12 +2243,14 @@ impl Telegram {
             match result {
                 Ok(_) => {
                     if unpin {
-                        t.model.borrow_mut().pinned = None;
+                        // The local list drops the message at once so the bar never shows an
+                        // unpinned one, then the server answer settles the rest.
+                        t.model.borrow_mut().forget_pin(&id);
                         act.toast("Откреплено");
                     } else {
-                        t.load_pinned(cid_cb, thread_id, act);
                         act.toast("Закреплено");
                     }
+                    t.load_pinned(cid_cb, thread_id, act);
                 }
                 Err(error) => t.model.borrow_mut().error = Some(format!("Закреп: {error}")),
             }
@@ -2255,21 +2259,38 @@ impl Telegram {
         act.redraw();
     }
 
+    /// Loads every pinned message of the open chat or topic (`PIN_LIMIT` newest) so the bar
+    /// can offer multi-pin navigation and stays correct after a pin, an unpin or a delete.
     fn load_pinned(&mut self, chat_id: String, thread_id: Option<i64>, act: &mut Act<'_>) {
         let request = self.view_request;
-        let mut args = json!({ "chatId": chat_id });
+        let mut args = json!({ "chatId": chat_id, "limit": PIN_LIMIT });
         if let Some(tid) = thread_id {
             args["threadId"] = json!(tid);
         }
-        act.call_within::<Telegram>("telegram_get_chat_pinned_message", args, READ_WAIT, move |t, res, act| {
+        act.call_within::<Telegram>("telegram_get_chat_pinned_messages", args, READ_WAIT, move |t, res, act| {
             if t.view_request != request {
                 return;
             }
             if let Ok(value) = res {
-                t.model.borrow_mut().take_pinned(&value);
+                t.model.borrow_mut().take_pins(&value);
                 act.redraw();
             }
         });
+    }
+
+    /// Steps the pin bar to the next pinned message and jumps there, so several pins in one
+    /// chat are reachable from the bar without opening the message menu.
+    pub(crate) fn step_pinned(&mut self, step: isize, act: &mut Act<'_>) {
+        let Some(pin) = self.model.borrow_mut().step_pin(step) else { return };
+        act.redraw();
+        self.jump_to_message(pin.id, act);
+    }
+
+    /// Unpins the message the bar currently shows. The bar keeps a neighbouring pin, and the
+    /// backend answer replaces the list without blanking the slot.
+    pub(crate) fn unpin_shown(&mut self, act: &mut Act<'_>) {
+        let Some(pin) = self.model.borrow().pinned.clone() else { return };
+        self.pin_message(pin.id, true, act);
     }
 
     pub(crate) fn press_callback_button(&mut self, message_id: String, data: String, act: &mut Act<'_>) {
@@ -2400,7 +2421,7 @@ impl Telegram {
                             let mut m = t.model.borrow_mut();
                             if m.open_chat.as_deref() == Some(cid_cb.as_str()) {
                                 m.messages.clear();
-                                m.pinned = None;
+                                m.clear_pins();
                                 m.revision += 1;
                             }
                             t.chats_dirty = true;
@@ -2955,12 +2976,9 @@ impl Widget for Telegram {
                     (m.open_chat.as_deref() == Some(chat_id), m.open_thread_id)
                 };
                 if matches {
-                    if payload["isPinned"].as_bool().unwrap_or(false) {
-                        self.load_pinned(chat_id.to_string(), tid, act);
-                    } else {
-                        self.model.borrow_mut().pinned = None;
-                        act.redraw();
-                    }
+                    // Both a pin and an unpin re-read the list: another member may have
+                    // pinned a second message, and a cleared slot must not hide it.
+                    self.load_pinned(chat_id.to_string(), tid, act);
                 }
             }
             _ => {}

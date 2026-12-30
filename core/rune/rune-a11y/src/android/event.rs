@@ -1,0 +1,594 @@
+//! Queued Android `AccessibilityEvent`s raised on the UI thread after releasing host borrows.
+
+#![cfg_attr(all(target_os = "android", feature = "android"), allow(unsafe_code))]
+#![cfg_attr(not(all(target_os = "android", feature = "android")), forbid(unsafe_code))]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(all(target_os = "android", feature = "android"))]
+use rune_core::android_ffi::{JNIEnv, jint, jobject, jvalue};
+
+#[cfg(all(target_os = "android", feature = "android"))]
+use super::jni_ext::{Jni, Local, get_package_name, is_accessibility_enabled, jbool};
+#[cfg(all(target_os = "android", feature = "android"))]
+use super::util::{
+    ACTION_NEXT_AT_MOVEMENT_GRANULARITY, ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY,
+    CONTENT_CHANGE_TYPE_SUBTREE, EVENT_VIEW_SCROLLED, EVENT_VIEW_TEXT_CHANGED,
+    EVENT_VIEW_TEXT_SELECTION_CHANGED, EVENT_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY,
+    EVENT_WINDOW_CONTENT_CHANGED,
+};
+use super::util::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollDimension {
+    pub(crate) current: i32,
+    pub(crate) delta: i32,
+    pub(crate) max: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum QueuedEvent {
+    Simple {
+        virtual_view_id: i32,
+        event_type: i32,
+    },
+    WindowContentChanged {
+        virtual_view_id: i32,
+    },
+    TextChanged {
+        virtual_view_id: i32,
+        old: String,
+        new: String,
+    },
+    TextSelectionChanged {
+        virtual_view_id: i32,
+        text: String,
+        start: i32,
+        end: i32,
+    },
+    TextTraversed {
+        virtual_view_id: i32,
+        granularity: i32,
+        forward: bool,
+        segment_start: i32,
+        segment_end: i32,
+    },
+    Scrolled {
+        virtual_view_id: i32,
+        x: Option<ScrollDimension>,
+        y: Option<ScrollDimension>,
+    },
+    RangeValueChanged {
+        virtual_view_id: i32,
+        event_type: i32,
+        range: Range,
+    },
+    InvalidateHost,
+}
+
+#[inline]
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().map(char::len_utf16).sum()
+    }
+}
+
+#[inline]
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
+fn surrogate_pair(ch: char) -> Option<[u16; 2]> {
+    if ch.len_utf16() != 2 {
+        return None;
+    }
+    let mut buf = [0u16; 2];
+    ch.encode_utf16(&mut buf);
+    Some(buf)
+}
+
+/// Computes `(from_index, removed_count, added_count)` in UTF-16 code units for Android's
+/// `TYPE_VIEW_TEXT_CHANGED` event without heap allocation, or `None` if `old` and `new` match.
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
+pub(crate) fn text_change_diff(old: &str, new: &str) -> Option<(i32, i32, i32)> {
+    let mut prefix_bytes = old
+        .as_bytes()
+        .iter()
+        .zip(new.as_bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix_bytes == old.len() && prefix_bytes == new.len() {
+        return None;
+    }
+    while !old.is_char_boundary(prefix_bytes) {
+        prefix_bytes -= 1;
+    }
+    let old_rem = &old[prefix_bytes..];
+    let new_rem = &new[prefix_bytes..];
+    // Consume any shared leading high surrogate before scanning the suffix so the suffix never
+    // overlaps the prefix's matched UTF-16 code unit (matching a UTF-16 slice diff).
+    let shared_lead_hi = matches!(
+        (
+            old_rem.chars().next().and_then(surrogate_pair),
+            new_rem.chars().next().and_then(surrogate_pair),
+        ),
+        (Some(ob), Some(nb)) if ob[0] == nb[0]
+    );
+    let max_suffix = old_rem
+        .len()
+        .min(new_rem.len())
+        - if shared_lead_hi { 4 } else { 0 };
+    let mut suffix_bytes = old_rem
+        .as_bytes()
+        .iter()
+        .rev()
+        .zip(new_rem.as_bytes().iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old_rem.is_char_boundary(old_rem.len() - suffix_bytes) {
+        suffix_bytes -= 1;
+    }
+    let old_mid = &old_rem[..old_rem.len() - suffix_bytes];
+    let new_mid = &new_rem[..new_rem.len() - suffix_bytes];
+
+    let mut prefix_u16 = utf16_len(&old[..prefix_bytes]);
+    let mut removed_u16 = utf16_len(old_mid);
+    let mut added_u16 = utf16_len(new_mid);
+    if shared_lead_hi {
+        prefix_u16 += 1;
+        removed_u16 -= 1;
+        added_u16 -= 1;
+    }
+    if matches!(
+        (
+            old_mid.chars().next_back().and_then(surrogate_pair),
+            new_mid.chars().next_back().and_then(surrogate_pair),
+        ),
+        (Some(ob), Some(nb)) if ob[1] == nb[1]
+    ) {
+        removed_u16 -= 1;
+        added_u16 -= 1;
+    }
+    let clamp = |v: usize| v.min(i32::MAX as usize) as i32;
+    Some((clamp(prefix_u16), clamp(removed_u16), clamp(added_u16)))
+}
+
+/// Events generated by a tree update, hover event, or accessibility action.
+#[must_use = "events must be explicitly raised"]
+#[derive(Debug)]
+pub struct QueuedEvents(pub(crate) Vec<QueuedEvent>);
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn new_event<'a>(
+    jni: Jni<'a>,
+    host: jobject,
+    package_name: jobject,
+    virtual_view_id: jint,
+    event_type: jint,
+) -> Option<Local<'a>> {
+    let event_cls = jni.find_class(c"android/view/accessibility/AccessibilityEvent")?;
+    let event = jni.call_static_obj(
+        event_cls.raw(),
+        c"obtain",
+        c"(I)Landroid/view/accessibility/AccessibilityEvent;",
+        &[jvalue { i: event_type }],
+    )?;
+    if event.is_null() {
+        return None;
+    }
+    if !jni.call_void(
+        event.raw(),
+        c"setPackageName",
+        c"(Ljava/lang/CharSequence;)V",
+        &[jvalue { l: package_name }],
+    ) || !jni.call_void(
+        event.raw(),
+        c"setSource",
+        c"(Landroid/view/View;I)V",
+        &[jvalue { l: host }, jvalue { i: virtual_view_id }],
+    ) {
+        return None;
+    }
+    Some(event)
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_completed_event(jni: Jni<'_>, host: jobject, event: &Local<'_>) {
+    let Some(parent) = jni.call_obj(host, c"getParent", c"()Landroid/view/ViewParent;", &[]) else {
+        return;
+    };
+    if parent.is_null() {
+        return;
+    }
+    let _ = jni.call_bool(
+        parent.raw(),
+        c"requestSendAccessibilityEvent",
+        c"(Landroid/view/View;Landroid/view/accessibility/AccessibilityEvent;)Z",
+        &[jvalue { l: host }, jvalue { l: event.raw() }],
+    );
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_simple_event(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    event_type: jint,
+) {
+    if let Some(event) = new_event(jni, host, pkg, virtual_view_id, event_type) {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_window_content_changed(jni: Jni<'_>, host: jobject, pkg: jobject, virtual_view_id: jint) {
+    let Some(event) = new_event(jni, host, pkg, virtual_view_id, EVENT_WINDOW_CONTENT_CHANGED)
+    else {
+        return;
+    };
+    if jni.call_void(
+        event.raw(),
+        c"setContentChangeTypes",
+        c"(I)V",
+        &[jvalue { i: CONTENT_CHANGE_TYPE_SUBTREE }],
+    ) {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_text_changed(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    old: &str,
+    new: &str,
+) {
+    let Some((from_index, removed_count, added_count)) = text_change_diff(old, new) else {
+        return;
+    };
+    let Some(event) = new_event(jni, host, pkg, virtual_view_id, EVENT_VIEW_TEXT_CHANGED) else {
+        return;
+    };
+    let Some(jold) = jni.new_utf16_string(old) else {
+        return;
+    };
+    if !jni.call_void(
+        event.raw(),
+        c"setBeforeText",
+        c"(Ljava/lang/CharSequence;)V",
+        &[jvalue { l: jold.raw() }],
+    ) {
+        return;
+    }
+    let Some(text_list) = jni.call_obj(event.raw(), c"getText", c"()Ljava/util/List;", &[]) else {
+        return;
+    };
+    if text_list.is_null() {
+        return;
+    }
+    let Some(jnew) = jni.new_utf16_string(new) else {
+        return;
+    };
+    if jni
+        .call_bool(
+            text_list.raw(),
+            c"add",
+            c"(Ljava/lang/Object;)Z",
+            &[jvalue { l: jnew.raw() }],
+        )
+        .is_none()
+    {
+        return;
+    }
+    if jni.call_void(
+        event.raw(),
+        c"setFromIndex",
+        c"(I)V",
+        &[jvalue { i: from_index }],
+    ) && jni.call_void(
+        event.raw(),
+        c"setRemovedCount",
+        c"(I)V",
+        &[jvalue { i: removed_count }],
+    ) && jni.call_void(
+        event.raw(),
+        c"setAddedCount",
+        c"(I)V",
+        &[jvalue { i: added_count }],
+    ) {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_text_selection_changed(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    text: &str,
+    start: jint,
+    end: jint,
+) {
+    let item_count = utf16_len(text).min(i32::MAX as usize) as jint;
+    let Some(event) = new_event(
+        jni,
+        host,
+        pkg,
+        virtual_view_id,
+        EVENT_VIEW_TEXT_SELECTION_CHANGED,
+    ) else {
+        return;
+    };
+    let Some(text_list) = jni.call_obj(event.raw(), c"getText", c"()Ljava/util/List;", &[]) else {
+        return;
+    };
+    if text_list.is_null() {
+        return;
+    }
+    let Some(jtext) = jni.new_utf16_string(text) else {
+        return;
+    };
+    if jni
+        .call_bool(
+            text_list.raw(),
+            c"add",
+            c"(Ljava/lang/Object;)Z",
+            &[jvalue { l: jtext.raw() }],
+        )
+        .is_none()
+    {
+        return;
+    }
+    if jni.call_void(event.raw(), c"setFromIndex", c"(I)V", &[jvalue { i: start }])
+        && jni.call_void(event.raw(), c"setToIndex", c"(I)V", &[jvalue { i: end }])
+        && jni.call_void(
+            event.raw(),
+            c"setItemCount",
+            c"(I)V",
+            &[jvalue { i: item_count }],
+        )
+    {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_text_traversed(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    granularity: jint,
+    forward: bool,
+    segment_start: jint,
+    segment_end: jint,
+) {
+    let Some(event) = new_event(
+        jni,
+        host,
+        pkg,
+        virtual_view_id,
+        EVENT_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY,
+    ) else {
+        return;
+    };
+    let action = if forward {
+        ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+    } else {
+        ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY
+    };
+    if jni.call_void(
+        event.raw(),
+        c"setMovementGranularity",
+        c"(I)V",
+        &[jvalue { i: granularity }],
+    ) && jni.call_void(event.raw(), c"setAction", c"(I)V", &[jvalue { i: action }])
+        && jni.call_void(
+            event.raw(),
+            c"setFromIndex",
+            c"(I)V",
+            &[jvalue { i: segment_start }],
+        )
+        && jni.call_void(
+            event.raw(),
+            c"setToIndex",
+            c"(I)V",
+            &[jvalue { i: segment_end }],
+        )
+    {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_range_value_changed(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    event_type: jint,
+    range: Range,
+) {
+    let Some(event) = new_event(jni, host, pkg, virtual_view_id, event_type) else {
+        return;
+    };
+    if jni.call_void(event.raw(), c"setItemCount", c"(I)V", &[jvalue { i: 100 }])
+        && jni.call_void(
+            event.raw(),
+            c"setCurrentItemIndex",
+            c"(I)V",
+            &[jvalue { i: range.current_item_index() }],
+        )
+    {
+        send_completed_event(jni, host, &event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+fn send_scrolled(
+    jni: Jni<'_>,
+    host: jobject,
+    pkg: jobject,
+    virtual_view_id: jint,
+    x: Option<ScrollDimension>,
+    y: Option<ScrollDimension>,
+) {
+    let Some(event) = new_event(jni, host, pkg, virtual_view_id, EVENT_VIEW_SCROLLED) else {
+        return;
+    };
+    if !jni.call_void(
+        event.raw(),
+        c"setScrollable",
+        c"(Z)V",
+        &[jvalue { z: jbool(true) }],
+    ) {
+        return;
+    }
+    if let Some(x) = x {
+        if !jni.call_void(
+            event.raw(),
+            c"setScrollX",
+            c"(I)V",
+            &[jvalue { i: x.current }],
+        ) {
+            return;
+        }
+        // `setScrollDeltaX` was added in API 28; `call_void` clears `NoSuchMethodError` on API 26-27.
+        let _ = jni.call_void(
+            event.raw(),
+            c"setScrollDeltaX",
+            c"(I)V",
+            &[jvalue { i: x.delta }],
+        );
+        if let Some(max) = x.max
+            && !jni.call_void(event.raw(), c"setMaxScrollX", c"(I)V", &[jvalue { i: max }])
+        {
+            return;
+        }
+    }
+    if let Some(y) = y {
+        if !jni.call_void(
+            event.raw(),
+            c"setScrollY",
+            c"(I)V",
+            &[jvalue { i: y.current }],
+        ) {
+            return;
+        }
+        // `setScrollDeltaY` was added in API 28; `call_void` clears `NoSuchMethodError` on API 26-27.
+        let _ = jni.call_void(
+            event.raw(),
+            c"setScrollDeltaY",
+            c"(I)V",
+            &[jvalue { i: y.delta }],
+        );
+        if let Some(max) = y.max
+            && !jni.call_void(event.raw(), c"setMaxScrollY", c"(I)V", &[jvalue { i: max }])
+        {
+            return;
+        }
+    }
+    send_completed_event(jni, host, &event);
+}
+
+impl QueuedEvents {
+    /// Raises all queued Android `AccessibilityEvent`s on `host` on the UI thread.
+    ///
+    /// Any Java exception thrown while dispatching an event is cleared before continuing so a
+    /// framework error never triggers ART CheckJNI aborts.
+    ///
+    /// # Safety
+    /// `env` must be null or a valid UI-thread `JNIEnv*`, and `host` must be null or a live
+    /// `android.view.View` reference valid for this JNI call.
+    #[cfg(all(target_os = "android", feature = "android"))]
+    pub unsafe fn raise(self, env: *mut JNIEnv, host: jobject) {
+        if self.0.is_empty() || env.is_null() || host.is_null() {
+            return;
+        }
+        // SAFETY: caller guarantees `env` is a valid UI-thread `JNIEnv*`.
+        let Some(jni) = (unsafe { Jni::from_raw(env) }) else {
+            return;
+        };
+        if !is_accessibility_enabled(jni, host) {
+            return;
+        }
+        let Some(pkg) = get_package_name(jni, host) else {
+            return;
+        };
+        for event in self.0 {
+            match event {
+                QueuedEvent::Simple {
+                    virtual_view_id,
+                    event_type,
+                } => send_simple_event(jni, host, pkg.raw(), virtual_view_id, event_type),
+                QueuedEvent::WindowContentChanged { virtual_view_id } => {
+                    send_window_content_changed(jni, host, pkg.raw(), virtual_view_id);
+                }
+                QueuedEvent::TextChanged {
+                    virtual_view_id,
+                    old,
+                    new,
+                } => send_text_changed(jni, host, pkg.raw(), virtual_view_id, &old, &new),
+                QueuedEvent::TextSelectionChanged {
+                    virtual_view_id,
+                    text,
+                    start,
+                    end,
+                } => send_text_selection_changed(
+                    jni,
+                    host,
+                    pkg.raw(),
+                    virtual_view_id,
+                    &text,
+                    start,
+                    end,
+                ),
+                QueuedEvent::TextTraversed {
+                    virtual_view_id,
+                    granularity,
+                    forward,
+                    segment_start,
+                    segment_end,
+                } => send_text_traversed(
+                    jni,
+                    host,
+                    pkg.raw(),
+                    virtual_view_id,
+                    granularity,
+                    forward,
+                    segment_start,
+                    segment_end,
+                ),
+                QueuedEvent::Scrolled {
+                    virtual_view_id,
+                    x,
+                    y,
+                } => send_scrolled(jni, host, pkg.raw(), virtual_view_id, x, y),
+                QueuedEvent::RangeValueChanged {
+                    virtual_view_id,
+                    event_type,
+                    range,
+                } => send_range_value_changed(
+                    jni,
+                    host,
+                    pkg.raw(),
+                    virtual_view_id,
+                    event_type,
+                    range,
+                ),
+                QueuedEvent::InvalidateHost => {
+                    let _ = jni.call_void(host, c"invalidate", c"()V", &[]);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &[QueuedEvent] {
+        &self.0
+    }
+}

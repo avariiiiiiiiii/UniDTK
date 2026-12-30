@@ -13,6 +13,8 @@ use crate::fonts::collection::{FamilyId, FontCollection as Collection};
 use crate::fonts::fallback;
 use rune_core::{HashMap as FxHashMap, HashSet as FxHashSet};
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod async_load;
 pub use async_load::AsyncWaker;
 #[cfg(any(test, feature = "test-hooks"))]

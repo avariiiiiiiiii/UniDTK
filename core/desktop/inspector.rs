@@ -394,6 +394,7 @@ impl Inspector {
             "png" => {
                 let window = self.window.lock().map_err(|e| e.to_string())?.clone();
                 let _capture = self.capture.try_lock().map_err(|_| "screenshot already in progress")?;
+                #[cfg(windows)]
                 let (width, height, bytes, method) = if let Some(w) = window {
                     let (width, height, rgba) = w.capture_rgba()?;
                     let bytes = crate::desktop_host::encode_rgba_png(width, height, &rgba)?;
@@ -401,6 +402,12 @@ impl Inspector {
                 } else {
                     let (width, height, bytes) = crate::desktop_host::window_png(hwnd)?;
                     (width, height, bytes, "dwm-printwindow")
+                };
+                #[cfg(not(windows))]
+                let (width, height, bytes, method) = {
+                    let _ = window;
+                    let (width, height, bytes) = crate::desktop_host::window_png(hwnd)?;
+                    (width, height, bytes, "android-adb")
                 };
                 if bytes.len() > protocol::MAX_PNG { return Err("PNG exceeds the inspector limit".into()); }
                 Ok(json!({ "width": width, "height": height, "capture": method,

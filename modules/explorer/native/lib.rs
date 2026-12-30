@@ -4,6 +4,7 @@
 
 mod icons;
 mod model;
+mod tabs;
 mod view;
 
 use std::cell::{Cell, RefCell};
@@ -69,6 +70,13 @@ pub struct Explorer {
     pub(crate) last_viewport: Cell<(f32, f32)>,
     pub(crate) last_canvas: Cell<(f32, f32)>,
     pub(crate) last_radius: Cell<f32>,
+    /// The center pane's box as the last frame laid it out: the target of a tab's transition.
+    /// `None` until the overlay has been drawn once, so no transition starts for a box nobody
+    /// has seen yet.
+    pub(crate) last_pane: Cell<Option<Placement>>,
+    /// Where the overlay root and the tab strip's triggers were drawn, so a press unfolds the
+    /// pane from the tab it landed on (`r[shell.one-morph]`, `r[motion.clip-morph]`).
+    pub(crate) tracks: tabs::Tracked,
     is_open: bool,
     bootstrapped: bool,
     search_due: Option<Instant>,
@@ -88,6 +96,8 @@ impl Default for Explorer {
             last_viewport: Cell::new((720.0, 520.0)),
             last_canvas: Cell::new((1280.0, 720.0)),
             last_radius: Cell::new(14.0),
+            last_pane: Cell::new(None),
+            tracks: tabs::Tracked::default(),
             is_open: false,
             bootstrapped: false,
             search_due: None,
@@ -97,6 +107,18 @@ impl Default for Explorer {
 }
 
 impl Explorer {
+    /// Unfolds the center pane from the tab the user pressed (`r[shell.one-morph]`,
+    /// `r[motion.clip-morph]`): the clip starts at that tab's own drawn rectangle, projected
+    /// into the pane, and the shell's local morph grows it over the canonical
+    /// `calculateDuration` of the growth (`r[motion.no-hardcoded-ms]`, obeying reduced motion).
+    /// A press that arrives while the previous unfold still runs turns from the live clip
+    /// instead of restarting (`r[motion.reversal]`), which is what keeps A -> B -> C smooth.
+    fn pane_transition(&mut self, trigger: &str, act: &mut Act<'_>) {
+        let Some(target) = self.last_pane.get() else { return };
+        let origin = tabs::pane_origin(self.tracks.local(trigger), target);
+        act.open_transition(tabs::PANE_KEY, target, origin, tabs::TAB_RADIUS, 0.0);
+    }
+
     fn open_for_path(&mut self, raw_path: &str, act: &mut Act<'_>) {
         self.open_for_path_inner(raw_path, true, (1120.0, 680.0), act);
     }
@@ -170,6 +192,7 @@ impl Explorer {
             return;
         }
         self.clear_transient();
+        self.last_pane.set(None);
         {
             let mut m = self.model.borrow_mut();
             m.thumbs.clear();
@@ -331,13 +354,15 @@ impl Explorer {
         }
         self.list_offset.set((0.0, 0.0));
         act.tx.scroll_to_y("explorer-list-scroll", 0.0);
+        // The new tab takes the place of the `+` the user pressed, so the pane unfolds from there.
+        self.pane_transition(tabs::TAB_ADD_KEY, act);
         self.save_tabs(act);
         self.scan_active(act);
         act.redraw();
     }
 
     pub(crate) fn switch_tab(&mut self, idx: usize, act: &mut Act<'_>) {
-        let scroll_y = {
+        let (scroll_y, tab_id) = {
             let mut m = self.model.borrow_mut();
             if idx >= m.tabs.len() {
                 return;
@@ -354,21 +379,24 @@ impl Explorer {
             m.search_active = false;
             m.search_query.clear();
             m.bump();
-            m.tab().scroll_y
+            (m.tab().scroll_y, m.tab().id)
         };
         self.search_edit.replace_text("");
         self.list_offset.set((scroll_y, 0.0));
         act.tx.scroll_to_y("explorer-list-scroll", scroll_y);
+        self.pane_transition(&tabs::tab_key(tab_id), act);
         self.scan_active(act);
         act.redraw();
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, act: &mut Act<'_>) {
-        {
+        let (switch_to, closed) = {
             let mut m = self.model.borrow_mut();
             if idx >= m.tabs.len() {
                 return;
             }
+            let was_active = m.active_tab == idx;
+            let closed = m.tabs[idx].id;
             if m.tabs.len() == 1 {
                 let id = m.next_tab_id;
                 m.next_tab_id += 1;
@@ -385,6 +413,13 @@ impl Explorer {
             if let Some(menu) = m.context_menu.take() { m.context_menu_closing = Some(menu); act.close_popup("explorer-context-menu"); }
             m.renaming_path = None;
             m.bump();
+            // Only a closed active tab changes what the pane shows, and then it unfolds from
+            // the neighbour the user is left on.
+            (was_active.then(|| m.tab().id), closed)
+        };
+        self.tracks.forget(&tabs::tab_key(closed));
+        if let Some(id) = switch_to {
+            self.pane_transition(&tabs::tab_key(id), act);
         }
         self.save_tabs(act);
         self.scan_active(act);
@@ -1512,6 +1547,7 @@ impl Widget for Explorer {
 
     fn overlay_closed(&mut self, act: &mut Act<'_>) {
         self.is_open = false;
+        self.last_pane.set(None);
         let had_index = {
             let mut m = self.model.borrow_mut();
             m.picker = None;

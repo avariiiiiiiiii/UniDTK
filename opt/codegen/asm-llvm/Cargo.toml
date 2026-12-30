@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "udtk-asm-llvm"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+# Standalone Zero-LLVM compiler backend written in hand-crafted x86-64 assembly
+# (asm/ir_opt.S, asm/regalloc.S, asm/emit_x64.S, asm/emit_arm64.S) with zero-dependency
+# PE/COFF (.obj) and Android AArch64 ELF64 (.o) emitters and a Rust CLI/frontend driver.
+
+[[bin]]
+name = "udtk-asmc"
+path = "src/main.rs"
+
+[dependencies]

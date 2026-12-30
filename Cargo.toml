@@ -51,6 +51,7 @@ members = [
   "core/rune/rune-transfer",
   "core/rune/rune-unicode",
   "core/rune/rune-vector",
+  "core/rune/rune-vk-ffi",
   "core/rune/rune-webp",
   "core/rune/rune-win-com",
   "core/rune/rune-win32",
@@ -64,6 +65,7 @@ license = "MIT"
 
 [workspace.dependencies]
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
+libc = "0.2"
 procwatch = { path = "core/rune/procwatch" }
 raw-window-handle = "0.6"
 rune = { path = "core/rune/rune", default-features = false, features = ["unidtk-desktop"] }
@@ -103,6 +105,7 @@ rune-text-types = { path = "core/rune/rune-text-types" }
 rune-transfer = { path = "core/rune/rune-transfer", default-features = false }
 rune-unicode = { path = "core/rune/rune-unicode" }
 rune-vector = { path = "core/rune/rune-vector", default-features = false }
+rune-vk-ffi = { path = "core/rune/rune-vk-ffi" }
 rune-webp = { path = "core/rune/rune-webp" }
 rune-win-com = { path = "core/rune/rune-win-com" }
 rune-win32 = { path = "core/rune/rune-win32" }

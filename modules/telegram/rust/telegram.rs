@@ -1,14 +1,25 @@
 mod extras;
 mod interaction;
+// The Win32 worker host (pipes, JobObjects, CreateProcess) is Windows-only.
+#[cfg(windows)]
 mod worker_host;
+#[cfg(windows)]
 pub use worker_host::run_worker_stdio;
+
+/// Honest refusal while TDLib (arm64) for Android waits for Stage 5 of the
+/// porting plan. Returned by every non-`telegram_status` command.
+#[cfg(not(windows))]
+const TELEGRAM_STAGE5_ERROR: &str = "Telegram Android support is scheduled for Stage 5";
+
+#[cfg(not(windows))]
+const TELEGRAM_STAGE5_STATUS_MESSAGE: &str =
+    "Telegram on Android (TDLib arm64) is scheduled for Stage 5";
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use unidtk_api::settings::{ModuleSettings, SettingKind, SettingSpec};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{c_void, CStr, CString},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError}, Arc, Condvar, Mutex, OnceLock,
@@ -16,6 +27,9 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+// Only the Windows TDLib FFI marshals C strings.
+#[cfg(windows)]
+use std::ffi::{c_void, CStr, CString};
 
 /// Skip re-attempting `TdJson::load` for this long after a failure (status is
 /// polled every ~750ms while unauthorized; without a cooldown that storms
@@ -81,6 +95,7 @@ use windows::{
     },
 };
 
+#[cfg(windows)]
 extern "system" {
     fn FreeLibrary(hLibModule: windows::Win32::Foundation::HMODULE) -> i32;
 }
@@ -3489,6 +3504,7 @@ unidtk_api::module_commands! {
         write(long) "telegram_pin_message" "Pin a message" |this, request: TelegramPinMessageRequest| pin_message(&this.rt()?, request);
         write(long) "telegram_unpin_message" "Unpin a message" |this, request: TelegramPinMessageRequest| unpin_message(&this.rt()?, request);
         read_ui(long, parallel) "telegram_get_chat_pinned_message" "The pinned message of a chat" |this, chat_id: String, thread_id: Option<i64>| get_chat_pinned_message(&this.rt()?, chat_id, thread_id);
+        read_ui(long, parallel) "telegram_get_chat_pinned_messages" "Pinned messages of a chat, newest first" |this, chat_id: String, thread_id: Option<i64>, limit: Option<u32>| get_chat_pinned_messages(&this.rt()?, chat_id, thread_id, limit);
         write(long) "telegram_forward_messages" "Forward messages" |this, request: TelegramForwardMessagesRequest| forward_messages(&this.rt()?, request);
         write(long) "telegram_delete_chat_history" "Clear a chat's history" |this, request: TelegramDeleteChatHistoryRequest| delete_chat_history(&this.rt()?, request);
         write(long) "telegram_send_callback_query" "Press an inline button" |this, request: TelegramCallbackQueryRequest| send_callback_query(&this.rt()?, request);
@@ -4549,6 +4565,71 @@ pub fn get_chat_pinned_message(
             // down and retries once the transport can answer again.
             Err(format!("pinned message lookup failed: {err}"))
         }
+    }
+}
+
+/// How many pinned messages the pin bar may page through. TDLib keeps the whole
+/// list server-side; the bar only needs the newest few to offer "next pin".
+pub const MAX_PINNED_MESSAGES: u32 = 8;
+
+/// The pinned messages of a chat or forum topic, newest first, for the pin bar's
+/// multi-pin navigation. `getChatPinnedMessage` answers with one message only, so
+/// this asks the pinned search filter — the same query the topic branch of
+/// [`get_chat_pinned_message`] already uses.
+pub fn get_chat_pinned_messages(
+    runtime: &TelegramRuntime,
+    chat_id: String,
+    thread_id: Option<i64>,
+    limit: Option<u32>,
+) -> Result<Vec<TelegramMessage>, String> {
+    let inner = &runtime.inner;
+    if !ensure_started(inner)?.authorized {
+        return Err("Telegram is not authorized".into());
+    }
+    let cid = parse_chat_id(&chat_id);
+    let limit = clamp_pinned_limit(limit);
+    let mut req = json!({
+        "@type": "searchChatMessages",
+        "chat_id": cid,
+        "query": "",
+        "from_message_id": 0,
+        "offset": 0,
+        "limit": limit,
+        "filter": { "@type": "searchMessagesFilterPinned" }
+    });
+    if let Some(topic_id) = thread_id.filter(|&id| id != 0) {
+        req["topic_id"] = json!({ "@type": "messageTopicForum", "forum_topic_id": topic_id });
+    }
+    match td_request(inner, req, CHAT_PINNED_REQUEST_TIMEOUT) {
+        Ok(res) => {
+            let Some(found) = res["messages"].as_array() else {
+                return Ok(Vec::new());
+            };
+            let thread = thread_id.filter(|&id| id != 0);
+            let mut guard = inner.lock().unwrap();
+            let mut pins: Vec<TelegramMessage> = found
+                .iter()
+                .filter(|msg| {
+                    thread.is_none_or(|topic| thread_id_from_message(msg).is_none_or(|id| id == topic))
+                })
+                .map(|msg| guard.parse_message(msg))
+                .collect();
+            pins.truncate(limit as usize);
+            Ok(pins)
+        }
+        Err(err) if is_no_pinned_message_error(&err) => Ok(Vec::new()),
+        Err(err) => {
+            throttle_pin_error_log(inner, &chat_id, &err);
+            Err(format!("pinned message lookup failed: {err}"))
+        }
+    }
+}
+
+/// A client-supplied page size never asks TDLib for an unbounded pinned list.
+fn clamp_pinned_limit(limit: Option<u32>) -> u32 {
+    match limit {
+        None | Some(0) => MAX_PINNED_MESSAGES,
+        Some(n) => n.min(MAX_PINNED_MESSAGES),
     }
 }
 
@@ -6603,6 +6684,14 @@ impl TdJson {
     fn load(_path: Option<String>) -> Result<Self, String> {
         Err("TDLib dynamic loading is implemented for Windows builds only".into())
     }
+
+    fn send(&self, _request: &str) -> Result<(), String> {
+        Err(TELEGRAM_STAGE5_ERROR.into())
+    }
+
+    fn receive(&self, _timeout: f64) -> Result<Option<String>, String> {
+        Err(TELEGRAM_STAGE5_ERROR.into())
+    }
 }
 
 fn parse_chat(chat: &Value) -> TelegramChat {
@@ -7941,6 +8030,23 @@ pub fn create_module() -> Box<dyn unidtk_api::Module> {
     Box::new(TelegramModule::new())
 }
 
+/// `telegram_status` on Android: a valid, honest disconnected snapshot in the
+/// same shape as [`TelegramStatus`] (camelCase), while TDLib (arm64) waits for
+/// Stage 5 of the Android plan.
+#[cfg(not(windows))]
+fn telegram_android_status() -> serde_json::Value {
+    json!({
+        "mode": "unavailable",
+        "authorized": false,
+        "authState": "unavailable",
+        "authHint": TELEGRAM_STAGE5_STATUS_MESSAGE,
+        "activeAccountId": "",
+        "accounts": [],
+        "connectionState": "unavailable",
+        "message": TELEGRAM_STAGE5_STATUS_MESSAGE,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8084,6 +8190,14 @@ mod tests {
         assert!(!is_no_pinned_message_error("400: Chat not found"));
         assert!(!is_no_pinned_message_error("1404: something"));
         assert!(!is_no_pinned_message_error("request timed out"));
+    }
+
+    #[test]
+    fn pinned_page_size_is_always_bounded() {
+        assert_eq!(clamp_pinned_limit(None), MAX_PINNED_MESSAGES);
+        assert_eq!(clamp_pinned_limit(Some(0)), MAX_PINNED_MESSAGES);
+        assert_eq!(clamp_pinned_limit(Some(3)), 3);
+        assert_eq!(clamp_pinned_limit(Some(500)), MAX_PINNED_MESSAGES);
     }
 
     #[test]
@@ -8437,11 +8551,25 @@ impl unidtk_api::Module for TelegramModule {
         &["vpn"]
     }
 
+    // On non-Windows the Stage-5 early return makes the Windows-only init
+    // body unreachable by design; the lint is silenced for that cfg only in
+    // spirit — on Windows nothing here is unreachable.
+    #[cfg_attr(not(windows), allow(unreachable_code))]
     fn init(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
         if ctx.is_diagnostic() {
             self.diagnostic.store(true, Ordering::Release);
             // In diagnostics mode, check the config from the database without starting the C++ TDLib
             let _cfg = load_config_from_db(&*ctx.db());
+            return Ok(());
+        }
+        // Android: TDLib (arm64) is deferred to Stage 5. The module stays
+        // inert — no runtime, no worker, no TDLib load attempts — and
+        // `dispatch` answers the honest Stage-5 snapshot and refusals.
+        #[cfg(not(windows))]
+        {
+            unidtk_api::log(
+                "telegram: TDLib (arm64) on Android is scheduled for Stage 5 — module inert",
+            );
             return Ok(());
         }
 
@@ -8591,6 +8719,19 @@ impl unidtk_api::Module for TelegramModule {
     }
 
     fn dispatch(&self, cmd: &str, args: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+        // Android: no TDLib yet (Stage 5). Answer the status snapshot from here
+        // and refuse everything else honestly, without touching the machinery.
+        #[cfg(not(windows))]
+        {
+            let _ = args;
+            if !Self::COMMANDS.iter().any(|spec| spec.name == cmd) {
+                return None;
+            }
+            if cmd == "telegram_status" {
+                return Some(Ok(telegram_android_status()));
+            }
+            return Some(Err(TELEGRAM_STAGE5_ERROR.into()));
+        }
         #[cfg(windows)]
         if let Some(host) = self.worker_host() {
             if !Self::COMMANDS.iter().any(|spec| spec.name == cmd) {
@@ -8667,7 +8808,8 @@ impl unidtk_api::Module for TelegramModule {
                 }
             };
         }
-        self.dispatch_command(cmd, args)
+        #[cfg(windows)]
+        return self.dispatch_command(cmd, args);
     }
 
     /// The connection state, not a log of transitions.

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use unidtk_api::ModuleDb;
 
+mod android;
 mod book;
 mod host;
 mod splash;
@@ -73,7 +74,7 @@ fn find_sibling_unidtk() -> Option<PathBuf> {
         }
     }
     if let Some(root) = find_repo_root() {
-        for sub in ["target/release/unidtk.exe", "target/debug/unidtk.exe"] {
+        for sub in ["target/windows/release/unidtk.exe", "target/windows/debug/unidtk.exe"] {
             let p = root.join(sub);
             if p.is_file() {
                 return Some(p);
@@ -278,6 +279,10 @@ fn invoke_cmd(args: &[String]) -> Result<String, String> {
 }
 
 fn logs_cmd(args: &[String]) -> Result<String, String> {
+    // `-android` reads the device log instead of the local redb journal.
+    if args.iter().any(|a| a == "-android" || a == "--android") {
+        return android::logs_android(80);
+    }
     let mut limit = 50u64;
     let mut since: Option<u64> = None;
     let mut level: Option<String> = None;
@@ -514,7 +519,19 @@ fn native_host_ping_verdict(ping_result: &serde_json::Value) -> Result<String, S
 }
 
 fn shot_cmd(args: &[String]) -> Result<String, String> {
-    host::shot(args)
+    // `-android` captures the device screen over adb; `-windows` is a no-op
+    // selector for symmetry. Both select the native Windows host.
+    let android = args.iter().any(|a| a == "-android" || a == "--android");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "-windows" | "--windows" | "-android" | "--android"))
+        .cloned()
+        .collect();
+    if android {
+        android::shot_android(&filtered)
+    } else {
+        host::shot(&filtered)
+    }
 }
 
 /// The application's own command surface, queried from `unidtk.exe --cli-manifest`
@@ -527,7 +544,7 @@ fn cli_commands() -> serde_json::Value {
     serde_json::json!([
                 { "name": "doctor", "args": "[-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]", "desc": "Run non-destructive subsystem, module, environment, and IPC diagnostics" },
                 { "name": "invoke", "args": "<cmd> [json-args]", "desc": "Invoke module or kernel IPC command directly" },
-                { "name": "logs", "args": "[--limit N] [--since ID] [--level LEVEL] [--source SOURCE]", "desc": "Read log records from redb" },
+                { "name": "logs", "args": "[-windows|--windows] [-android|--android] [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]", "desc": "Read log records from redb (Windows) or the device logcat (Android)" },
                 { "name": "gui", "args": "[--json] [--force] [--host] <step>...", "desc": "Drive the native desktop host: tree | click:<key-or-path> | drag:<key-or-path>:<dx>:<dy>" },
                 { "name": "shot", "args": "[path] [--output path] [--json] [-q]", "desc": "Capture a native host screenshot (PNG via the host inspector), saves to Pictures/Screenshots by default" },
                 { "name": "cdp-list", "desc": "Retired WebView2 CDP command; points to `udtk host`" },
@@ -538,9 +555,9 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
                 { "name": "ota", "args": "[status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]", "desc": "Inspect OTA status, sign a GitHub Release ota-manifest.json with Ed25519, or verify a manifest" },
                 { "name": "doc", "args": "[--check]", "desc": "Render the project book and open it in the browser; --check finds what rotted in it" },
-                { "name": "build", "args": "[-j N]", "desc": "Build the release, make the installer, install and verify (stops and restarts the app)" },
+                { "name": "build", "args": "[-windows|--windows] [-android|--android] [-j N]", "desc": "Build the release, make the installer, install and verify (no flag = both platforms)" },
                 { "name": "stop", "desc": "Stop the running app (graceful quit, then force) so its files can be replaced" },
-                { "name": "run", "args": "[args...]", "desc": "Launch the app that sits next to this CLI" },
+                { "name": "run", "args": "[-windows|--windows] [-android|--android] [args...]", "desc": "Launch the app that sits next to this CLI (-android installs and starts the APK on a USB device)" },
                 { "name": "help", "args": "[--json]", "desc": "Print the command reference (--json emits a machine-readable manifest)" },
     ])
 }
@@ -641,20 +658,35 @@ fn prune_stale_resources(root: &std::path::Path, build_dir: &std::path::Path) {
     }
 }
 
-/// udtk build — single canonical release build: `cargo build --release --bins`,
+/// udtk build — single canonical release build. With no platform flag both
+/// platforms are built; `-windows` alone runs the NSIS install flow, `-android`
+/// alone builds the APK without touching the running Windows app.
+fn build_cmd(args: &[String]) -> Result<String, String> {
+    let (jobs, platforms, _rest, parse) = parse_build_args(args);
+    parse?;
+    let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let mut out = String::new();
+    if platforms.windows {
+        out.push_str(&build_windows(&root, jobs)?);
+        out.push('\n');
+    }
+    if platforms.android {
+        out.push_str(&android::build_android(&root, jobs)?);
+    }
+    Ok(out)
+}
+
+/// The Windows half of `udtk build`: `cargo build --release --bins`,
 /// standalone NSIS installer (`makensis`), silent per-machine install into
 /// `C:\Program Files\UniDTK`, SHA-256 verification, and live IPC restart gate.
-fn build_cmd(args: &[String]) -> Result<String, String> {
-    let (jobs, _rest, parse) = parse_build_jobs(args);
-    parse?;
+fn build_windows(root: &std::path::Path, jobs: Option<usize>) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("no current exe: {e}"))?;
     if exe.to_string_lossy().to_ascii_lowercase().contains("program files") {
         return Err(
-            "udtk build cannot self-build from Program Files (ACL). Run it from the checkout's target\\release\\udtk.exe"
+            "udtk build cannot self-build from Program Files (ACL). Run it from the checkout's target\\windows\\release\\udtk.exe"
                 .into(),
         );
     }
-    let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     // 0. stop the running app so its DLLs unlock; a build that cannot stop it
     // would fail later with an opaque "os error 32"
     stop_cmd().map_err(|e| format!("cannot start the build: {e}"))?;
@@ -667,7 +699,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     // cargo placed a fresh udtk.exe at the canonical path; drop the renamed
     // placeholder so the installer packs the new CLI, not our running copy.
     held_exe.release_for_new_build();
-    let release_dir = root.join("target/release");
+    let release_dir = root.join("target/windows/release");
     let _ = std::fs::create_dir_all(&release_dir);
     let _ = std::fs::remove_file(release_dir.join("libmpv-2.dll"));
     let _ = std::fs::remove_file(release_dir.join("unidtk-xray-core.exe"));
@@ -682,7 +714,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("cannot copy {}: {e}", wintun_src.display()))?;
         }
     } else if !release_dir.join("wintun.dll").exists() {
-        return Err(format!("{} is missing and target/release has no copy", wintun_src.display()));
+        return Err(format!("{} is missing and target/windows/release has no copy", wintun_src.display()));
     }
     let vpn_core_src = root.join("opt/singbox/sing-box.exe");
     if vpn_core_src.exists() {
@@ -698,7 +730,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     run_makensis(&root)?;
     // 3. install silently and prove by hashes
     let installer = find_installer(&root)
-        .ok_or_else(|| "installer not found under target/release/bundle/nsis".to_string())?;
+        .ok_or_else(|| "installer not found under target/windows/release/bundle/nsis".to_string())?;
     let programs_dir = program_files_install_dir();
     run_installer_and_verify(&installer, &release_dir, &programs_dir)?;
 
@@ -747,9 +779,9 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// Locate the newly built NSIS installer under `target/release/bundle/nsis/`.
+/// Locate the newly built NSIS installer under `target/windows/release/bundle/nsis/`.
 fn find_installer(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let nsis_dir = root.join("target/release/bundle/nsis");
+    let nsis_dir = root.join("target/windows/release/bundle/nsis");
     let Ok(entries) = std::fs::read_dir(&nsis_dir) else {
         return None;
     };
@@ -886,7 +918,7 @@ fn run_installer_and_verify(
 /// The running `udtk.exe` moved aside so cargo can relink it. Dropping the guard
 /// moves it back unless a successful build replaced it (`release_for_new_build`),
 /// so a failed step after the build, a `?` or a panic cannot leave
-/// `target\release` without a runnable CLI.
+/// `target\windows\release` without a runnable CLI.
 struct HeldExe {
     exe: std::path::PathBuf,
     held: std::path::PathBuf,
@@ -1022,43 +1054,76 @@ fn list_processes_from(dir: &std::path::Path) -> Vec<u32> {
         .collect()
 }
 
-/// Parse `-j N` (or `--jobs=N`) out of `udtk build ...`.
-fn parse_build_jobs(args: &[String]) -> (Option<usize>, Vec<String>, Result<(), String>) {
+/// The platform selection for `udtk build`: which native binaries cargo
+/// produces in one pass. Windows builds the desktop bins; Android cross-
+/// compiles the `aarch64-linux-android` cdylib and packages the APK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BuildPlatforms {
+    windows: bool,
+    android: bool,
+}
+
+/// Parse `-j N` (or `--jobs=N`) plus the platform selectors out of
+/// `udtk build ...`. With no selector the build covers both platforms.
+fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<String>, Result<(), String>) {
     let mut jobs: Option<usize> = None;
+    let mut windows = false;
+    let mut android = false;
     let mut rest = Vec::new();
-    let mut it = args.iter().skip(1);
+    let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-j" | "--jobs" => match it.next() {
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) if n >= 1 => jobs = Some(n),
-                    _ => return (jobs, rest, Err(format!("bad job count: {v}"))),
-                },
-                None => return (jobs, rest, Err("`-j` requires a number".into())),
-            },
-            _ => {
-                if let Some(stripped) = a.strip_prefix("--jobs=") {
-                    match stripped.parse::<usize>() {
-                        Ok(n) if n >= 1 => jobs = Some(n),
-                        _ => return (jobs, rest, Err(format!("bad job count: {a}"))),
+                    _ => {
+                        return (
+                            jobs,
+                            BuildPlatforms { windows, android },
+                            rest,
+                            Err(format!("bad job count: {v}")),
+                        )
                     }
-                } else {
-                    rest.push(a.clone());
+                },
+                None => {
+                    return (
+                        jobs,
+                        BuildPlatforms { windows, android },
+                        rest,
+                        Err("`-j` requires a number".into()),
+                    )
                 }
-            }
+            },
+            "-windows" | "--windows" => windows = true,
+            "-android" | "--android" => android = true,
+            _ => rest.push(a.clone()),
         }
     }
-    (jobs, rest, Ok(()))
+    // No selector at all means "build both"; any selector narrows the build.
+    if !windows && !android {
+        windows = true;
+        android = true;
+    }
+    (
+        jobs,
+        BuildPlatforms { windows, android },
+        rest,
+        Ok(()),
+    )
 }
 
 /// udtk run — launch the application that sits **next to this CLI**.
 ///
 /// No searching the repository and no legacy name: the application and the CLI
 /// always sit in one directory, the installed one (`C:\Program Files\UniDTK`) or
-/// the built one (`target\release` in a dev run). Launching "some" binary found
+/// the built one (`target\windows\release` in a dev run). Launching "some" binary found
 /// nearby is not allowed: that is exactly how an old `shell.exe` once started
 /// from an already deleted `target`.
 fn run_cmd(args: &[String]) -> Result<String, String> {
+    // `-android` runs the APK on a USB device instead of the Windows app.
+    if args.iter().any(|a| a == "-android" || a == "--android") {
+        return android::run_android();
+    }
     let install = install_dir();
     let exe = install.join("unidtk.exe");
     if !exe.is_file() {
@@ -1126,6 +1191,9 @@ fn run_cargo_build_release(jobs: Option<usize>) -> Result<String, String> {
     if let Some(n) = jobs {
         cmd.env("CARGO_BUILD_JOBS", n.to_string());
     }
+    // Windows cargo always writes into `target/windows/release/`, symmetric
+    // with `target/android/release/` for the Android build.
+    cmd.env("CARGO_TARGET_DIR", toolchain.parent().unwrap_or(&toolchain).join("target").join("windows"));
     cmd.creation_flags(NO_WINDOW);
     let status = cmd.status().map_err(|e| format!("cargo failed: {e}"))?;
     if status.success() {
@@ -1181,7 +1249,12 @@ fn run_makensis(root: &std::path::Path) -> Result<String, String> {
     if !script.is_file() {
         return Err(format!("NSIS script not found at {}", script.display()));
     }
-    let bundle_dir = root.join("target").join("release").join("bundle").join("nsis");
+    let bundle_dir = root
+        .join("target")
+        .join("windows")
+        .join("release")
+        .join("bundle")
+        .join("nsis");
     std::fs::create_dir_all(&bundle_dir)
         .map_err(|e| format!("cannot create {}: {e}", bundle_dir.display()))?;
     let ver_define = format!("/DPRODUCT_VERSION={}", env!("CARGO_PKG_VERSION"));
@@ -1458,7 +1531,7 @@ fn find_repo_root() -> Option<std::path::PathBuf> {
 ///
 /// The tasks start the application and the VPN helper **from where they are
 /// installed**, so the substitution follows the CLI's own directory:
-/// `C:\Program Files\UniDTK` in the installed copy, `target\release` in a dev
+/// `C:\Program Files\UniDTK` in the installed copy, `target\windows\release` in a dev
 /// run. The task templates hold no hardcoded absolute paths.
 fn install_dir() -> std::path::PathBuf {
     unidtk_api::paths::install_dir()
@@ -1466,7 +1539,7 @@ fn install_dir() -> std::path::PathBuf {
 
 /// `C:\Program Files\UniDTK`, where the NSIS installer puts the program in
 /// perMachine mode. `udtk build` needs this explicit path to verify the install
-/// in a dev run, where the CLI itself lies in `target\release` with no installed
+/// in a dev run, where the CLI itself lies in `target\windows\release` with no installed
 /// application next to it.
 fn program_files_install_dir() -> std::path::PathBuf {
     let root = std::env::var("PROGRAMFILES")
@@ -1640,7 +1713,7 @@ fn tasks_cmd(args: &[String]) -> Result<String, String> {
         }
         "register" => {
             // The tasks always start the installed copy (Program Files), even
-            // when the CLI runs from `target\release`: a development path never
+            // when the CLI runs from `target\windows\release`: a development path never
             // reaches the scheduler. Nothing is copied anywhere; a second copy of
             // the same binary next to the data would drift to another version.
             let install = program_files_install_dir();
@@ -1827,7 +1900,7 @@ fn write_user_path(new: &str) -> Result<(), String> {
 fn path_cmd(args: &[String]) -> Result<String, String> {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
     // Only the installed copy (Program Files) goes on PATH, wherever the CLI
-    // was started from: a dev build from `target/release` never does. No copies
+    // was started from: a dev build from `target/windows/release` never does. No copies
     // of `udtk.exe` in the data directory: two copies drift apart in version.
     let bin_dir = program_files_install_dir();
     match sub {
@@ -2669,9 +2742,9 @@ fn help() -> String {
 USAGE:
   udtk doctor [-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]
   udtk invoke <cmd> [json-args]
-  udtk logs [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]
+  udtk logs [-windows|--windows] [-android|--android] [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]
   udtk gui [--json] [--force] [--host] <step>...   # tree | click:<key-or-path> | drag:<key-or-path>:<dx>:<dy>
-  udtk shot [path] [--output path] [--json] [-q]
+  udtk shot [-windows|--windows] [-android|--android] [path] [--output path] [--json] [-q]
   udtk host [run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|drag <x> <y> <dx> <dy>|desk <id> <field>=<value>...|quit]
   udtk doctor --host [-ping|-simulate]
   udtk help [--json]
@@ -2682,7 +2755,7 @@ USAGE:
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
   udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]
-  udtk build [-j N] | stop | run [args...]"
+  udtk build [-windows|--windows] [-android|--android] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
         .to_string()
 }
 
@@ -2914,6 +2987,49 @@ mod tests {
     }
 
     #[test]
+    fn build_args_default_to_both_platforms() {
+        let (jobs, platforms, rest, err) = super::parse_build_args(&[]);
+        assert!(err.is_ok());
+        assert_eq!(jobs, None);
+        assert!(platforms.windows && platforms.android);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn build_args_flag_selects_one_platform() {
+        let s = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (_, p, _, err) = super::parse_build_args(&s(&["-windows"]));
+        assert!(err.is_ok());
+        assert!(p.windows && !p.android);
+        let (_, p, _, err) = super::parse_build_args(&s(&["--windows"]));
+        assert!(err.is_ok());
+        assert!(p.windows && !p.android);
+        let (_, p, _, err) = super::parse_build_args(&s(&["-android"]));
+        assert!(err.is_ok());
+        assert!(!p.windows && p.android);
+        let (_, p, _, err) = super::parse_build_args(&s(&["--android"]));
+        assert!(err.is_ok());
+        assert!(!p.windows && p.android);
+        let (_, p, _, err) = super::parse_build_args(&s(&["-windows", "--android"]));
+        assert!(err.is_ok());
+        assert!(p.windows && p.android);
+    }
+
+    #[test]
+    fn build_args_jobs_and_flags_combine() {
+        let s = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (jobs, p, _, err) = super::parse_build_args(&s(&["-j", "4", "-android"]));
+        assert!(err.is_ok());
+        assert_eq!(jobs, Some(4));
+        assert!(!p.windows && p.android);
+        let (jobs, _, _, err) = super::parse_build_args(&s(&["-j", "0"]));
+        assert!(err.is_err());
+        assert_eq!(jobs, None);
+        let (_, _, _, err) = super::parse_build_args(&s(&["-j"]));
+        assert!(err.is_err());
+    }
+
+    #[test]
     fn the_held_exe_comes_back_unless_the_build_replaced_it() {
         let dir = std::env::temp_dir().join(format!("udtk-held-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2962,7 +3078,7 @@ mod tests {
     #[test]
     fn newest_installer_wins_over_an_old_one() {
         let root = std::env::temp_dir().join(format!("udtk_installer_{}", std::process::id()));
-        let nsis = root.join("target/release/bundle/nsis");
+        let nsis = root.join("target/windows/release/bundle/nsis");
         std::fs::create_dir_all(&nsis).unwrap();
         let old = nsis.join("Z_0.0.1-setup.exe");
         let new = nsis.join("A_0.0.2-setup.exe");
@@ -3025,7 +3141,7 @@ mod tests {
         let root = std::env::temp_dir().join("unidtk-prune-test");
         let _ = std::fs::remove_dir_all(&root);
         let modules = root.join("modules");
-        let release = root.join("target/release");
+        let release = root.join("target/windows/release");
         for (path, file) in [
             (modules.join("mp3-player/ui"), "widget.js"),
             (modules.join("backend-only/rust"), "mod.rs"),

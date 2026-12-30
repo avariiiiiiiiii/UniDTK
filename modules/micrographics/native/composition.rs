@@ -284,14 +284,19 @@ pub fn build_tokens(
     let method = weather.and_then(|w| w.location_method.as_deref());
     let approximate = matches!(method, Some("ip" | "coarse" | "default"))
         || weather.and_then(|w| w.accuracy_m).is_some_and(|a| a.is_finite() && a > PLACE_MIN_RADIUS_M);
+    // The desktop names the system that gave the fix. The native half is compiled per platform
+    // (`r[modules.vertical-slice]`), so an Android tablet must not describe a geolocation
+    // subsystem it does not have: the tablet's location comes from `LocationManager`, and its
+    // accessibility text and tooltips are read aloud.
+    let os = if cfg!(target_os = "android") { "Android" } else { "Windows" };
     let positioning = match method {
-        Some("ip") => "Оценка Windows по сети",
-        Some("coarse") => "Приблизительное место Windows",
-        Some("default") => "Место задано в Windows",
-        Some("wifi") => "Место Windows по Wi-Fi",
-        Some("cellular") => "Место Windows по сотовой сети",
-        Some("satellite") => "Место Windows по спутникам",
-        _ => "Местоположение Windows",
+        Some("ip") => format!("Оценка {os} по сети"),
+        Some("coarse") => format!("Приблизительное место {os}"),
+        Some("default") => format!("Место задано в {os}"),
+        Some("wifi") => format!("Место {os} по Wi-Fi"),
+        Some("cellular") => format!("Место {os} по сотовой сети"),
+        Some("satellite") => format!("Место {os} по спутникам"),
+        _ => format!("Местоположение {os}"),
     };
     let accuracy = weather
         .and_then(|w| w.accuracy_m)
@@ -674,6 +679,20 @@ pub fn build_tokens(
                 source,
             );
         }
+    } else {
+        // Not one observation has arrived yet: the module is still starting, or its backend never
+        // answered (`weather_current` errors until the first snapshot exists). Saying nothing here
+        // left a bare date that read as the whole panel — on the tablet that was `СР 30 ДЕК` and
+        // nothing else, with no hint that weather was still coming. The empty state says so, and
+        // the module's own `weather-update` event replaces it as soon as an observation lands.
+        push_text(
+            &mut result,
+            "geo:status".into(),
+            "geolocation",
+            AtomKind::Outline,
+            "ПОГОДА ЗАГРУЖАЕТСЯ".into(),
+            "Первое наблюдение ещё не пришло: панель обновится сама.".into(),
+        );
     }
 
     if !online {
@@ -1417,6 +1436,42 @@ mod tests {
                 style,
             );
             assert!(!suppressed.iter().any(|t| matches!(t.group.as_str(), "date" | "time" | "volume")));
+        }
+    }
+
+    #[test]
+    fn no_observation_yet_renders_an_explicit_state_instead_of_a_bare_date() {
+        let now = test_now();
+        // The Android panel showed `СР 30 ДЕК` and nothing else while the backend had no
+        // observation at all: silence read as "that is the whole widget".
+        let tokens = build_tokens(&now, None, None, true, &[], Style::Mechanical);
+        let status = tokens
+            .iter()
+            .find(|t| t.id == "geo:status")
+            .expect("an empty observation needs its own token");
+        assert_eq!(status.text, "ПОГОДА ЗАГРУЖАЕТСЯ");
+        assert!(tokens.iter().any(|t| t.id == "date:day"), "the date still renders");
+        // A real observation replaces it, so the two never coexist.
+        let weather = base_weather(now.unix_secs);
+        let with_weather = build_tokens(&now, Some(&weather), None, true, &[], Style::Mechanical);
+        assert!(!with_weather.iter().any(|t| t.text == "ПОГОДА ЗАГРУЖАЕТСЯ"));
+    }
+
+    #[test]
+    fn location_copy_names_the_platform_that_provided_the_fix() {
+        let now = test_now();
+        let mut weather = base_weather(now.unix_secs);
+        weather.location_method = Some("ip".into());
+        let tokens = build_tokens(&now, Some(&weather), None, true, &[], Style::Mechanical);
+        let title = tokens
+            .iter()
+            .find(|t| t.id == "weather:thermometer")
+            .map(|t| t.title.clone())
+            .expect("the temperature carries its source");
+        let os = if cfg!(target_os = "android") { "Android" } else { "Windows" };
+        assert!(title.contains(os), "{title} should name {os}");
+        if os == "Android" {
+            assert!(!title.contains("Windows"), "an Android panel must not talk about Windows");
         }
     }
 

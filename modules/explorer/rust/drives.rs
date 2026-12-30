@@ -1,5 +1,22 @@
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DriveInfo {
+    pub display: String,
+    pub path: String,
+    pub is_removable: bool,
+    pub total_space: Option<u64>,
+    pub free_space: Option<u64>,
+}
+
+/// The shell's parsing name of the Recycle Bin. `C:\$Recycle.Bin` is only its
+/// storage on one drive and is shown as "$Recycle.Bin"; this name is the folder
+/// Explorer shows.
+#[cfg(windows)]
+pub const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
+
+#[cfg(windows)]
 pub fn get_all_drives() -> Result<Vec<DriveInfo>, String> {
     let mut drives = Vec::new();
     let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
@@ -56,6 +73,106 @@ pub fn get_all_drives() -> Result<Vec<DriveInfo>, String> {
     Ok(drives)
 }
 
+/// Android: the shared storage root plus the standard quick-access folders,
+/// plus any mounted SD/USB volumes under `/storage/`.
+#[cfg(not(windows))]
+pub fn get_all_drives() -> Result<Vec<DriveInfo>, String> {
+    const STORAGE_ROOT: &str = "/storage/emulated/0";
+    let mut drives = Vec::new();
+
+    let (total_space, free_space) = statvfs_space(STORAGE_ROOT);
+    drives.push(DriveInfo {
+        display: "Внутренняя память".to_string(),
+        path: STORAGE_ROOT.to_string(),
+        is_removable: false,
+        total_space,
+        free_space,
+    });
+
+    // Quick places that exist on this device.
+    for (label, sub) in [
+        ("Download", "Download"),
+        ("Documents", "Documents"),
+        ("Pictures", "Pictures"),
+        ("Music", "Music"),
+        ("DCIM", "DCIM"),
+    ] {
+        let path = format!("{STORAGE_ROOT}/{sub}");
+        if std::path::Path::new(&path).is_dir() {
+            let (total, free) = statvfs_space(&path);
+            drives.push(DriveInfo {
+                display: label.to_string(),
+                path,
+                is_removable: false,
+                total_space: total,
+                free_space: free,
+            });
+        }
+    }
+
+    // Mounted SD cards and USB drives appear as `/storage/XXXX-XXXX/` (volume UUID)
+    // or `/storage/USB*` on some devices. Skip `emulated` (internal storage, already
+    // listed above) and `self` (per-user symlink to the same internal storage).
+    if let Ok(entries) = std::fs::read_dir("/storage") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "emulated" || name == "self" {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            // Skip symlinks that resolve back into /storage/emulated (e.g. /storage/sdcard).
+            if let Ok(resolved) = path.canonicalize() {
+                if resolved.starts_with("/storage/emulated") {
+                    continue;
+                }
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            let (total, free) = statvfs_space(&path_str);
+            let display = if name.starts_with("USB") || name.starts_with("usb") {
+                format!("USB Drive ({name})")
+            } else {
+                format!("SD Card ({name})")
+            };
+            drives.push(DriveInfo {
+                display,
+                path: path_str,
+                is_removable: true,
+                total_space: total,
+                free_space: free,
+            });
+        }
+    }
+
+    unidtk_api::log(format!("get_all_drives (android): {} entries", drives.len()));
+    Ok(drives)
+}
+
+/// Free/total bytes of the filesystem containing `path` via `statvfs(2)`.
+#[cfg(not(windows))]
+fn statvfs_space(path: &str) -> (Option<u64>, Option<u64>) {
+    use std::ffi::CString;
+    let Ok(c_path) = CString::new(path) else {
+        return (None, None);
+    };
+    // SAFETY: `statvfs` writes into a valid, properly-sized `libc::statvfs`.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return (None, None);
+    }
+    let block_size = stat.f_frsize as u64;
+    if block_size == 0 {
+        return (None, None);
+    }
+    let total = stat.f_blocks.saturating_mul(block_size);
+    let free = stat.f_bavail.saturating_mul(block_size);
+    (Some(total), Some(free))
+}
+
+#[cfg(windows)]
 pub fn get_raw_drive_letters() -> Result<Vec<String>, String> {
     let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     let mut drives = Vec::new();
@@ -70,10 +187,36 @@ pub fn get_raw_drive_letters() -> Result<Vec<String>, String> {
     Ok(drives)
 }
 
+#[cfg(not(windows))]
+pub fn get_raw_drive_letters() -> Result<Vec<String>, String> {
+    let mut roots = vec!["/storage/emulated/0".to_string()];
+    // Include mounted SD/USB volumes under /storage/ (same filtering as get_all_drives).
+    if let Ok(entries) = std::fs::read_dir("/storage") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "emulated" || name == "self" {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Ok(resolved) = path.canonicalize() {
+                if resolved.starts_with("/storage/emulated") {
+                    continue;
+                }
+            }
+            roots.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(roots)
+}
+
 pub fn get_unmounted_volumes() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
+#[cfg(windows)]
 pub fn is_removable_drive(drive: &str) -> bool {
     let normalized = if drive.ends_with('\\') || drive.ends_with('/') {
         drive.to_string()
@@ -92,6 +235,18 @@ pub fn is_removable_drive(drive: &str) -> bool {
     }
 }
 
+#[cfg(not(windows))]
+pub fn is_removable_drive(drive: &str) -> bool {
+    // On Android, anything under /storage/ that is not the emulated internal
+    // storage is a removable volume (SD card or USB drive).
+    let normalized = drive.trim_end_matches('/');
+    if normalized == "/storage/emulated/0" || normalized.starts_with("/storage/emulated/") {
+        return false;
+    }
+    normalized.starts_with("/storage/")
+}
+
+#[cfg(windows)]
 fn get_drive_space_info(drive_path: &str) -> (Option<u64>, Option<u64>) {
     let wide: Vec<u16> = std::ffi::OsString::from(drive_path)
         .encode_wide()
@@ -118,6 +273,7 @@ fn get_drive_space_info(drive_path: &str) -> (Option<u64>, Option<u64>) {
     }
 }
 
+#[cfg(windows)]
 fn get_network_remote_path(drive_letter: char) -> Option<String> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -161,6 +317,7 @@ fn get_network_remote_path(drive_letter: char) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 fn get_volume_label(drive_path: &str) -> Option<String> {
     let wide: Vec<u16> = std::ffi::OsString::from(drive_path)
         .encode_wide()
@@ -192,23 +349,10 @@ fn get_volume_label(drive_path: &str) -> Option<String> {
     None
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct DriveInfo {
-    pub display: String,
-    pub path: String,
-    pub is_removable: bool,
-    pub total_space: Option<u64>,
-    pub free_space: Option<u64>,
-}
-
-/// The shell's parsing name of the Recycle Bin. `C:\$Recycle.Bin` is only its
-/// storage on one drive and is shown as "$Recycle.Bin"; this name is the folder
-/// Explorer shows.
-pub const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
-
 /// The name Windows Explorer shows for a path or a shell parsing name, in the
 /// user's language: "Рабочий стол", "Корзина", "Локальный диск (C:)". `None` when
 /// the shell does not know it.
+#[cfg(windows)]
 pub fn shell_display_name(path: &str) -> Option<String> {
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
@@ -234,7 +378,22 @@ pub fn shell_display_name(path: &str) -> Option<String> {
     name.filter(|name| !name.is_empty())
 }
 
-#[cfg(test)]
+/// On Android there is no shell namespace; the last path component is the name.
+#[cfg(not(windows))]
+pub fn shell_display_name(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::shell_display_name;
 

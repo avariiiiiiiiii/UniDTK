@@ -6,6 +6,8 @@ use rune::el::El;
 use rune::runtime::{Cx, Env};
 use rune::{App, AppSpec, PointerButton, Runtime};
 use serde_json::{json, Value};
+use unidtk_shell::surface::project_origin;
+use unidtk_shell::widget::Placement;
 use unidtk_shell::{widget::WidgetType, Host};
 
 const CANVAS: (f32, f32) = (884.0, 704.0);
@@ -592,4 +594,177 @@ fn many_folder_tabs_stay_on_one_scrollable_row_without_overlapping_chats() {
         chats[1] >= tabs[1] + tabs[3] - 0.5,
         "folder tabs ({tabs:?}) must never overlap chat list ({chats:?})"
     );
+}
+
+#[test]
+fn a_folder_tab_feeds_its_own_drawn_rect_to_the_chat_list_morph() {
+    let mut host = fixture(false, true);
+    {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        tg.model.borrow_mut().take_folders(&json!({
+            "folders": [
+                { "id": 1, "title": "Работа", "unread": 2 },
+                { "id": 2, "title": "Новости", "unread": 0 }
+            ],
+            "mainChatListPosition": 0
+        }));
+    }
+    let mut rt = runtime(host, view);
+    let panel = rect(&rt, "telegram-panel-root");
+    let list = rect(&rt, "telegram-chat-scroll");
+    let target = Placement {
+        x: list[0] - panel[0],
+        y: list[1] - panel[1],
+        w: list[2],
+        h: list[3],
+    };
+    let tabs = [
+        ("telegram-tab:all", model::ChatListTab::All),
+        ("telegram-tab:folder:1", model::ChatListTab::Folder(1)),
+        ("telegram-tab:archive", model::ChatListTab::Archive),
+    ];
+    for (tab_key, _) in tabs {
+        let drawn = rect(&rt, tab_key);
+        assert!(
+            drawn[1] + drawn[3] <= list[1] + 0.5,
+            "{tab_key} must sit above the chat list ({drawn:?} vs {list:?})"
+        );
+        let local = Placement { x: drawn[0] - panel[0], y: drawn[1] - panel[1], w: drawn[2], h: drawn[3] };
+        // Every tab records the rectangle it was actually drawn at, and that is the rect the
+        // click hands to `Act::open_transition` -- not a guessed neighbouring patch.
+        let tracked = rt
+            .state
+            .widget_fixture_state::<Telegram>(ID)
+            .menu_anchor
+            .local_rect(tab_key)
+            .unwrap_or_else(|| panic!("{tab_key} never recorded its drawn rect"));
+        assert!(
+            (tracked.x - local.x).abs() <= 1.0
+                && (tracked.y - local.y).abs() <= 1.0
+                && (tracked.w - local.w).abs() <= 1.0
+                && (tracked.h - local.h).abs() <= 1.0,
+            "{tab_key} tracked {tracked:?} but drew {local:?}"
+        );
+        let origin = project_origin(local, target);
+        assert!(
+            (origin.y - target.y).abs() <= 1.0,
+            "{tab_key}: the clip starts on the chat list's top edge, got {origin:?} in {target:?}"
+        );
+        assert!(
+            origin.x >= target.x - 1.0 && origin.x + origin.w <= target.x + target.w + 1.0,
+            "{tab_key}: the projected origin stays inside the pane, got {origin:?}"
+        );
+    }
+    // Clicking a tab switches the list in place: the pane never resizes under the morph.
+    let folder_tab = point(&rt, "telegram-tab:folder:1");
+    click(&mut rt, folder_tab, PointerButton::Primary);
+    assert_eq!(
+        rt.state.widget_fixture_state::<Telegram>(ID).model.borrow().active_tab,
+        model::ChatListTab::Folder(1)
+    );
+    assert_same_rect(list, rect(&rt, "telegram-chat-scroll"));
+}
+
+#[test]
+fn chat_avatars_follow_the_theme_icon_mode() {
+    // `folderIcons: "mono"` (Nothing Classic) washes avatars toward the theme ink; Sea Glass
+    // keeps them in colour. Both come from the theme, never from a constant in the widget.
+    let classic = fixture(false, true);
+    assert!(classic.theme().folder_icons_mono, "Nothing Classic renders monochrome avatars");
+    let rt = runtime(classic, view);
+    assert_eq!(rect(&rt, "tg-header-av-slot")[2], 32.0);
+    let sea_glass = fixture(false, false);
+    assert!(!sea_glass.theme().folder_icons_mono, "Sea Glass keeps full-colour avatars");
+    let rt = runtime(sea_glass, view);
+    assert_eq!(rect(&rt, "tg-header-av-slot")[2], 32.0);
+    // The dock strip snaps its avatar to whole points, so a resizing card reuses one decode.
+    // It draws only while the card is still folded (`Widget::content`), hence the opening view.
+    let dock = runtime(fixture(false, false), opening);
+    let strip = rect(&dock, "telegram-strip:101");
+    assert_eq!(strip[2], strip[2].round(), "the dock avatar must be a whole number of points");
+}
+
+#[test]
+fn the_composer_plus_and_send_marks_are_centred_in_their_boxes() {
+    let rt = runtime(fixture(false, true), view);
+    let line = rect(&rt, "telegram-composer-row");
+    let field = rect(&rt, "telegram-composer-box");
+    let attach = rect(&rt, "telegram-attach-btn");
+    let send = rect(&rt, "telegram-send-btn");
+    for (name, part) in [("attach", attach), ("field", field), ("send", send)] {
+        assert!(within(line, part), "{name} {part:?} must stay inside the row {line:?}");
+    }
+    // Both round buttons sit on the field's last line, as Telegram draws them.
+    assert!((attach[1] + attach[3] - (field[1] + field[3])).abs() <= 1.0, "{attach:?} vs {field:?}");
+    assert!((send[1] + send[3] - (field[1] + field[3])).abs() <= 1.0, "{send:?} vs {field:?}");
+    // A vector mark is centred by construction; a font glyph would not be.
+    for (mark, button) in [("telegram-attach-glyph", attach), ("telegram-send-glyph", send)] {
+        let glyph = rect(&rt, mark);
+        let (gx, gy) = (glyph[0] + glyph[2] / 2.0, glyph[1] + glyph[3] / 2.0);
+        let (bx, by) = (button[0] + button[2] / 2.0, button[1] + button[3] / 2.0);
+        assert!((gx - bx).abs() <= 0.6 && (gy - by).abs() <= 0.6, "{mark} {glyph:?} is off centre in {button:?}");
+    }
+    assert!(field[2] > 200.0, "the field keeps the remaining width: {field:?}");
+    assert!((field[3] - 34.0).abs() <= 2.0, "one line keeps the 34 pt field: {field:?}");
+}
+
+#[test]
+fn a_video_message_reserves_its_media_box_before_the_poster_arrives() {
+    let mut rt = runtime(fixture(false, true), view);
+    let thread = rect(&rt, "telegram-thread-scroll");
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID).model.borrow_mut().take_messages(&json!([
+            {
+                "id": "1", "from": "fixture-bot", "canBeSaved": true, "text": "Клип", "time": "1767438000",
+                "attachmentKind": "video", "attachmentWidth": 1280, "attachmentHeight": 720,
+                "attachmentDuration": 42
+            }
+        ]));
+    });
+    advance(&mut rt);
+    let media = rect(&rt, "telegram-media:1");
+    assert!(
+        (media[2] - 320.0).abs() <= 1.0 && (media[3] - 180.0).abs() <= 1.0,
+        "the video keeps its panel-sized box: {media:?}"
+    );
+    // Nothing decoded yet, so the poster and its play badge are absent but the box is reserved.
+    assert!(rt.find("telegram-play-badge:1").is_none());
+    assert_same_rect(thread, rect(&rt, "telegram-thread-scroll"));
+}
+
+#[test]
+fn the_pin_bar_pages_through_several_pins_and_unpins_in_place() {
+    let mut host = fixture(false, true);
+    {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        let mut m = tg.model.borrow_mut();
+        let pins: Vec<Value> = ["1", "2", "3"]
+            .iter()
+            .map(|id| json!({ "id": id, "from": "fixture-bot", "text": format!("Закреп {id}"), "time": "1767438000" }))
+            .collect();
+        m.take_pins(&json!(pins));
+    }
+    let mut rt = runtime(host, view);
+    let thread = rect(&rt, "telegram-thread-scroll");
+    assert!(rt.find("telegram-pin-bar").is_some());
+    assert!(rt.find("telegram-pin-next").is_some());
+    // Without the message rights the bar offers no unpin control.
+    assert!(rt.find("telegram-pin-unpin").is_none());
+    assert_same_rect(thread, rect(&rt, "telegram-thread-scroll"));
+    let next = point(&rt, "telegram-pin-next");
+    click(&mut rt, next, PointerButton::Primary);
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        let m = tg.model.borrow();
+        assert_eq!(m.pin_index, 1, "the next-pin control pages the bar");
+        assert_eq!(m.pinned.as_ref().map(|pin| pin.id.as_str()), Some("2"));
+    }
+    assert_same_rect(thread, rect(&rt, "telegram-thread-scroll"));
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID).interaction.fixture_rights("2", json!({
+            "can_be_pinned": true
+        }));
+    });
+    advance(&mut rt);
+    assert!(rt.find("telegram-pin-unpin").is_some(), "a pin right reveals the unpin control");
 }

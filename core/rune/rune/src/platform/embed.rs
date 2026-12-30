@@ -773,6 +773,8 @@ pub use apple::prewarm;
 pub(crate) use erased::ErasedLayerHost;
 
 #[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
 pub(crate) use android::create_android_surface;
 
 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))))]

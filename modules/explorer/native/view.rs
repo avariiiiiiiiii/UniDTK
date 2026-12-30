@@ -16,6 +16,7 @@ use crate::model::{
     breadcrumbs, format_bytes, plural_items, CtxAction, DriveInfo, FileItem, Model, PickerMode,
     SearchHit, SortColumn, ThumbState, ViewMode, MY_PC,
 };
+use crate::tabs;
 use crate::Explorer;
 
 pub const SIDEBAR_W: f32 = 204.0;
@@ -74,9 +75,9 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let (w, h) = (v.frame.w, v.frame.h);
     let m = widget.model.borrow();
     let show_preview = m.show_preview && w >= 720.0;
-    let main_w = (w - SIDEBAR_W - if show_preview { PREVIEW_W } else { 0.0 }).max(240.0);
-    let bottom_h = if m.picker.is_some() { PICKER_BAR_H } else { STATUS_H };
-    let body_h = (h - TAB_BAR_H - TOOLBAR_H - bottom_h).max(160.0);
+    let pane = tabs::pane_rect(w, h, show_preview, m.picker.is_some());
+    let (main_w, body_h) = (pane.w, pane.h);
+    widget.last_pane.set(Some(pane));
     widget.last_viewport.set((main_w, body_h));
 
     let radius = theme.radius_surface;
@@ -88,8 +89,11 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let toolbar = render_toolbar(widget, v, &m, w, sep);
     let sidebar = render_sidebar(widget, v, &m, body_h, sep);
     let center = render_center(widget, v, &m, main_w, body_h, sep);
+    let (pane_frame, pane_state) = pane_morph(v, pane);
 
-    let mut mid = row().w(w).h(body_h).child(sidebar).child(center);
+    // The pane is the one part a tab press unfolds (`r[shell.one-morph]`): it keeps its slot in
+    // the body row and is drawn clipped by the morph's clip from the tab that opened it.
+    let mut mid = row().w(w).h(body_h).child(sidebar).child(el().w(main_w).h(body_h));
     if show_preview {
         mid = mid.child(render_preview(widget, v, &m, body_h, sep));
     }
@@ -106,7 +110,8 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
         .fill(bg)
         .border(1.0, border)
         .border_layout()
-        .clip_rounded(radius);
+        .clip_rounded(radius)
+        .on_drawn_layout_tx(track_root(v));
 
     if theme.glass_grain > 0.0 {
         shell = v.tile_grain(shell, (w, h), theme.glass_grain * 0.35);
@@ -117,6 +122,39 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
         .child(toolbar)
         .child(mid)
         .child(bottom)
+        .child(unidtk_shell::surface::clip_el("explorer-pane-clip", pane_frame, pane_state, center))
+}
+
+/// A whole-pane box: what the clip is before the first transition, and once it settles.
+fn full_pose(radius: f32) -> MorphPose {
+    MorphPose { clip: Clip { insets: [0.0; 4], radius }, progress: 1.0, opacity: 1.0, wash: 0.0, done: true, open: true }
+}
+
+/// The pane's morph frame and pose: the settled pane box, or the clip of the unfold that is
+/// running or folding (`r[motion.clip-morph]`, `r[motion.reversal]`). A settled morph is drawn
+/// at the pane's current box, which may have moved since it opened.
+fn pane_morph(v: &View<'_>, target: Placement) -> (Placement, MorphPose) {
+    match v.morph(tabs::PANE_KEY) {
+        Some((frame, pose)) if !(pose.done && pose.open) => (frame, pose),
+        _ => (target, full_pose(0.0)),
+    }
+}
+
+/// Remembers where the overlay root was drawn, so a trigger's window rectangle can be read in
+/// the frame's own coordinates when a press arrives (`r[shell.one-morph]`).
+fn track_root(v: &View<'_>) -> impl Fn(&mut unidtk_shell::Host, [f32; 4], &mut rune::Tx) + 'static {
+    v.on_drawn_layout::<Explorer>(|e, rect, act| {
+        e.tracks.root(rect);
+        act.tx.live_only();
+    })
+}
+
+/// Remembers where one trigger of the pane transition was drawn (a tab pill, the `+` button).
+fn track_trigger(v: &View<'_>, key: String) -> impl Fn(&mut unidtk_shell::Host, [f32; 4], &mut rune::Tx) + 'static {
+    v.on_drawn_layout::<Explorer>(move |e, rect, act| {
+        e.tracks.track(&key, rect);
+        act.tx.live_only();
+    })
 }
 
 fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
@@ -145,6 +183,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
             .border(1.0, bdr)
             .border_layout()
             .hover(theme.bg_elevated.alpha(if active { 0.14 } else { 0.07 }))
+            .on_drawn_layout_tx(track_trigger(v, tabs::tab_key(tab.id)))
             .on_press(v.on::<Explorer>(move |e, act| e.switch_tab(idx, act)))
             .child(v.svg(
                 if tab.path == MY_PC {
@@ -189,6 +228,7 @@ fn render_tab_bar(v: &View<'_>, m: &Model, w: f32, sep: Color) -> El {
         .items_center()
         .justify_center()
         .hover(theme.bg_elevated.alpha(0.1))
+        .on_drawn_layout_tx(track_trigger(v, tabs::TAB_ADD_KEY.to_string()))
         .child(v.svg(icons::PLUS, 14.0, ink.alpha(0.78)))
         .on_press(v.on::<Explorer>(|e, act| e.add_tab(MY_PC.to_string(), act)));
 

@@ -165,6 +165,7 @@ pub struct AiDj {
 
 impl AiDj {
     /// Ensure the ONNX session and model are loaded and ready.
+    #[cfg(windows)]
     pub fn ensure_session_ready(&self) -> Result<(), String> {
         ensure_ort_initialized()?;
         let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
@@ -178,6 +179,12 @@ impl AiDj {
             *guard = Some(session);
         }
         Ok(())
+    }
+
+    /// Android: ONNX Runtime is not available; AI DJ analysis is Windows-only.
+    #[cfg(not(windows))]
+    pub fn ensure_session_ready(&self) -> Result<(), String> {
+        Err("AI DJ ONNX unavailable on Android".to_string())
     }
 
     /// Create the engine on top of the module store: at runtime this is `ai_dj_store()`,
@@ -779,6 +786,7 @@ pub fn decode_audio_samples_30s(audio_path: &Path) -> Result<Vec<f32>, String> {
 }
 
 /// Extract full analysis from audio file: embedding, BPM, and key in a single decoding pass.
+#[cfg(windows)]
 pub fn extract_analysis(audio_path: &Path) -> Result<(Embedding, Option<f32>, Option<String>), String> {
     let samples = decode_audio_samples_30s(audio_path)?;
     const TARGET_SR: u32 = 16000;
@@ -792,8 +800,15 @@ pub fn extract_analysis(audio_path: &Path) -> Result<(Embedding, Option<f32>, Op
     Ok((embedding, bpm, key))
 }
 
+/// Android: ONNX inference is unavailable; report a clear error.
+#[cfg(not(windows))]
+pub fn extract_analysis(_audio_path: &Path) -> Result<(Embedding, Option<f32>, Option<String>), String> {
+    Err("AI DJ ONNX unavailable on Android".to_string())
+}
+
 /// Compute mel spectrogram matching MAEST / Audio Spectrogram Transformer specification.
 /// Returns shape: [target_frames (1876), n_mels (96)]
+#[cfg(windows)]
 fn compute_mel_spectrogram(
     samples: &[f32],
     sample_rate: u32,
@@ -872,6 +887,7 @@ fn compute_mel_spectrogram(
 }
 
 /// Create a simplified mel filterbank.
+#[cfg(windows)]
 fn create_mel_filterbank(n_mels: usize, fft_size: usize, sample_rate: u32) -> Vec<Vec<f32>> {
     let n_bins = fft_size / 2;
     let f_min = 0.0f32;
@@ -1111,13 +1127,19 @@ pub fn camelot_compatible(key1: &str, key2: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
 static ONNX_SESSION: std::sync::Mutex<Option<ort::session::Session>> = std::sync::Mutex::new(None);
 
 /// Unload the static ONNX session from memory to reclaim ~331MB working set after analysis.
+#[cfg(windows)]
 pub fn unload_session() {
     let mut guard = ONNX_SESSION.lock().unwrap_or_else(|p| p.into_inner());
     *guard = None;
 }
+
+/// Android: no ONNX session exists.
+#[cfg(not(windows))]
+pub fn unload_session() {}
 
 /// Verifies whether a given path points to a complete, valid ONNX model file:
 /// 1. The path exists and is a regular file.
@@ -1198,6 +1220,7 @@ pub fn find_model_path() -> Result<std::path::PathBuf, String> {
 /// maps ONNX Runtime or DirectML at process start. Downloads the official CPU DLL
 /// on demand into `%LOCALAPPDATA%\UniDTK\runtime\onnxruntime.dll` if absent and
 /// verifies its pinned SHA-256 before loading.
+#[cfg(windows)]
 fn ensure_ort_initialized() -> Result<(), String> {
     static ORT_INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     ORT_INIT
@@ -1217,6 +1240,7 @@ fn ensure_ort_initialized() -> Result<(), String> {
 }
 
 /// Run ONNX inference on mel spectrogram.
+#[cfg(windows)]
 fn run_onnx_inference(mel_spec: &[Vec<f32>]) -> Result<Vec<f32>, String> {
     if mel_spec.is_empty() {
         return Err("Mel spectrogram is empty".to_string());
@@ -1318,6 +1342,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn test_load_onnx_model() {
         ensure_ort_initialized().expect("onnxruntime.dll must load in repo tests");
@@ -1335,6 +1360,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_extract_analysis_real_audio() {
         let p = Path::new(r"C:\Users\admin\Music\qbc-music\Alex G\Forever [iu8Lh4xvx3g].m4a");

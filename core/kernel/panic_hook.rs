@@ -31,8 +31,7 @@ pub fn install_panic_hook() {
 }
 
 fn crash_log_path() -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("UniDTK").join("crash.log")
+    unidtk_api::paths::data_dir().join("crash.log")
 }
 
 fn format_panic(info: &std::panic::PanicHookInfo<'_>) -> String {

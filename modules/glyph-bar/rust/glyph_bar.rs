@@ -1,8 +1,13 @@
-//! Glyph Bar — system master volume (WASAPI IAudioEndpointVolume) for the LED strip.
+//! Glyph Bar — system master volume for the LED strip.
 //!
 //! Rust half of the `glyph-bar` vertical slice: logs via `unidtk_api::log` and
 //! publishes `system-volume` via `unidtk_api::emit`. No dependency on the kernel
 //! crate, none on other modules.
+//!
+//! Windows reads and writes WASAPI `IAudioEndpointVolume`. Android goes through
+//! the `unidtk_api::android_bridge` platform contract (`AudioManager` behind the
+//! core's JNI bridge), subscribes to the kernel's `android-volume-changed`
+//! event, and keeps a low-frequency poll as a fallback.
 
 use std::{
     sync::{
@@ -18,6 +23,12 @@ use serde::Serialize;
 const POLL: Duration = Duration::from_millis(120);
 /// Polls between looking up the default device again: about two seconds.
 const DEVICE_RECHECK_POLLS: u32 = 16;
+
+/// The Android fallback reading rate. One cheap local JNI integer read costs nothing next to the
+/// frames it saves, and at half a second a hardware volume key that the ROM forgot to broadcast
+/// still shows on the strip at once; nothing is published unless the value really moved.
+#[cfg(target_os = "android")]
+const ANDROID_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +60,7 @@ impl Drop for VolumeState {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn start() -> VolumeState {
     let stop = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
@@ -66,6 +78,117 @@ pub fn start() -> VolumeState {
     VolumeState {
         stop,
         threads: Mutex::new(threads),
+    }
+}
+
+/// Android: the bridge owns `AudioManager`. Publish the current level at once,
+/// forward hardware volume-key broadcasts (`android-volume-changed`, emitted by
+/// the kernel from `AudioManager` — `r[modules.contract-only]`, no JNI here),
+/// and keep a half-second poll as a fallback for missed broadcasts. The `stop`
+/// latch ends the poll and silences the event handler on shutdown.
+#[cfg(target_os = "android")]
+pub fn start() -> VolumeState {
+    let stop = Arc::new(AtomicBool::new(false));
+
+    emit_android_volume();
+
+    let event_stop = stop.clone();
+    unidtk_api::subscribe("android-volume-changed", move |_| {
+        if event_stop.load(Ordering::Relaxed) {
+            return;
+        }
+        emit_android_volume();
+    });
+
+    let mut threads = Vec::new();
+    if let Ok(thread) = thread::Builder::new()
+        .name("system-volume".to_string())
+        .spawn({
+            let stop = stop.clone();
+            move || android_poll_loop(stop)
+        })
+    {
+        threads.push(thread);
+    }
+
+    VolumeState {
+        stop,
+        threads: Mutex::new(threads),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_platform() -> Result<std::sync::Arc<dyn unidtk_api::android_bridge::AndroidPlatform>, String> {
+    unidtk_api::android_bridge::platform()
+        .ok_or_else(|| "Android platform bridge is not installed".into())
+}
+
+#[cfg(target_os = "android")]
+fn parse_volume_json(text: &str) -> Result<SystemVolume, String> {
+    let parsed: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("volume bridge returned invalid JSON: {error}"))?;
+    let level = parsed
+        .get("level")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("volume bridge returned no level")?;
+    let muted = parsed
+        .get("muted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Ok(SystemVolume {
+        level: level.min(100) as u8,
+        muted,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn emit_android_volume() {
+    match read_volume() {
+        Ok(volume) => unidtk_api::emit("system-volume", serde_json::json!(volume)),
+        Err(error) => unidtk_api::log(format!("glyph-bar: {error}")),
+    }
+}
+
+/// Publishes the level the device really holds and answers with it, so a write's
+/// caller reports the machine, not an assumption.
+#[cfg(target_os = "android")]
+fn publish_android_volume() -> Result<SystemVolume, String> {
+    let state = read_volume()?;
+    unidtk_api::emit("system-volume", serde_json::json!(state));
+    Ok(state)
+}
+
+/// Fallback poll: re-reads the bridge every [ANDROID_POLL] and publishes only
+/// real changes, so a broadcast that an OEM ROM withheld (ColorOS withholds
+/// `VOLUME_CHANGED_ACTION` from third-party launchers) heals itself at once.
+#[cfg(target_os = "android")]
+fn android_poll_loop(stop: Arc<AtomicBool>) {
+    let mut last: Option<SystemVolume> = None;
+    let mut last_error = false;
+    while !stop.load(Ordering::Relaxed) {
+        match read_volume() {
+            Ok(current) => {
+                if last != Some(current) {
+                    last = Some(current);
+                    unidtk_api::emit("system-volume", serde_json::json!(current));
+                }
+                last_error = false;
+            }
+            Err(error) => {
+                if !last_error {
+                    unidtk_api::log(format!("glyph-bar: volume poll error: {error}"));
+                    last_error = true;
+                }
+            }
+        }
+        // Interruptible sleep: stop is honored within 100 ms, not after a full poll.
+        let slices = (ANDROID_POLL.as_millis() / 100).max(1) as u32;
+        for _ in 0..slices {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -114,7 +237,7 @@ fn poll_loop(stop: Arc<AtomicBool>) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn poll_loop(_stop: Arc<AtomicBool>) {}
 
 // IPC commands are declared by the kernel, not here: `#[tauri::command]` places
@@ -127,6 +250,7 @@ pub fn get_system_volume() -> Result<SystemVolume, String> {
     read_volume()
 }
 
+#[cfg(windows)]
 pub fn set_system_volume(level: u8) -> Result<SystemVolume, String> {
     let clamped = level.min(100);
     with_endpoint(|endpoint| unsafe {
@@ -145,6 +269,32 @@ pub fn set_system_volume(level: u8) -> Result<SystemVolume, String> {
     read_volume()
 }
 
+/// Android: write through the bridge, then answer with the resulting state and
+/// publish it immediately so the glyph bar reflects the change without waiting
+/// for the next broadcast or poll. A refused write publishes the level the
+/// device really holds before the error, so the strip never keeps a level that
+/// never landed.
+#[cfg(target_os = "android")]
+pub fn set_system_volume(level: u8) -> Result<SystemVolume, String> {
+    let clamped = level.min(100);
+    let platform = android_platform()?;
+    if !platform.set_volume(clamped as i32) {
+        let _ = publish_android_volume();
+        let reason = format!(
+            "Android refused the volume write to {clamped} % (Do Not Disturb or a fixed-volume policy)"
+        );
+        unidtk_api::log(format!("glyph-bar: {reason}"));
+        return Err(reason);
+    }
+    // A non-zero index unmutes `STREAM_MUSIC` on Android by itself, so a refused
+    // explicit unmute must never discard the level that did land.
+    if clamped > 0 && !platform.set_muted(false) {
+        unidtk_api::log("glyph-bar: Android refused the unmute; the level itself was applied");
+    }
+    publish_android_volume()
+}
+
+#[cfg(windows)]
 pub fn set_system_mute(muted: bool) -> Result<SystemVolume, String> {
     with_endpoint(|endpoint| unsafe {
         endpoint
@@ -154,8 +304,26 @@ pub fn set_system_mute(muted: bool) -> Result<SystemVolume, String> {
     read_volume()
 }
 
+#[cfg(target_os = "android")]
+pub fn set_system_mute(muted: bool) -> Result<SystemVolume, String> {
+    let platform = android_platform()?;
+    if !platform.set_muted(muted) {
+        let _ = publish_android_volume();
+        let reason = format!("Android refused the mute write ({muted})");
+        unidtk_api::log(format!("glyph-bar: {reason}"));
+        return Err(reason);
+    }
+    publish_android_volume()
+}
+
+#[cfg(windows)]
 fn read_volume() -> Result<SystemVolume, String> {
     with_endpoint(read_endpoint)
+}
+
+#[cfg(target_os = "android")]
+fn read_volume() -> Result<SystemVolume, String> {
+    parse_volume_json(&android_platform()?.get_volume_json())
 }
 
 #[cfg(windows)]
@@ -173,7 +341,7 @@ fn read_endpoint(endpoint: &windows::Win32::Media::Audio::Endpoints::IAudioEndpo
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn read_endpoint(_endpoint: &()) -> Result<SystemVolume, String> {
     Err("system volume is only supported on Windows".into())
 }
@@ -233,7 +401,7 @@ fn with_endpoint<T>(f: impl FnOnce(&windows::Win32::Media::Audio::Endpoints::IAu
     f(&endpoint)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn with_endpoint<T>(_f: impl FnOnce(&()) -> Result<T, String>) -> Result<T, String> {
     Err("system volume is only supported on Windows".into())
 }

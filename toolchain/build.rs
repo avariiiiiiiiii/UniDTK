@@ -266,15 +266,19 @@ fn main() {
     lint_modules_integrity();
     lint_module_contracts();
     generate_module_table();
-    embed_windows_manifest();
-    println!("cargo:rerun-if-changed=../opt/tdlib-native/win32-x64");
-    println!("cargo:rerun-if-changed=../opt/onnxruntime");
-    println!("cargo:rerun-if-changed=../opt/singbox");
 
-    if let Ok(out_dir) = std::env::var("OUT_DIR") {
-        let out_path = Path::new(&out_dir);
-        if let Some(target_dir) = out_path.ancestors().nth(3) {
-            copy_native_binaries(target_dir);
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "windows".into());
+    if target_os == "windows" {
+        embed_windows_manifest();
+        println!("cargo:rerun-if-changed=../opt/tdlib-native/win32-x64");
+        println!("cargo:rerun-if-changed=../opt/onnxruntime");
+        println!("cargo:rerun-if-changed=../opt/singbox");
+
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let out_path = Path::new(&out_dir);
+            if let Some(target_dir) = out_path.ancestors().nth(3) {
+                copy_native_binaries(target_dir);
+            }
         }
     }
 }

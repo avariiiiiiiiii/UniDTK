@@ -117,10 +117,10 @@ impl LogStore {
         txn.commit().map_err(|e| e.to_string())
     }
 
-    /// Canonical path: `%LOCALAPPDATA%\UniDTK\unidtk_logs.redb`.
+    /// Canonical path: `%LOCALAPPDATA%\UniDTK\unidtk_logs.redb` on Windows, or
+    /// `<filesDir>/unidtk_logs.redb` on Android (`r[install.paths-in-one-place]`).
     pub fn default_path() -> PathBuf {
-        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("UniDTK").join("unidtk_logs.redb")
+        unidtk_api::paths::data_dir().join("unidtk_logs.redb")
     }
 
     /// Stored entry count (O(1) B-tree length; 0 before the first write).

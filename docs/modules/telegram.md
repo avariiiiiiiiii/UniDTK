@@ -177,7 +177,7 @@ The sidebar always stays visible. Selecting a known forum shows its topics in th
 
 `telegram_get_forum_topics` calls `getForumTopics` and returns the date, message and forum topic offsets together as `nextCursor`. The client merges pages by peer/topic identity and refuses a repeated cursor. A new search invalidates old results, clears the cursor, and waits briefly for the user to finish typing. Loading, no results and retry are distinct states. A timeout does not open a different conversation.
 
-An individual topic uses its actual `forum_topic_id`. History, older pages, search, jump, pinned messages, updates and outgoing messages must retain that topic. Topic rows are not selected by matching their title. The draft scope includes account, chat and topic. Returning from a topic restores its list, query and scroll offset.
+An individual topic uses its actual `forum_topic_id`. History, older pages, search, jump, pinned messages (`telegram_get_chat_pinned_messages`, newest first up to 8 with `1/N` stepping and unpinning), updates and outgoing messages must retain that topic. Topic rows are not selected by matching their title. The draft scope includes account, chat and topic. Returning from a topic restores its list, query and scroll offset.
 
 ## Step 6: Communities and subchats
 

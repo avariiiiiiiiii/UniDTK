@@ -146,6 +146,7 @@ impl AppState {
             }
         }
         let _ = self.player.set_pause(true);
+        crate::playback::player::stop_android_media_service_pub();
     }
 }
 

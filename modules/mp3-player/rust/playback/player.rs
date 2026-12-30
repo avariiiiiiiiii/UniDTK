@@ -11,6 +11,49 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Notify the Android media session (lockscreen / notification controls) about
+/// the current playback state. No-op on Windows and when no platform bridge is
+/// installed. Looks up title/artist from the library DB by track id.
+#[cfg(not(windows))]
+fn notify_android_media(db: &Database, state: &PlayerState) {
+    let Some(platform) = unidtk_api::android_bridge::platform() else {
+        return;
+    };
+    let (title, artist) = match state.current_track_id.as_deref() {
+        Some(id) => match db.get_track(id) {
+            Ok(Some(track)) => (
+                track.title.clone(),
+                track.artist.clone().unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+    let playing = state.running && !state.paused;
+    let duration_ms = (state.duration * 1000.0) as i64;
+    let position_ms = (state.time_pos * 1000.0) as i64;
+    platform.update_media_playback(&title, &artist, playing, duration_ms, position_ms);
+}
+
+#[cfg(windows)]
+fn notify_android_media(_db: &Database, _state: &PlayerState) {}
+
+/// Stop the Android media session service (on player stop / module shutdown).
+#[cfg(not(windows))]
+fn stop_android_media_service() {
+    if let Some(platform) = unidtk_api::android_bridge::platform() {
+        platform.stop_media_service();
+    }
+}
+
+#[cfg(windows)]
+fn stop_android_media_service() {}
+
+/// Public wrapper for `stop_android_media_service` (used by `commands::AppState::begin_shutdown`).
+pub fn stop_android_media_service_pub() {
+    stop_android_media_service();
+}
+
 /// AI DJ playback modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiDjMode {
@@ -137,6 +180,40 @@ impl PlayerManager {
                     }
                 }
             });
+
+        // Android lockscreen/notification media controls → player transport.
+        // Payload: {"action": "play"|"pause"|"toggle"|"next"|"prev"|"stop"}.
+        {
+            let pm = manager.clone();
+            unidtk_api::subscribe("android-media-control", move |payload| {
+                let action = payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match action {
+                    "play" => {
+                        let _ = pm.set_pause(false);
+                    }
+                    "pause" => {
+                        let _ = pm.set_pause(true);
+                    }
+                    "toggle" => {
+                        let _ = pm.toggle_pause();
+                    }
+                    "next" => {
+                        let _ = pm.next();
+                    }
+                    "prev" => {
+                        let _ = pm.previous();
+                    }
+                    "stop" => {
+                        let _ = pm.set_pause(true);
+                        stop_android_media_service();
+                    }
+                    _ => {}
+                }
+            });
+        }
 
         manager
     }
@@ -732,6 +809,7 @@ impl PlayerManager {
                 if let Ok(payload) = serde_json::to_value(&next) {
                     unidtk_api::emit("player-state", payload);
                 }
+                notify_android_media(&self.db, &next);
             }
         }
         state
@@ -956,6 +1034,7 @@ impl PlayerManager {
         };
         if should_stop {
             self.engine.stop();
+            stop_android_media_service();
         }
         self.mark_clock_paused();
         self.announce();

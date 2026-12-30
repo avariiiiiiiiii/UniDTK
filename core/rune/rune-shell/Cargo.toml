@@ -36,6 +36,9 @@ rune-transfer = { workspace = true }
 rune-win32 = { workspace = true }
 rune-window = { workspace = true, features = ["windows"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
 

@@ -1,16 +1,38 @@
-﻿# Linker override: rust-lld instead of MSVC link.exe (not guaranteed on PATH).
-# target-dir is automatic here (workspace root = this directory's parent).
+# Linker override: rust-lld instead of MSVC link.exe (not guaranteed on PATH).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "linker=rust-lld.exe", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
+# Android arm64-v8a: 16 KiB ELF page alignment required for Android 15/16 direct APK mmap.
+# No hardcoded NDK paths here (r[install.no-absolute-paths]): `udtk build -android`
+# (opt/cli/android.rs) discovers the NDK dynamically and passes
+# CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER, CC_aarch64_linux_android and
+# AR_aarch64_linux_android to Cargo; environment variables override any config value.
+# Size flags verified against NDK 27 aarch64-linux-android29-clang (LLD): all four are
+# accepted, LOAD segments stay 0x4000-aligned, and .dynsym exports (JNI_OnLoad) survive.
+# --gc-sections drops unreferenced sections (exported symbols are GC roots),
+# --icf=safe folds only address-insignificant identical functions (it correctly refuses
+# to fold exported functions), --as-needed drops unused DT_NEEDED entries.
+# `-Wl,-s` was verified safe for exports but is NOT added: the workspace
+# [profile.release] strip = true already strips .symtab post-link, keeping .dynsym.
+# A custom --version-script is NOT added: rustc already passes its own version script
+# for cdylib targets and a second one would conflict with it.
+[target.aarch64-linux-android]
+rustflags = [
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,--icf=safe",
+  "-C", "link-arg=-Wl,--as-needed",
+]
 
 # Release builds on this 15.7 GB machine: default cargo jobs (8) OOMs thin-LTO
 # (docs/udtk/ch14-build-step-by-step.md: measured commit exhaustion -> rustc "LLVM out of memory").
 # 2 is the safe default; `udtk build -j N` overrides via CARGO_BUILD_JOBS.
+# Uniform multi-OS target root: `target/windows` for host Windows, `target/android` for Android.
 # RUST_MIN_STACK: the `windows` crate overflows the default 2 MB thread stack
 # without it (same doc, "memory factors").
 [build]
 jobs = 2
+target-dir = "target/windows"
 
 [env]
 RUST_MIN_STACK = "134217728"

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  UniDTK emblem: one black rounded square, one white geometric "U" (two vertical strokes closed by
+  a single bottom arc). Two shapes, two colors, no gradients, no shadows - the Nothing-style
+  monochrome mark that survives any launcher mask at any density.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#000000"
+        android:pathData="M30,4 L78,4 A26,26 0 0 1 104,30 L104,78 A26,26 0 0 1 78,104 L30,104 A26,26 0 0 1 4,78 L4,30 A26,26 0 0 1 30,4 Z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,30 L34,58 A20,20 0 0 0 74,58 L74,30"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="11" />
+
+</vector>

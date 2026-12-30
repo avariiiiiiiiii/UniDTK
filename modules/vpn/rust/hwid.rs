@@ -19,6 +19,7 @@ pub fn hwid(secret: &str, host: &str) -> String {
 
 /// The model as a header may carry it: printable ASCII, at most 64 characters, and "PC"
 /// for the names firmware leaves when the maker filled in nothing.
+#[cfg(windows)]
 pub fn sanitize_model(raw: &str) -> String {
     let clean: String = raw.chars().filter(|c| (' '..='~').contains(c)).collect();
     let clean = clean.trim();
@@ -38,27 +39,85 @@ struct Device {
 static DEVICE: OnceLock<Device> = OnceLock::new();
 
 fn device() -> &'static Device {
-    DEVICE.get_or_init(|| {
-        // Never a hash of nothing: without the machine's id every such machine would share
-        // one device slot. The fallback is a random id the module keeps.
-        let secret = registry::string(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
-            .or_else(|| super::settings::store().ok().and_then(|store| store.device_secret().ok()))
-            .unwrap_or_else(random_secret);
-        let version = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        let os_version = match (
-            registry::dword(version, "CurrentMajorVersionNumber"),
-            registry::dword(version, "CurrentMinorVersionNumber"),
-            registry::string(version, "CurrentBuildNumber"),
-        ) {
-            (Some(major), Some(minor), Some(build)) => format!("{major}.{minor}.{build}"),
-            _ => "10.0".into(),
-        };
-        let model = sanitize_model(
-            &registry::string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName").unwrap_or_default(),
-        );
-        Device { secret, os_version, model }
-    })
+    DEVICE.get_or_init(read_device)
 }
+
+/// The machine this module runs on. On Windows the machine's own id, version and BIOS
+/// name are readable from the registry, and reading them is what keeps the device slot
+/// stable across reinstalls and a reset of the module's data.
+#[cfg(windows)]
+fn read_device() -> Device {
+    // Never a hash of nothing: without the machine's id every such machine would share
+    // one device slot. The fallback is a random id the module keeps.
+    let secret = registry::string(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
+        .or_else(|| super::settings::store().ok().and_then(|store| store.device_secret().ok()))
+        .unwrap_or_else(random_secret);
+    let version = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let os_version = match (
+        registry::dword(version, "CurrentMajorVersionNumber"),
+        registry::dword(version, "CurrentMinorVersionNumber"),
+        registry::string(version, "CurrentBuildNumber"),
+    ) {
+        (Some(major), Some(minor), Some(build)) => format!("{major}.{minor}.{build}"),
+        _ => "10.0".into(),
+    };
+    let model = sanitize_model(
+        &registry::string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName").unwrap_or_default(),
+    );
+    Device { secret, os_version, model }
+}
+
+/// Android has no registry at all: the secret is the one the module keeps in its own
+/// store (`device_secret()`), the version is the system's own release string, and the
+/// model is the product's name rather than a maker's of a tablet nobody sells.
+#[cfg(target_os = "android")]
+fn read_device() -> Device {
+    let secret = super::settings::store()
+        .ok()
+        .and_then(|store| store.device_secret().ok())
+        .unwrap_or_else(random_secret);
+    Device {
+        secret,
+        os_version: android_release(),
+        model: super::android_tun::DEVICE_MODEL.into(),
+    }
+}
+
+/// A host that is neither: same kept secret, no version to report.
+#[cfg(not(any(windows, target_os = "android")))]
+fn read_device() -> Device {
+    let secret = super::settings::store()
+        .ok()
+        .and_then(|store| store.device_secret().ok())
+        .unwrap_or_else(random_secret);
+    Device { secret, os_version: "unknown".into(), model: "PC".into() }
+}
+
+/// The Android release a provider's device list shows (`"16"`, or the API level when the
+/// release string is not readable), from the system's own properties.
+#[cfg(target_os = "android")]
+fn android_release() -> String {
+    let properties = std::fs::read_to_string("/system/build.prop").unwrap_or_default();
+    let value = |key: &str| {
+        properties
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    value("ro.build.version.release=")
+        .or_else(|| value("ro.build.version.sdk="))
+        .unwrap_or("Android")
+        .to_string()
+}
+
+/// What `x-device-os` says: the platform the tunnel runs on, not the transport.
+#[cfg(windows)]
+const DEVICE_OS: &str = "Windows";
+#[cfg(target_os = "android")]
+const DEVICE_OS: &str = "Android";
+#[cfg(not(any(windows, target_os = "android")))]
+const DEVICE_OS: &str = "Linux";
 
 /// 128 bits from the OS-seeded hasher, for a machine whose id cannot be read.
 pub fn random_secret() -> String {
@@ -93,15 +152,17 @@ pub fn headers(host: &str) -> Vec<(&'static str, String)> {
     let device = device();
     vec![
         ("x-hwid", hwid(&device.secret, host)),
-        ("x-device-os", "Windows".into()),
+        ("x-device-os", DEVICE_OS.into()),
         ("x-ver-os", device.os_version.clone()),
         ("x-device-model", device.model.clone()),
     ]
 }
 
 /// Values under `HKEY_LOCAL_MACHINE`, read from the 64-bit view whatever the process is.
+/// Windows only: no other platform has a registry, and no other platform's
+/// [`read_device`] asks for one.
+#[cfg(windows)]
 mod registry {
-    #[cfg(windows)]
     fn read(subkey: &str, value: &str, kind: windows::Win32::System::Registry::REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
         use windows::core::HSTRING;
         use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6464KEY};
@@ -125,7 +186,6 @@ mod registry {
         Some(data)
     }
 
-    #[cfg(windows)]
     pub fn string(subkey: &str, value: &str) -> Option<String> {
         let bytes = read(subkey, value, windows::Win32::System::Registry::RRF_RT_REG_SZ)?;
         let wide: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
@@ -134,20 +194,9 @@ mod registry {
         (!text.is_empty()).then(|| text.to_string())
     }
 
-    #[cfg(windows)]
     pub fn dword(subkey: &str, value: &str) -> Option<u32> {
         let bytes = read(subkey, value, windows::Win32::System::Registry::RRF_RT_REG_DWORD)?;
         bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    #[cfg(not(windows))]
-    pub fn string(_: &str, _: &str) -> Option<String> {
-        None
-    }
-
-    #[cfg(not(windows))]
-    pub fn dword(_: &str, _: &str) -> Option<u32> {
-        None
     }
 }
 

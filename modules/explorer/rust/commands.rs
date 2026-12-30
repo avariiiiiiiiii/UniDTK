@@ -108,7 +108,8 @@ impl unidtk_api::Module for ExplorerModule {
 
     /// Win+E opens the shell's Explorer over whatever is in front: every window is
     /// minimised first, so the overlay opens on the desktop, and Windows' own Explorer
-    /// never opens.
+    /// never opens. Android has no global keyboard hook; no hotkeys are registered.
+    #[cfg(windows)]
     fn hotkeys(&self) -> &'static [unidtk_api::HotkeySpec] {
         &[unidtk_api::HotkeySpec {
             id: "win_e",
@@ -125,6 +126,11 @@ impl unidtk_api::Module for ExplorerModule {
             event: "explorer-open",
             shows_desktop: true,
         }]
+    }
+
+    #[cfg(not(windows))]
+    fn hotkeys(&self) -> &'static [unidtk_api::HotkeySpec] {
+        &[]
     }
 }
 
@@ -216,6 +222,7 @@ pub struct UserPlace {
     pub kind: String,
 }
 
+#[cfg(windows)]
 pub fn get_user_places() -> Result<Vec<UserPlace>, String> {
     let mut places = Vec::new();
     let push = |places: &mut Vec<UserPlace>, name: &str, kind: &str, path: Option<std::path::PathBuf>| {
@@ -258,6 +265,36 @@ pub fn get_user_places() -> Result<Vec<UserPlace>, String> {
         }
     }
 
+    Ok(places)
+}
+
+/// Android: the standard shared-storage quick places that exist on the device.
+#[cfg(not(windows))]
+pub fn get_user_places() -> Result<Vec<UserPlace>, String> {
+    const ROOT: &str = "/storage/emulated/0";
+    let mut places = Vec::new();
+    for (name, sub, kind) in [
+        ("Внутренняя память", "", "storage"),
+        ("Download", "Download", "folder"),
+        ("Documents", "Documents", "folder"),
+        ("Pictures", "Pictures", "folder"),
+        ("Music", "Music", "folder"),
+        ("DCIM", "DCIM", "folder"),
+        ("Movies", "Movies", "folder"),
+    ] {
+        let path = if sub.is_empty() {
+            ROOT.to_string()
+        } else {
+            format!("{ROOT}/{sub}")
+        };
+        if std::path::Path::new(&path).is_dir() {
+            places.push(UserPlace {
+                name: name.to_string(),
+                path,
+                kind: kind.to_string(),
+            });
+        }
+    }
     Ok(places)
 }
 
@@ -349,6 +386,7 @@ pub fn copy_path(from: String, to: String) -> Result<(), String> {
     crate::files::copy_path(&from, &to)
 }
 
+#[cfg(windows)]
 pub fn open_terminal(path: String) -> Result<(), String> {
     let raw_path = path.trim();
     let target = if raw_path.is_empty() || raw_path == "::MY_PC::" {
@@ -394,6 +432,12 @@ pub fn open_terminal(path: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to start terminal: {e}"))?;
 
     Ok(())
+}
+
+/// Android: no system terminal to spawn; opening a terminal emulator is out of scope.
+#[cfg(not(windows))]
+pub fn open_terminal(_path: String) -> Result<(), String> {
+    Err("open_terminal is not supported on Android".to_string())
 }
 
 

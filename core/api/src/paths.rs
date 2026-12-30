@@ -14,24 +14,51 @@
 //! the layout, and moving the directories affects no module.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-/// The program directory: next to `unidtk.exe`.
+struct AndroidPaths {
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+    native_lib_dir: PathBuf,
+}
+
+static ANDROID_PATHS: OnceLock<AndroidPaths> = OnceLock::new();
+
+/// Installs Android runtime directories (`filesDir`, `cacheDir`, `nativeLibDir`) once from
+/// `JNI_OnLoad` before any module or core subsystem reads a path (`r[install.paths-in-one-place]`).
+pub fn init_android_paths(files_dir: PathBuf, cache_dir: PathBuf, native_lib_dir: PathBuf) {
+    let _ = ANDROID_PATHS.set(AndroidPaths {
+        files_dir,
+        cache_dir,
+        native_lib_dir,
+    });
+}
+
+/// The program directory: next to `unidtk.exe` on Windows, or `applicationInfo.nativeLibraryDir` on Android.
 ///
 /// It is only **read** from here (DLLs, sing-box, the helper, models). Under Program Files
 /// the directory is read-only, so any write here is a design error.
 pub fn install_dir() -> PathBuf {
+    if let Some(p) = ANDROID_PATHS.get() {
+        if !p.native_lib_dir.as_os_str().is_empty() {
+            return p.native_lib_dir.clone();
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The user data directory: `%LOCALAPPDATA%\UniDTK`, or the current directory if the
-/// known Windows folders are unavailable.
+/// The user data directory: `%LOCALAPPDATA%\UniDTK` on Windows, or `context.filesDir` on Android.
 ///
 /// Resolved via the Windows known-folder API (`dirs`), not via the `%LOCALAPPDATA%`
 /// variable: scheduler tasks launch processes in which this variable is not guaranteed.
 pub fn data_dir() -> PathBuf {
+    if let Some(p) = ANDROID_PATHS.get() {
+        let _ = std::fs::create_dir_all(&p.files_dir);
+        return p.files_dir.clone();
+    }
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("UniDTK");
     let _ = std::fs::create_dir_all(&dir);
@@ -39,9 +66,12 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Derived data that can be deleted as a whole:
-/// `%LOCALAPPDATA%\UniDTK\cache`. Module stores declared as
-/// [`unidtk_api::StoreKind::OwnedCache`] are placed here.
+/// `%LOCALAPPDATA%\UniDTK\cache` on Windows, or `context.cacheDir` on Android.
 pub fn cache_dir() -> PathBuf {
+    if let Some(p) = ANDROID_PATHS.get() {
+        let _ = std::fs::create_dir_all(&p.cache_dir);
+        return p.cache_dir.clone();
+    }
     data_dir().join("cache")
 }
 
@@ -108,12 +138,15 @@ pub const TG_WORKER_EXE_NAME: &str = "unidtk-tg-worker.exe";
 /// Passive view of the data directory path WITHOUT calling create_dir_all or migration.
 /// Used by diagnostics to honor the Zero Disk Pollution rule.
 pub fn data_dir_view() -> PathBuf {
+    if let Some(p) = ANDROID_PATHS.get() {
+        return p.files_dir.clone();
+    }
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("UniDTK")
 }
 
 /// The canonical lookup for a binary or DLL: checks install_dir, on-demand
-/// `%LOCALAPPDATA%\UniDTK\runtime`, target/{release,debug} and checkout `opt/`.
+/// `%LOCALAPPDATA%\UniDTK\runtime`, target/windows/{release,debug} and checkout `opt/`.
 pub fn resolve_binary(name: &str) -> Option<PathBuf> {
     let install = install_dir();
     let direct = install.join(name);
@@ -128,7 +161,7 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
 
     let mut curr = install;
     for _ in 0..8 {
-        for sub in ["target/release", "target/debug"] {
+        for sub in ["target/windows/release", "target/windows/debug"] {
             let p = curr.join(sub).join(name);
             if p.is_file() {
                 return Some(p);

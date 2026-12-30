@@ -11,6 +11,8 @@
 pub use std::thread::{AccessError, LocalKey};
 
 #[cfg(target_os = "android")]
+mod bank;
+#[cfg(target_os = "android")]
 pub use bank::{AccessError, LocalKey};
 
 #[cfg(not(target_os = "android"))]

@@ -1,4 +1,7 @@
-use super::{hwid, sanitize_model};
+use super::hwid;
+// The model header is read from the BIOS on Windows; Android sends the product's name.
+#[cfg(windows)]
+use super::sanitize_model;
 
 #[test]
 fn the_device_id_is_stable_per_provider_and_differs_between_providers() {
@@ -21,6 +24,7 @@ fn the_machine_id_and_the_windows_version_are_read_from_the_registry() {
     assert!(super::registry::dword(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentMajorVersionNumber").is_some());
 }
 
+#[cfg(windows)]
 #[test]
 fn the_model_header_is_printable_and_never_an_oem_placeholder() {
     assert_eq!(sanitize_model("ZenBook UX435EA_UX435EA"), "ZenBook UX435EA_UX435EA");

@@ -132,6 +132,7 @@ impl Motion {
 }
 
 /// Windows' client-area animation setting, which WebView2 reports as `prefers-reduced-motion`.
+#[cfg(windows)]
 fn system_reduces_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut enabled = windows::Win32::Foundation::BOOL(1);
@@ -139,6 +140,11 @@ fn system_reduces_motion() -> bool {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut enabled as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
     };
     ok.is_ok() && !enabled.as_bool()
+}
+
+#[cfg(not(windows))]
+fn system_reduces_motion() -> bool {
+    false
 }
 
 #[cfg(test)]

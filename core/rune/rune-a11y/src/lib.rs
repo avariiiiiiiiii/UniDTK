@@ -10,6 +10,8 @@ mod model;
 mod roles;
 pub mod text;
 mod tree;
+#[cfg(all(target_os = "android", feature = "android"))]
+pub mod android;
 #[cfg(all(target_os = "windows", feature = "windows"))]
 pub mod windows;
 

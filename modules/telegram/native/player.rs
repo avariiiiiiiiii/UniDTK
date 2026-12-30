@@ -20,6 +20,24 @@ use super::Telegram;
 
 const OPEN_LIMIT: Duration = Duration::from_secs(15);
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Everything the video card draws around the picture: 12 pt padding twice, three 10 pt gaps,
+/// the 31 pt header, the 4 pt progress track and the 31 pt control row. The picture gets the
+/// rest, so the controls always fit inside the card instead of being clipped by it.
+const VIDEO_CHROME_H: f32 = 120.0;
+const AUDIO_CARD_H: f32 = 148.0;
+const VIDEO_CARD_H: f32 = 436.0;
+
+/// The player popup's own box, shared by the opening morph and the drawn card so the two never
+/// disagree about its height.
+pub(super) fn card_rect(video: bool) -> unidtk_shell::widget::Placement {
+    let h = if video { VIDEO_CARD_H } else { AUDIO_CARD_H };
+    unidtk_shell::widget::Placement {
+        x: (crate::PANEL_W - crate::PLAYER_W) * 0.5,
+        y: ((crate::PANEL_H - h) * 0.5).max(0.0),
+        w: crate::PLAYER_W,
+        h,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -240,6 +258,7 @@ pub(super) struct Playback {
     allow_external: bool,
     opened: Instant,
     timed_out: bool,
+    muted: bool,
 }
 
 impl Playback {
@@ -269,7 +288,30 @@ impl Playback {
             allow_external,
             opened: Instant::now(),
             timed_out: false,
+            muted: false,
         })
+    }
+
+    /// `Player` has no muted getter, so the card remembers what it last set.
+    pub(super) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub(super) fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.clip.set_muted(self.muted);
+    }
+
+    /// Seeks to an absolute position, the seek track's whole job.
+    pub(super) fn seek_to(&self, seconds: f64) {
+        if let Some(duration) = self.clip.duration().filter(|d| d.is_finite() && *d > 0.0) {
+            self.clip.seek(seconds.clamp(0.0, duration));
+        }
+    }
+
+    /// Whether the clip carries audio at all: a silent video shows no mute control.
+    pub(super) fn has_audio(&self) -> bool {
+        self.clip.has_sound().unwrap_or(true)
     }
 
     /// The shell only wakes while a clip is opening or moving. No idle polling,
@@ -388,13 +430,7 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
         return el();
     };
     let w = (v.frame.w - 24.0).clamp(1.0, crate::PLAYER_W);
-    let card_h = if player.kind == Kind::Video { 436.0 } else { 124.0 };
-    let target = unidtk_shell::widget::Placement {
-        x: (crate::PANEL_W - crate::PLAYER_W) * 0.5,
-        y: ((crate::PANEL_H - card_h) * 0.5).max(0.0),
-        w: crate::PLAYER_W,
-        h: card_h,
-    };
+    let target = card_rect(player.kind == Kind::Video);
     let (frame, pose) = v.morph("tg-player").unwrap_or((
         target,
         unidtk_shell::surface::Pose {
@@ -406,7 +442,14 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
             open: true,
         },
     ));
-    let h = (frame.h - 116.0).clamp(1.0, 320.0);
+    // The picture takes what the card does not need for its chrome, and keeps the clip's own
+    // aspect ratio inside that box (`SurfaceFit::Fit` letterboxes, never crops).
+    let h = (frame.h - VIDEO_CHROME_H).max(1.0);
+    let video_w = player
+        .clip
+        .natural_size()
+        .filter(|(nw, nh)| *nw > 0 && *nh > 0)
+        .map_or_else(|| (w - 24.0).max(1.0), |(nw, nh)| ((h * nw as f32 / nh as f32).min(w - 24.0)).max(1.0));
     let ink = v.ink;
     let body = Theme::family(v.theme.font_body);
     let state = player.clip.state();
@@ -470,11 +513,14 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
     } else {
         if player.kind == Kind::Video {
             card = card.child(
-                el().w_full()
-                    .h(h)
-                    .radius(9.0)
-                    .fill(Color::BLACK)
-                    .video(&player.clip, SurfaceFit::Fit),
+                row().w_full().h(h).justify_center().child(
+                    el().key("telegram-player-stage")
+                        .w(video_w)
+                        .h(h)
+                        .radius(9.0)
+                        .fill(Color::BLACK)
+                        .video(&player.clip, SurfaceFit::Fit),
+                ),
             );
         }
         if matches!(state, PlayerState::Loading) {
@@ -486,75 +532,84 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
             let progress = duration
                 .filter(|d| d.is_finite() && *d > 0.0)
                 .map_or(0.0, |d| (time / d).clamp(0.0, 1.0) as f32);
+            // The track is the seek control: a press jumps to that point and a drag scrubs,
+            // which is what the previous `−10 / +10` buttons alone could not do.
             card = card
                 .child(
-                    el().w_full()
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(ink.alpha(0.13))
+                    el().key("telegram-player-track")
+                        .w_full()
+                        .h(12.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .label("Перемотка")
+                        .on_drag(v.on_drag::<Telegram>(|t, drag, act| {
+                            if !matches!(drag.phase, rune::el::Phase::Down | rune::el::Phase::Move) {
+                                return;
+                            }
+                            let Some(p) = t.player.as_ref() else { return };
+                            let Some(duration) = p.clip.duration().filter(|d| d.is_finite() && *d > 0.0) else { return };
+                            let Some(span) = drag.w.is_finite().then_some(drag.w).filter(|w| *w > 1.0) else { return };
+                            let at = (drag.x / span).clamp(0.0, 1.0) as f64 * duration;
+                            p.seek_to(at);
+                            act.redraw();
+                        }))
                         .child(
-                            el().w(((w - 24.0).max(0.0) * progress).max(0.0))
-                                .h(4.0)
-                                .radius(2.0)
-                                .fill(v.accent_ink()),
+                            el().w_full().h(4.0).radius(2.0).fill(ink.alpha(0.13)).child(
+                                el().w(((w - 24.0).max(0.0) * progress).max(0.0))
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(v.accent_ink()),
+                            ),
                         ),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(6.0)
-                        .items_center()
-                        .child(action(
+                .child({
+                    let mut controls = row().w_full().flex_wrap().gap(6.0).items_center().child(action(
+                        v,
+                        ink,
+                        "telegram-player-toggle",
+                        if player.clip.is_playing() { "Пауза" } else { "Воспроизвести" },
+                        |t, act| {
+                            if let Some(p) = t.player.as_ref() {
+                                if p.clip.is_playing() {
+                                    p.clip.pause();
+                                } else {
+                                    p.clip.play();
+                                }
+                                act.redraw();
+                            }
+                        },
+                    ));
+                    for (key, label, step) in [
+                        ("telegram-player-back", "−10 с", -10.0),
+                        ("telegram-player-forward", "+10 с", 10.0),
+                    ] {
+                        controls = controls.child(action(v, ink, key, label, move |t, act| {
+                            if let Some(p) = &t.player {
+                                p.seek_by(step);
+                                act.redraw();
+                            }
+                        }));
+                    }
+                    if player.has_audio() {
+                        controls = controls.child(action(
                             v,
                             ink,
-                            "telegram-player-toggle",
-                            if player.clip.is_playing() {
-                                "Пауза"
-                            } else {
-                                "Воспроизвести"
-                            },
+                            "telegram-player-mute",
+                            if player.is_muted() { "Без звука" } else { "Звук" },
                             |t, act| {
-                                if let Some(p) = t.player.as_ref() {
-                                    if p.clip.is_playing() {
-                                        p.clip.pause();
-                                    } else {
-                                        p.clip.play();
-                                    }
+                                if let Some(p) = t.player.as_mut() {
+                                    p.toggle_mute();
                                     act.redraw();
                                 }
                             },
-                        ))
-                        .child(action(
-                            v,
-                            ink,
-                            "telegram-player-back",
-                            "−10 с",
-                            |t, act| {
-                                if let Some(p) = &t.player {
-                                    p.seek_by(-10.0);
-                                    act.redraw();
-                                }
-                            },
-                        ))
-                        .child(action(
-                            v,
-                            ink,
-                            "telegram-player-forward",
-                            "+10 с",
-                            |t, act| {
-                                if let Some(p) = &t.player {
-                                    p.seek_by(10.0);
-                                    act.redraw();
-                                }
-                            },
-                        ))
-                        .child(caption(
-                            body,
-                            ink.alpha(0.72),
-                            format!("{} / {total}", stamp(time)),
-                        )),
-                );
+                        ));
+                    }
+                    controls.child(caption(
+                        body,
+                        ink.alpha(0.72),
+                        format!("{} / {total}", stamp(time)),
+                    ))
+                });
         }
     }
     v.swallow(

@@ -96,10 +96,10 @@ impl UniDtkDatabase {
         Ok(Self { db: Arc::new(db) })
     }
 
-    /// Canonical path: `%LOCALAPPDATA%\UniDTK\unidtk.redb`.
+    /// Canonical path: `%LOCALAPPDATA%\UniDTK\unidtk.redb` on Windows, or
+    /// `<filesDir>/unidtk.redb` on Android (`r[install.paths-in-one-place]`).
     pub fn default_path() -> PathBuf {
-        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("UniDTK").join("unidtk.redb")
+        unidtk_api::paths::data_dir().join("unidtk.redb")
     }
 
     /// Raw engine handle for kernel-side plumbing only ([`crate::module_db`]

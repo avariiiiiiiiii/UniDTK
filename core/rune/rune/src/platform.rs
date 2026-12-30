@@ -4,6 +4,8 @@
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_host::platform::*;
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 pub mod embed;
 #[cfg(any(test, all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]

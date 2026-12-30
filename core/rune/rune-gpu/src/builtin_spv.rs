@@ -56,6 +56,10 @@ pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// SPIR-V 1.3 header version word (`(1 << 16) | (3 << 8)`).
 pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[path = "spv_table.rs"]
+pub(crate) mod spv_table;
+
 
 /// 4-byte aligned wrapper for static `include_bytes!(...)` SPIR-V archives.
 ///
