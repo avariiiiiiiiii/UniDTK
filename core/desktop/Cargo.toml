@@ -1,6 +1,6 @@
 [package]
 name = "unidtk-shell"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "The native desk: the kernel's interface drawn by Rune, and the widget contract the modules' native halves implement"
 # `main.rs` beside `lib.rs` is the `unidtk-desktop` binary of the application package

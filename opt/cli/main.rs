@@ -1342,7 +1342,17 @@ fn run_makensis(root: &std::path::Path) -> Result<String, String> {
         .join("nsis");
     std::fs::create_dir_all(&bundle_dir)
         .map_err(|e| format!("cannot create {}: {e}", bundle_dir.display()))?;
-    let ver_define = format!("/DPRODUCT_VERSION={}", env!("CARGO_PKG_VERSION"));
+    let version = std::fs::read_to_string(root.join("toolchain").join("Cargo.toml"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .take_while(|l| !l.trim_start().starts_with("[dependencies]") && !l.trim_start().starts_with("[[bin]]"))
+                .find_map(|l| l.trim().strip_prefix("version = "))
+                .map(|v| v.trim().trim_matches('"').to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let ver_define = format!("/DPRODUCT_VERSION={version}");
     let status = std::process::Command::new(&makensis)
         .current_dir(&windows_dir)
         .args(["/V2", &ver_define, "installer.nsi"])

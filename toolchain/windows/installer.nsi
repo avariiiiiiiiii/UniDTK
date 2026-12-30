@@ -12,7 +12,7 @@ RequestExecutionLevel admin
   !define REPO_ROOT "..\.."
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "0.1.1"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "${REPO_ROOT}\target\windows\release\bundle\nsis\UniDTK_${PRODUCT_VERSION}_x64-setup.exe"
