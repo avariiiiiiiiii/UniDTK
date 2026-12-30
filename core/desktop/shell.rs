@@ -25,7 +25,7 @@ use crate::menu::{self, Menu, MenuHost};
 use crate::surface::{Morph, Pose};
 use crate::theme::Theme;
 use crate::toast::Toasts;
-use crate::widget::{Act, Dock, Init, Op, Reply, SurfaceSize, View, Widget, WidgetType};
+use crate::widget::{Act, Dock, Init, LocalMorphKind, Op, Reply, SurfaceSize, View, Widget, WidgetType};
 
 /// `.app-shell { padding: 28px }`: the widgets' canvas (`#widgets`) lies 28 points inside the
 /// window on every side. Records are in the canvas's coordinates and anchor to its corners.
@@ -669,7 +669,7 @@ impl Host {
     }
 
     /// Opens, reopens or retargets a widget-owned local morph.
-    fn open_local_morph(&mut self, owner: &str, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, view: bool, tx: &mut Tx) {
+    fn open_local_morph(&mut self, owner: &str, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, kind: LocalMorphKind, tx: &mut Tx) {
         let finite = [target.x, target.y, target.w, target.h, origin.x, origin.y, origin.w, origin.h, origin_radius, target_radius]
             .into_iter().all(f32::is_finite);
         if !finite || target.w <= 0.0 || target.h <= 0.0 || origin.w <= 0.0 || origin.h <= 0.0 || !self.widgets.contains_key(owner) {
@@ -683,8 +683,14 @@ impl Host {
         };
         let target_radius = target_radius.max(0.0);
         let origin_radius = origin_radius.max(0.0);
+        let view = kind != LocalMorphKind::Popup;
+        let build = |motion: &crate::motion::Motion| match kind {
+            LocalMorphKind::Popup => Morph::open_popup(key, motion, target, origin, origin_radius, target_radius, now),
+            LocalMorphKind::View => Morph::open_view(key, motion, target, origin, origin_radius, target_radius, now),
+            LocalMorphKind::Unfold => Morph::open_unfold(key, motion, target, origin, origin_radius, target_radius, now),
+        };
         if let Some(existing) = self.local_morphs.iter_mut().find(|m| m.owner == owner && m.key == key) {
-            let same_kind = existing.morph.fades() == !view;
+            let same_kind = existing.morph.fades() == !view && existing.morph.exact_origin() == (kind == LocalMorphKind::Unfold);
             if same_kind {
                 let same_geom = existing.morph.frame == target && existing.morph.tile == origin
                     && (existing.morph.origin_radius - origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0)).abs() < 0.01
@@ -702,7 +708,7 @@ impl Host {
                 // content grew after async data retargets from its current visible box.
                 let pose = existing.morph.pose(now);
                 if view && pose.open && pose.done {
-                    existing.morph = Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now);
+                    existing.morph = build(&motion);
                 } else {
                     existing.morph.retarget(&motion, target, origin, origin_radius, target_radius, now);
                     if !existing.morph.is_open() {
@@ -714,20 +720,12 @@ impl Host {
                 return;
             }
             // A popup replaced by a transition (or the reverse) starts fresh from the origin.
-            existing.morph = if view {
-                Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now)
-            } else {
-                Morph::open_popup(key, &motion, target, origin, origin_radius, target_radius, now)
-            };
+            existing.morph = build(&motion);
             tx.instant();
             crate::surface::keep_frames(tx);
             return;
         }
-        let morph = if view {
-            Morph::open_view(key, &motion, target, origin, origin_radius, target_radius, now)
-        } else {
-            Morph::open_popup(key, &motion, target, origin, origin_radius, target_radius, now)
-        };
+        let morph = build(&motion);
         self.local_morphs.push(crate::surface::LocalMorph { owner: owner.to_string(), key: key.to_string(), morph });
         tx.instant();
         crate::surface::keep_frames(tx);
@@ -1595,8 +1593,8 @@ impl Host {
                 }
                 Op::OpenOverlay { origin, radius, size } => self.open_overlay(id, origin, radius, size, tx),
                 Op::OpenCanvasOverlay { size } => self.open_canvas_overlay(id, size, tx),
-                Op::OpenLocalMorph { key, target, origin, origin_radius, target_radius, view } => {
-                    self.open_local_morph(id, &key, target, origin, origin_radius, target_radius, view, tx);
+                Op::OpenLocalMorph { key, target, origin, origin_radius, target_radius, kind } => {
+                    self.open_local_morph(id, &key, target, origin, origin_radius, target_radius, kind, tx);
                 }
                 Op::CloseLocalMorph { key } => self.close_local_morph(id, &key, tx),
                 Op::ResizeOverlay { size } => self.resize_overlay(id, size, tx),
@@ -3323,22 +3321,22 @@ mod redraw_tests {
         let mut tx = Tx::default();
         let target = Placement { x: 100.0, y: 40.0, w: 232.0, h: 120.0 };
         let origin = Placement { x: 300.0, y: 120.0, w: 20.0, h: 20.0 };
-        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, false, &mut tx);
+        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, LocalMorphKind::Popup, &mut tx);
         let local = host.local_morph("probe", "popup").expect("popup morph exists");
         assert!(local.morph.is_open() && local.morph.fades() && local.morph.frame == target);
         host.close_local_morph("probe", "popup", &mut tx);
         assert!(!host.local_morph("probe", "popup").unwrap().morph.is_open());
         // A second open while the close runs turns round from the live pose.
-        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, false, &mut tx);
+        host.open_local_morph("probe", "popup", target, origin, 9.0, 11.0, LocalMorphKind::Popup, &mut tx);
         assert!(host.local_morph("probe", "popup").unwrap().morph.is_open());
         // A view transition with a new origin starts fresh after it settled.
         let main = Placement { x: 257.0, y: 0.0, w: 523.0, h: 620.0 };
         let first = Placement { x: 257.0, y: 140.0, w: 200.0, h: 58.0 };
         let second = Placement { x: 257.0, y: 300.0, w: 200.0, h: 58.0 };
-        host.open_local_morph("probe", "pane", main, first, 9.0, 0.0, true, &mut tx);
+        host.open_local_morph("probe", "pane", main, first, 9.0, 0.0, LocalMorphKind::View, &mut tx);
         assert!(!host.local_morph("probe", "pane").unwrap().morph.fades());
         std::thread::sleep(std::time::Duration::from_millis(520));
-        host.open_local_morph("probe", "pane", main, second, 9.0, 0.0, true, &mut tx);
+        host.open_local_morph("probe", "pane", main, second, 9.0, 0.0, LocalMorphKind::View, &mut tx);
         let pane = host.local_morph("probe", "pane").unwrap();
         assert_eq!(pane.morph.tile, second, "a settled transition restarts from the newly clicked origin");
         assert!(pane.morph.pose(Instant::now()).progress < 1.0);

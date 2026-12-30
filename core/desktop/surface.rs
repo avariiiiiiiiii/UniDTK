@@ -60,8 +60,11 @@ pub fn project_origin(origin: Placement, target: Placement) -> Placement {
 
 /// Clips `content` (laid out at `frame`'s full size) into a morph's visible window.
 /// `frame` is in the parent's coordinates; the wrapper sits at the window and translates
-/// the content so its layout does not move or scale while the clip opens or folds. A
-/// closing surface is inert so clicks pass through or stop before its controls.
+/// the content so its layout does not move or scale while the clip opens or folds. The
+/// window may extend outside `frame` (an exact-origin unfold starts at a trigger that lies
+/// outside the target pane): the content still lands exactly on `frame`, so the part of the
+/// window outside it paints nothing and whatever the widget draws underneath stays visible.
+/// A closing surface is inert so clicks pass through or stop before its controls.
 pub fn clip_el(key: impl Into<String>, frame: Placement, pose: Pose, content: El) -> El {
     let window = pose.clip.window(frame);
     // Morph windows are driven frame by frame by `Morph::pose`; their size must jump with
@@ -162,6 +165,17 @@ fn overlay_clip(frame: Placement, visible: Placement, radius: f32) -> Clip {
     }
 }
 
+/// The same clip without clamping the insets to `frame`: an exact-origin unfold's visible
+/// window may lie partly or wholly outside the target box, and re-sampling it must not
+/// snap those edges onto the box.
+fn overlay_clip_exact(frame: Placement, visible: Placement, radius: f32) -> Clip {
+    Clip {
+        insets: [visible.y - frame.y, frame.x + frame.w - visible.x - visible.w,
+            frame.y + frame.h - visible.y - visible.h, visible.x - frame.x],
+        radius,
+    }
+}
+
 fn visible_rect(frame: Placement, clip: Clip) -> Placement {
     let window = clip.window(frame);
     Placement { x: frame.x + window.x, y: frame.y + window.y, w: window.w, h: window.h }
@@ -190,6 +204,10 @@ pub struct Morph {
     fade: bool,
     /// `None` keeps the original card-as-surface morph unchanged.
     overlay: Option<Overlay>,
+    /// The closed clip is the trigger's exact rectangle, even where it lies outside `frame`
+    /// (a sidebar row unfolding into the main pane, a tab pill above the list it switches).
+    /// Set only by [`Morph::open_unfold`]; popups, cards and overlays keep the clamped clip.
+    exact: bool,
 }
 
 /// A morph owned by one widget: an inner popup, menu, lightbox or view transition
@@ -241,6 +259,7 @@ impl Morph {
             },
             fade: false,
             overlay: None,
+            exact: false,
         };
         morph.leg.from = morph.closed();
         morph.reopen(now);
@@ -274,6 +293,7 @@ impl Morph {
             },
             fade: true,
             overlay: None,
+            exact: false,
         };
         morph.leg.from = morph.closed();
         morph.reopen(now);
@@ -292,6 +312,27 @@ impl Morph {
         morph.leg.wash_duration = 0.0;
         morph
     }
+
+    /// Starts opening a pane transition that unfolds from the trigger's **exact** rectangle
+    /// into `frame`, with no clamping of the origin onto the target's edges
+    /// (`r[motion.clip-morph]`). Where a view morph projects an origin that lies outside
+    /// `frame` (a chat row in the sidebar, a tab pill above the list, a folder tile over the
+    /// pane it opens) onto the nearest edge, an unfold starts its clip window at the trigger
+    /// itself: the window grows from that rectangle to the whole box, the content stays laid
+    /// out at `frame` from the first frame, and the part of the window outside `frame` paints
+    /// nothing, so the previous pane the widget draws underneath stays visible until covered.
+    /// Opaque like [`Morph::open_view`]; reverses and retargets from the live clip
+    /// (`r[motion.reversal]`).
+    pub fn open_unfold(id: &str, motion: &Motion, frame: Placement, origin: Placement, origin_radius: f32, target_radius: f32, now: Instant) -> Morph {
+        let mut morph = Self::open_view(id, motion, frame, origin, origin_radius, target_radius, now);
+        morph.exact = true;
+        morph.leg.from = morph.closed();
+        morph.reopen(now);
+        morph
+    }
+
+    /// Whether the closed clip is the trigger's exact rectangle, unclamped to `frame`.
+    pub fn exact_origin(&self) -> bool { self.exact }
 
     /// Whether this morph fades its surface (popup) instead of keeping it opaque (view).
     pub fn fades(&self) -> bool { self.fade }
@@ -317,7 +358,11 @@ impl Morph {
         self.target_radius = target_radius;
         self.full = motion.surface_duration((frame.w, frame.h), (origin.w, origin.h));
         if was_open {
-            let from = overlay_clip(frame, visible, pose.clip.radius);
+            let from = if self.exact {
+                overlay_clip_exact(frame, visible, pose.clip.radius)
+            } else {
+                overlay_clip(frame, visible, pose.clip.radius)
+            };
             self.leg = Leg {
                 open: true,
                 start: now,
@@ -393,17 +438,28 @@ impl Morph {
 
     /// The clip at the tile. Insets clamp to `frame`'s dimensions so an origin adjacent to
     /// `frame` (such as a dropdown opened 4 px below its trigger) collapses cleanly onto the
-    /// adjacent edge without an invisible dead zone.
+    /// adjacent edge without an invisible dead zone — unless this is an exact-origin unfold,
+    /// whose clip is the trigger's rectangle even outside `frame`.
     fn closed(&self) -> Clip {
         let (f, t) = (self.frame, self.tile);
-        Clip {
-            insets: [
-                (t.y - f.y).clamp(0.0, f.h),
-                ((f.x + f.w) - (t.x + t.w)).clamp(0.0, f.w),
-                ((f.y + f.h) - (t.y + t.h)).clamp(0.0, f.h),
-                (t.x - f.x).clamp(0.0, f.w),
-            ],
-            radius: self.origin_radius,
+        let insets = [
+            t.y - f.y,
+            (f.x + f.w) - (t.x + t.w),
+            (f.y + f.h) - (t.y + t.h),
+            t.x - f.x,
+        ];
+        if self.exact {
+            Clip { insets, radius: self.origin_radius }
+        } else {
+            Clip {
+                insets: [
+                    insets[0].clamp(0.0, f.h),
+                    insets[1].clamp(0.0, f.w),
+                    insets[2].clamp(0.0, f.h),
+                    insets[3].clamp(0.0, f.w),
+                ],
+                radius: self.origin_radius,
+            }
         }
     }
 
@@ -765,6 +821,81 @@ mod tests {
         assert!((before.w - after.w).abs() < 0.5 && (before.h - after.h).abs() < 0.5, "{before:?} vs {after:?}");
         let end = morph.pose(morph.ends());
         assert!(end.done && end.clip.insets == [0.0; 4]);
+    }
+
+    /// An unfold from a sidebar row into the main pane starts at the row's exact rectangle,
+    /// not at a patch clamped onto the pane's edge (`r[motion.clip-morph]`).
+    #[test]
+    fn an_unfold_starts_at_the_triggers_exact_rect_even_outside_the_frame() {
+        let now = Instant::now();
+        let frame = place(257.0, 0.0, 523.0, 620.0);
+        let row = place(5.0, 142.0, 246.0, 58.0);
+        let morph = Morph::open_unfold("tg-main", &motion(), frame, row, 9.0, 0.0, now);
+        assert!(morph.exact_origin() && !morph.fades());
+        let start = morph.pose(now);
+        assert_eq!(start.opacity, 1.0);
+        // The visible window is the row itself, in canvas coordinates — left of the pane.
+        assert_eq!(visible_rect(frame, start.clip), row);
+        assert!(start.clip.window(frame).x < 0.0, "the window reaches outside the frame: {start:?}");
+        assert_eq!(start.clip.radius, 9.0);
+        assert_eq!(start.progress, 0.0);
+        // A plain view morph keeps the old clamped behaviour for the same geometry: the
+        // window collapses onto the pane's left edge instead of starting at the row.
+        let clamped = Morph::open_view("tg-main", &motion(), frame, row, 9.0, 0.0, now);
+        assert!(!clamped.exact_origin());
+        let clamped_window = visible_rect(frame, clamped.pose(now).clip);
+        assert_eq!(clamped_window.x, frame.x);
+        assert!(clamped_window.w < row.w, "the clamped window detaches from the row: {clamped_window:?}");
+    }
+
+    #[test]
+    fn an_unfold_grows_from_the_trigger_rect_to_the_whole_box_without_snap() {
+        let now = Instant::now();
+        let tab = place(12.0, 96.0, 70.0, 26.0);
+        let list = place(0.0, 150.0, 256.0, 470.0);
+        let morph = Morph::open_unfold("tg-chat-list", &motion(), list, tab, 7.0, 0.0, now);
+        // The tab pill sits above the list: the window starts there, above the frame.
+        assert_eq!(visible_rect(list, morph.pose(now).clip), tab);
+        let mut previous = visible_rect(list, morph.pose(now).clip);
+        for ms in [16, 40, 80, 160, 320] {
+            let at = now + std::time::Duration::from_millis(ms);
+            let window = visible_rect(list, morph.pose(at).clip);
+            assert!(window.h >= previous.h - 0.01 && window.w >= previous.w - 0.01,
+                "the window grows monotonically from the tab: {previous:?} -> {window:?}");
+            if ms <= 80 {
+                assert!(window.y < list.y, "early frames still unfold from above the list, not its edge: {window:?}");
+            }
+            previous = window;
+        }
+        let end = morph.pose(morph.ends());
+        assert!(end.done && end.clip.insets == [0.0; 4]);
+        assert_eq!(visible_rect(list, end.clip), list);
+    }
+
+    #[test]
+    fn an_unfold_retargets_and_closes_from_its_live_clip_without_a_jump() {
+        let now = Instant::now();
+        let frame = place(257.0, 0.0, 523.0, 620.0);
+        let row = place(5.0, 142.0, 246.0, 58.0);
+        let other = place(5.0, 300.0, 246.0, 58.0);
+        let mut morph = Morph::open_unfold("tg-main", &motion(), frame, row, 9.0, 0.0, now);
+        let mid = now + std::time::Duration::from_millis(60);
+        let before = visible_rect(frame, morph.pose(mid).clip);
+        morph.retarget(&motion(), frame, other, 9.0, 0.0, mid);
+        let after = visible_rect(frame, morph.pose(mid).clip);
+        assert!((before.x - after.x).abs() < 0.5 && (before.y - after.y).abs() < 0.5
+            && (before.w - after.w).abs() < 0.5 && (before.h - after.h).abs() < 0.5,
+            "a retarget preserves the visible window: {before:?} vs {after:?}");
+        assert_eq!(morph.tile, other);
+        // Closing folds back into the exact trigger rect, outside the frame included.
+        let opened = morph.ends();
+        morph.close(opened);
+        let end = morph.pose(morph.ends());
+        assert!(end.done && !end.open);
+        assert_eq!(visible_rect(frame, end.clip), other);
+        // Zero motion scale settles in the press frame with no stuck clip.
+        let instant = Morph::open_unfold("tg-main", &Motion { profile: Profile::Balanced, scale: 0.0, reduced: false }, frame, row, 9.0, 0.0, now);
+        assert!(instant.pose(now).done && instant.pose(now).clip.insets == [0.0; 4]);
     }
 
     #[test]

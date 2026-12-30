@@ -261,14 +261,14 @@ pub struct ChatActivity {
     pub expires_at: Instant,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DraftKey {
     account: String,
     chat: String,
     thread: Option<i64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Model {
     pub connection: String,
     pub account: Option<String>,

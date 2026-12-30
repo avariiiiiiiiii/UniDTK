@@ -2,13 +2,14 @@
 //! `r[motion.clip-morph]`, `r[motion.reversal]`).
 //!
 //! Switching a tab — or opening one with `+`, or closing the active one — unfolds the center
-//! pane from the tab the user actually pressed, not from the overlay's own frame. Rune reports
-//! a drawn rectangle in window points while the pane's box lives in the overlay frame's
-//! coordinates, so the widget remembers where each trigger was drawn
+//! pane from the trigger the user actually pressed, not from the overlay's own frame. Rune
+//! reports a drawn rectangle in window points while the pane's box lives in the overlay
+//! frame's coordinates, so the widget remembers where each trigger was drawn
 //! (`El::on_drawn_layout_tx`) and reads it back through [`Tracked::local`] when the press
-//! arrives. [`pane_origin`] then projects that rectangle into the pane
-//! (`surface::project_origin`), so a tab in the tab bar above the pane starts the clip as a
-//! full-size patch at the pane's top edge instead of collapsing to a zero-height sliver.
+//! arrives. [`pane_origin`] hands that rectangle to the unfold unchanged: a tab pill above
+//! the pane, a sidebar row beside it or a folder tile inside it starts the clip at its exact
+//! drawn rect, over the previous folder view, instead of a patch projected onto the pane's
+//! edge.
 
 use std::collections::HashMap;
 
@@ -95,11 +96,11 @@ pub(crate) fn pane_rect(w: f32, h: f32, show_preview: bool, picker: bool) -> Pla
     }
 }
 
-/// Where the pane's clip starts: the pressed tab, projected into the pane's box. A tab lies
-/// above the pane, so the projection keeps its width and places it on the pane's top edge; a
-/// trigger that was never drawn starts from the tab strip's first slot.
-pub(crate) fn pane_origin(trigger: Option<Placement>, target: Placement) -> Placement {
-    unidtk_shell::surface::project_origin(trigger.unwrap_or_else(first_tab_slot), target)
+/// Where the pane's clip starts: the pressed trigger's own drawn rectangle, handed over
+/// unchanged — no projection onto the pane's edges. A trigger that was never drawn starts
+/// from the tab strip's first slot.
+pub(crate) fn pane_origin(trigger: Option<Placement>) -> Placement {
+    trigger.unwrap_or_else(first_tab_slot)
 }
 
 #[cfg(test)]
@@ -179,16 +180,21 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_above_the_pane_starts_the_clip_as_its_own_patch_at_the_top_edge() {
+    fn a_tab_above_the_pane_starts_the_clip_at_its_own_exact_rect() {
         let target = pane();
-        let origin = pane_origin(Some(tab(12.0, 96.0)), target);
-        assert_eq!(origin, Placement { x: target.x, y: target.y, w: 96.0, h: 28.0 });
+        let pill = tab(12.0, 96.0);
+        let origin = pane_origin(Some(pill));
+        assert_eq!(origin, pill, "the trigger's own rect is the origin, unprojected");
 
         let now = Instant::now();
-        let morph = Morph::open_view(PANE_KEY, &motion(), target, origin, TAB_RADIUS, 0.0, now);
-        assert!(!morph.fades(), "a pane transition is opaque: the clip alone reveals it");
+        let morph = Morph::open_unfold(PANE_KEY, &motion(), target, origin, TAB_RADIUS, 0.0, now);
+        assert!(morph.exact_origin() && !morph.fades(), "a pane unfold is opaque and exact");
         let start = morph.pose(now);
-        assert_eq!(start.clip.window(target), Placement { x: 0.0, y: 0.0, w: 96.0, h: 28.0 });
+        // The visible window is the pill itself in the overlay's coordinates — above the pane.
+        let window = start.clip.window(target);
+        let visible = Placement { x: target.x + window.x, y: target.y + window.y, w: window.w, h: window.h };
+        assert_eq!(visible, pill);
+        assert!(window.y < 0.0, "the window reaches above the pane, not clamped to its top edge");
         assert_eq!(start.clip.radius, TAB_RADIUS);
         assert_eq!(start.opacity, 1.0);
         let settled = morph.pose(now + Duration::from_secs(2));
@@ -197,18 +203,16 @@ mod tests {
 
     #[test]
     fn an_unknown_trigger_anchors_to_the_tab_strips_first_slot() {
-        let target = pane();
-        assert_eq!(pane_origin(None, target), pane_origin(Some(first_tab_slot()), target));
-        assert_eq!(pane_origin(None, target).w, first_tab_slot().w);
+        assert_eq!(pane_origin(None), pane_origin(Some(first_tab_slot())));
+        assert_eq!(pane_origin(None).w, first_tab_slot().w);
     }
 
     #[test]
-    fn each_tab_anchors_its_own_patch_of_the_pane() {
-        let target = pane();
-        let a = pane_origin(Some(tab(12.0, 96.0)), target);
-        let b = pane_origin(Some(tab(112.0, 130.0)), target);
-        let c = pane_origin(Some(tab(12.0, 96.0)), target);
-        assert_ne!(a, b, "the second tab starts a different patch");
+    fn each_tab_anchors_its_own_rect() {
+        let a = pane_origin(Some(tab(12.0, 96.0)));
+        let b = pane_origin(Some(tab(112.0, 130.0)));
+        let c = pane_origin(Some(tab(12.0, 96.0)));
+        assert_ne!(a, b, "the second tab starts a different rect");
         assert_eq!(a, c, "and pressing the first tab again returns to its own");
         assert!(a.w != b.w && a.h == b.h);
     }
@@ -217,11 +221,11 @@ mod tests {
     fn a_second_press_mid_flight_turns_from_the_live_clip_without_a_jump() {
         let target = pane();
         let now = Instant::now();
-        let first = pane_origin(Some(tab(12.0, 96.0)), target);
-        let second = pane_origin(Some(tab(112.0, 130.0)), target);
-        let third = pane_origin(Some(tab(248.0, 108.0)), target);
+        let first = pane_origin(Some(tab(12.0, 96.0)));
+        let second = pane_origin(Some(tab(112.0, 130.0)));
+        let third = pane_origin(Some(tab(248.0, 108.0)));
         let motion = motion();
-        let mut morph = Morph::open_view(PANE_KEY, &motion, target, first, TAB_RADIUS, 0.0, now);
+        let mut morph = Morph::open_unfold(PANE_KEY, &motion, target, first, TAB_RADIUS, 0.0, now);
 
         let mid = now + Duration::from_millis(70);
         let running = morph.pose(mid);
@@ -251,9 +255,9 @@ mod tests {
     fn zero_motion_settles_the_pane_in_the_press_frame() {
         let target = pane();
         let now = Instant::now();
-        let origin = pane_origin(Some(tab(12.0, 96.0)), target);
+        let origin = pane_origin(Some(tab(12.0, 96.0)));
         let instant = Motion { profile: Profile::Balanced, scale: 0.0, reduced: false };
-        let morph = Morph::open_view(PANE_KEY, &instant, target, origin, TAB_RADIUS, 0.0, now);
+        let morph = Morph::open_unfold(PANE_KEY, &instant, target, origin, TAB_RADIUS, 0.0, now);
         let pose = morph.pose(now);
         assert!(pose.done && pose.clip.insets == [0.0; 4], "no animation leaves no stuck clip");
     }

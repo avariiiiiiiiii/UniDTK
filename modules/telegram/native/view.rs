@@ -320,6 +320,21 @@ pub(crate) fn panel(v: &View<'_>, widget: &Telegram) -> El {
     root = root.child(split);
 
     let (main_frame, main_pose) = pose_for(v, "tg-main", MAIN_RECT, 0.0);
+    // While a pane transition unfolds, the previous pane stays drawn underneath the clip
+    // (`r[motion.clip-morph]`): the new surface expands over it with no blank gap. The
+    // underlay is inert — its stale controls must not take clicks mid-flight.
+    let main_running = matches!(v.morph("tg-main"), Some((_, pose)) if !(pose.done && pose.open));
+    if main_running {
+        let prev = widget.prev_main.borrow();
+        if let Some(prev) = prev.as_ref() {
+            root = root.child(
+                el().absolute(MAIN_RECT.x, MAIN_RECT.y).size(MAIN_RECT.w, MAIN_RECT.h).inert()
+                    .child(main_pane(v, widget, prev, body, ink)),
+            );
+        }
+    } else {
+        widget.prev_main.borrow_mut().take();
+    }
     let main = main_pane(v, widget, &model, body, ink);
     root = root.child(unidtk_shell::surface::clip_el("telegram-main-clip", main_frame, main_pose, main));
 
@@ -562,7 +577,7 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         }))
         .child(tab_strip);
 
-    let chat = chat_list(model, &widget.chat_offset, &widget.search, body, ink)
+    let chat = chat_list(model, &widget.chat_offset, &widget.search, body, ink, model.active_tab, "")
         .on_drawn_layout_tx(track_key(v, "telegram-chat-scroll"));
     let mut bar = col()
         .key("telegram-sidebar")
@@ -572,17 +587,29 @@ fn sidebar(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Co
         .child(el().w_full().px(8.0).child(search_box))
         .child(tabs)
         .child(rule_h(ink));
-    if let Some((frame, pose)) = v.morph("tg-chat-list") {
-        bar = bar
-            .child(el().w_full().grow(1.0).min_h(0.0))
-            .child(unidtk_shell::surface::clip_el(
+    match v.morph("tg-chat-list") {
+        Some((frame, pose)) if !(pose.done && pose.open) => {
+            // The previous tab's list stays drawn underneath the unfolding clip
+            // (`r[motion.clip-morph]`), inert so its stale rows take no clicks mid-flight.
+            match widget.prev_tab.get() {
+                Some(prev) => {
+                    bar = bar.child(
+                        chat_list(model, &widget.prev_chat_offset, &widget.search, body, ink, prev, "prev-").inert(),
+                    );
+                }
+                None => bar = bar.child(el().w_full().grow(1.0).min_h(0.0)),
+            }
+            bar = bar.child(unidtk_shell::surface::clip_el(
                 "telegram-chat-list-clip",
                 frame,
                 pose,
                 col().instant_changes().w_full().h_full().child(chat),
             ));
-    } else {
-        bar = bar.child(chat);
+        }
+        _ => {
+            widget.prev_tab.set(None);
+            bar = bar.child(chat);
+        }
     }
     bar
 }
@@ -593,10 +620,13 @@ fn chat_list(
     search: &TextEdit,
     body: Family,
     ink: Color,
+    tab: ChatListTab,
+    ns: &str,
 ) -> El {
     let offset = offset.clone();
+    let scroll_key = if ns.is_empty() { "telegram-chat-scroll".to_string() } else { format!("{ns}telegram-chat-scroll") };
     let viewport = col()
-        .key("telegram-chat-scroll")
+        .key(scroll_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -605,7 +635,7 @@ fn chat_list(
         .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])));
 
     let query = search.text.trim().to_lowercase();
-    let source: &[Chat] = match model.active_tab {
+    let source: &[Chat] = match tab {
         ChatListTab::All => &model.chats,
         ChatListTab::Archive => &model.archived_chats,
         ChatListTab::Folder(fid) => model.folder_chats.get(&fid).map(Vec::as_slice).unwrap_or(&[]),
@@ -631,8 +661,8 @@ fn chat_list(
     }
 
     if rows_vec.is_empty() {
-        let loading_current_folder = matches!(model.active_tab, ChatListTab::Folder(fid) if model.loading_folder == Some(fid));
-        let empty = if (model.active_tab == ChatListTab::Archive && model.loading_archive)
+        let loading_current_folder = matches!(tab, ChatListTab::Folder(fid) if model.loading_folder == Some(fid));
+        let empty = if (tab == ChatListTab::Archive && model.loading_archive)
             || loading_current_folder
             || model.loading_chats
             || model.searching_chats
@@ -640,9 +670,9 @@ fn chat_list(
             "Загрузка…"
         } else if !query.is_empty() {
             "Ничего не найдено"
-        } else if model.active_tab == ChatListTab::Archive {
+        } else if tab == ChatListTab::Archive {
             "Архив пуст"
-        } else if matches!(model.active_tab, ChatListTab::Folder(_)) {
+        } else if matches!(tab, ChatListTab::Folder(_)) {
             "В папке нет чатов"
         } else {
             "Чатов нет"
@@ -661,8 +691,9 @@ fn chat_list(
     let key_data = Rc::clone(&rows_data);
     let active_id = model.open_chat.clone();
     let saved_id = model.saved_chat_id();
+    let rows_ns = ns.to_string();
     let rows = col()
-        .key("telegram-chat-rows")
+        .key(format!("{ns}telegram-chat-rows"))
         .w_full()
         .growth(rune::GrowthSpec::default())
         .virtual_rows(
@@ -674,17 +705,17 @@ fn chat_list(
                 let Some(chat) = rows_data.get(i) else { return el() };
                 let selected = active_id.as_deref() == Some(chat.id.as_str());
                 let saved = saved_id.as_deref() == Some(chat.id.as_str());
-                chat_row(&view, chat, selected, saved, family(&view.theme), view.ink)
+                chat_row(&view, chat, selected, saved, family(&view.theme), view.ink, &rows_ns)
             },
         )
-        .virtual_rows_version((model.revision, model.active_tab, query, model.open_chat.clone()));
+        .virtual_rows_version((model.revision, tab, query, model.open_chat.clone()));
     viewport.child(rows)
 }
 
-fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family, ink: Color) -> El {
+fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family, ink: Color, ns: &str) -> El {
     let id = chat.id.clone();
     let id_ctx = chat.id.clone();
-    let row_key = format!("telegram-chat:{}", chat.id);
+    let row_key = format!("{ns}telegram-chat:{}", chat.id);
     let title = if saved { "Избранное".to_string() } else { chat.title.clone() };
     let open_title = title.clone();
     let time_str = model::format_timestamp(&chat.time, v.now);
@@ -764,44 +795,47 @@ fn chat_row(v: &View<'_>, chat: &Chat, selected: bool, saved: bool, body: Family
 
     let bg = if selected { accent.alpha(0.15) } else { Color::TRANSPARENT };
     let hover = if selected { accent.alpha(0.19) } else { ink.alpha(0.06) };
-    el().w_full().h(58.0).px(5.0).py(1.5).child(
-        row()
-            .key(format!("telegram-chat:{}", chat.id))
-            .w_full()
-            .h_full()
-            .px(7.0)
-            .gap(8.0)
-            .radius(9.0)
-            .items_center()
-            .clip_corners([9.0; 4])
-            .fill(bg)
-            .hover_fill(hover)
-            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-            .child(av)
-            .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom))
-            .on_drawn_layout_tx(track_layout(v, row_key.clone()))
-            .on_press(v.on::<Telegram>(move |t, act| {
-                t.open_chat(id.clone(), open_title.clone(), act);
-            }))
-            .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, pt, act| {
-                t.menu_anchor.capture(pt, act.tx, None);
-                t.dismiss_accounts(act);
-                t.dismiss_message_menu(act);
-                t.dismiss_forward(act);
-                {
-                    let mut m = t.model.borrow_mut();
-                    m.show_accounts = false;
-                    m.menu_for = None;
-                    m.forward_for = None;
-                    m.chat_menu_for = Some(id_ctx.clone());
-                }
-                t.last_chat_menu = Some(id_ctx.clone());
-                let target = t.chat_menu_rect();
-                let origin = unidtk_shell::surface::project_origin(t.menu_anchor.point_origin(20.0), target);
-                act.open_popup("tg-chat-menu", target, origin, 10.0, 11.0);
-                act.redraw();
-            })),
-    )
+    let mut row_el = row()
+        .key(row_key.clone())
+        .w_full()
+        .h_full()
+        .px(7.0)
+        .gap(8.0)
+        .radius(9.0)
+        .items_center()
+        .clip_corners([9.0; 4])
+        .fill(bg)
+        .hover_fill(hover)
+        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .child(av)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom))
+        .on_press(v.on::<Telegram>(move |t, act| {
+            t.open_chat(id.clone(), open_title.clone(), act);
+        }))
+        .on_secondary_press_local(v.on_secondary::<Telegram>(move |t, pt, act| {
+            t.menu_anchor.capture(pt, act.tx, None);
+            t.dismiss_accounts(act);
+            t.dismiss_message_menu(act);
+            t.dismiss_forward(act);
+            {
+                let mut m = t.model.borrow_mut();
+                m.show_accounts = false;
+                m.menu_for = None;
+                m.forward_for = None;
+                m.chat_menu_for = Some(id_ctx.clone());
+            }
+            t.last_chat_menu = Some(id_ctx.clone());
+            let target = t.chat_menu_rect();
+            let origin = unidtk_shell::surface::project_origin(t.menu_anchor.point_origin(20.0), target);
+            act.open_popup("tg-chat-menu", target, origin, 10.0, 11.0);
+            act.redraw();
+        }));
+    // Only the live list tracks its rows as popup/transition origins; the underlay's
+    // namespaced keys must not overwrite them.
+    if ns.is_empty() {
+        row_el = row_el.on_drawn_layout_tx(track_layout(v, row_key));
+    }
+    el().w_full().h(58.0).px(5.0).py(1.5).child(row_el)
 }
 
 fn main_pane(v: &View<'_>, widget: &Telegram, model: &Model, body: Family, ink: Color) -> El {

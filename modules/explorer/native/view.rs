@@ -14,10 +14,10 @@ use unidtk_shell::widget::{Placement, View};
 use crate::icons;
 use crate::model::{
     breadcrumbs, format_bytes, plural_items, CtxAction, DriveInfo, FileItem, Model, PickerMode,
-    SearchHit, SortColumn, ThumbState, ViewMode, MY_PC,
+    SearchHit, SortColumn, Tab, ThumbState, ViewMode, MY_PC,
 };
 use crate::tabs;
-use crate::Explorer;
+use crate::{Explorer, PrevPane};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const PREVIEW_W: f32 = 252.0;
@@ -88,12 +88,24 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let tab_bar = render_tab_bar(v, &m, w, sep);
     let toolbar = render_toolbar(widget, v, &m, w, sep);
     let sidebar = render_sidebar(widget, v, &m, body_h, sep);
-    let center = render_center(widget, v, &m, main_w, body_h, sep);
+    let center = render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Live);
     let (pane_frame, pane_state) = pane_morph(v, pane);
+    let pane_running = matches!(v.morph(tabs::PANE_KEY), Some((_, pose)) if !(pose.done && pose.open));
 
-    // The pane is the one part a tab press unfolds (`r[shell.one-morph]`): it keeps its slot in
-    // the body row and is drawn clipped by the morph's clip from the tab that opened it.
-    let mut mid = row().w(w).h(body_h).child(sidebar).child(el().w(main_w).h(body_h));
+    // The pane is the one part a press unfolds (`r[shell.one-morph]`): it keeps its slot in
+    // the body row and is drawn clipped by the morph's clip from the trigger that opened it.
+    // While the unfold runs, the previous folder view stays drawn underneath it — inert, so
+    // its stale rows take no clicks mid-flight; once settled, the snapshot is dropped.
+    let mut mid = row().w(w).h(body_h).child(sidebar);
+    if pane_running {
+        mid = mid.child(
+            el().w(main_w).h(body_h).inert()
+                .child(render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Underlay)),
+        );
+    } else {
+        widget.prev_pane.borrow_mut().take();
+        mid = mid.child(el().w(main_w).h(body_h));
+    }
     if show_preview {
         mid = mid.child(render_preview(widget, v, &m, body_h, sep));
     }
@@ -523,10 +535,12 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
         for (i, drive) in m.drives.iter().enumerate() {
             let active = active_path.eq_ignore_ascii_case(&drive.path);
             let target = drive.path.clone();
+            let track = format!("hit:exp-drive:{i}");
+            let press_track = track.clone();
             let frac = drive.used_fraction();
             let accent = theme.panel_accent_ink();
             let mut item = col()
-                .key(format!("hit:exp-drive:{i}"))
+                .key(track)
                 .w_full()
                 .px(8.0)
                 .py(6.0)
@@ -534,7 +548,8 @@ fn render_sidebar(widget: &Explorer, v: &View<'_>, m: &Model, body_h: f32, sep: 
                 .radius(8.0)
                 .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
                 .hover(theme.bg_elevated.alpha(0.09))
-                .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+                .on_drawn_layout_tx(track_trigger(v, press_track.clone()))
+                .on_press(v.on::<Explorer>(move |e, act| e.navigate_from(&press_track, target.clone(), act)))
                 .child(
                     row()
                         .w_full()
@@ -592,6 +607,8 @@ fn sidebar_row(
     let theme = v.theme;
     let ink = v.ink;
     let accent = theme.panel_accent_ink();
+    let track = key.clone();
+    let press_track = key.clone();
     row()
         .key(key)
         .w_full()
@@ -603,7 +620,8 @@ fn sidebar_row(
         .items_center()
         .fill(if active { accent.alpha(0.16) } else { Color::TRANSPARENT })
         .hover(theme.bg_elevated.alpha(0.09))
-        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+        .on_drawn_layout_tx(track_trigger(v, track))
+        .on_press(v.on::<Explorer>(move |e, act| e.navigate_from(&press_track, target.clone(), act)))
         .child(v.svg(icon, 15.0, if active { accent } else { ink.alpha(0.72) }))
         .child(
             text(label)
@@ -616,15 +634,31 @@ fn sidebar_row(
         )
 }
 
-fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h: f32, sep: Color) -> El {
+/// Which folder view a center render draws: the live tab, or the previous view kept
+/// underneath a running pane unfold (`r[motion.clip-morph]`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PaneSrc {
+    Live,
+    Underlay,
+}
+
+fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h: f32, sep: Color, src: PaneSrc) -> El {
     let theme = v.theme;
     let ink = v.ink;
 
-    if m.search_active {
+    if m.search_active && src == PaneSrc::Live {
         return render_search_results(widget, v, m, main_w, body_h, sep);
     }
 
-    let tab = m.tab();
+    // The tab this render draws: the live one, or the previous view snapshotted under a
+    // running pane unfold.
+    let prev_guard = widget.prev_pane.borrow();
+    let tab: &Tab = match (src, &*prev_guard) {
+        (PaneSrc::Live, _) => m.tab(),
+        (PaneSrc::Underlay, Some(PrevPane::Tab(idx))) => m.tabs.get(*idx).unwrap_or_else(|| m.tab()),
+        (PaneSrc::Underlay, Some(PrevPane::Snapshot(prev))) => prev,
+        (PaneSrc::Underlay, None) => m.tab(),
+    };
 
     if tab.path == MY_PC {
         return render_this_pc(widget, v, m, main_w, body_h);
@@ -718,18 +752,21 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
         cell_w.to_bits(),
         m.active_tab,
         m.renaming_path.clone(),
+        src,
     );
 
+    let key_ns = if src == PaneSrc::Live { "" } else { "prev-" };
     let rows = col()
-        .key("explorer-file-rows")
+        .key(format!("{key_ns}explorer-file-rows"))
         .w_full()
         .growth(rune::GrowthSpec::default())
         .virtual_rows(
             row_count,
             row_h,
-            move |_host: &unidtk_shell::Host, i| {
+            move |host: &unidtk_shell::Host, i| {
                 let m = model_key_rc.borrow();
-                let tab = m.tab();
+                let guard = pane_row_prev(host, src);
+                let tab = pane_row_tab(&m, guard.as_ref().and_then(|g| g.as_ref()));
                 match mode {
                     ViewMode::List => tab.items.get(i).map_or_else(|| format!("row:{i}"), |it| it.path.clone()).into(),
                     ViewMode::Grid => format!("grid-row:{}:{}", tab.id, i).into(),
@@ -739,29 +776,53 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
                 let Some(view) = host.widget_view("explorer") else { return el() };
                 let rename_edit = host.widget::<Explorer>("explorer").map(|e| &e.rename_edit);
                 let m = model_rc.borrow();
-                let tab = m.tab();
+                let guard = pane_row_prev(host, src);
+                let tab = pane_row_tab(&m, guard.as_ref().and_then(|g| g.as_ref()));
                 match mode {
                     ViewMode::List => {
                         let Some(item) = tab.items.get(i) else { return el() };
-                        render_list_row(&view, &m, item, i, main_w, rename_edit)
+                        render_list_row(&view, &m, item, i, main_w, rename_edit, src == PaneSrc::Live)
                     }
-                    ViewMode::Grid => render_grid_row(&view, &m, i, cols, main_w, cell_w),
+                    ViewMode::Grid => render_grid_row(&view, &m, tab, i, cols, main_w, cell_w, src == PaneSrc::Live),
                 }
             },
         )
         .virtual_rows_version(version);
 
-    let viewport = col()
-        .key("explorer-list-scroll")
+    let mut viewport = col()
+        .key(format!("{key_ns}explorer-list-scroll"))
         .w(main_w)
         .h(list_h)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])))
-        .on_secondary_press_local(v.on_secondary::<Explorer>(|e, pt, act| e.open_context_menu(None, pt, act)))
-        .child(rows);
+        .scroll(ScrollSpec { stick_bottom: false });
+    if src == PaneSrc::Live {
+        viewport = viewport
+            .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])))
+            .on_secondary_press_local(v.on_secondary::<Explorer>(|e, pt, act| e.open_context_menu(None, pt, act)));
+    }
+    viewport = viewport.child(rows);
 
     container.child(viewport)
+}
+
+/// The previous view a virtualized underlay row draws, borrowed where the row is built
+/// (after the view returned). `None` for a live render or when no snapshot is kept; the
+/// returned guard keeps the borrow alive for the row build.
+fn pane_row_prev<'a>(host: &'a unidtk_shell::Host, src: PaneSrc) -> Option<std::cell::Ref<'a, Option<PrevPane>>> {
+    if src != PaneSrc::Underlay {
+        return None;
+    }
+    host.widget::<Explorer>("explorer").map(|e| e.prev_pane.borrow())
+}
+
+/// The tab a virtualized pane row draws: the live tab, the previous tab still in the model,
+/// or the moved-out snapshot.
+fn pane_row_tab<'a>(m: &'a Model, prev: Option<&'a PrevPane>) -> &'a Tab {
+    match prev {
+        Some(PrevPane::Tab(idx)) => m.tabs.get(*idx).unwrap_or_else(|| m.tab()),
+        Some(PrevPane::Snapshot(prev)) => prev,
+        None => m.tab(),
+    }
 }
 
 fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
@@ -823,6 +884,7 @@ fn render_list_row(
     index: usize,
     main_w: f32,
     rename_edit: Option<&rune::TextEdit>,
+    track_file: bool,
 ) -> El {
     let theme = v.theme;
     let ink = v.ink;
@@ -937,6 +999,10 @@ fn render_list_row(
                 .truncate(),
         );
 
+    if track_file {
+        // The row's own drawn rect anchors the pane unfold when the folder is opened.
+        r = r.on_drawn_layout_tx(track_trigger(v, format!("file:{}", item.path)));
+    }
     if !is_renaming {
         r = r
             .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
@@ -947,8 +1013,7 @@ fn render_list_row(
     r
 }
 
-fn render_grid_row(v: &View<'_>, m: &Model, row_idx: usize, cols: usize, main_w: f32, cell_w: f32) -> El {
-    let tab = m.tab();
+fn render_grid_row(v: &View<'_>, m: &Model, tab: &Tab, row_idx: usize, cols: usize, main_w: f32, cell_w: f32, track_files: bool) -> El {
     let start = row_idx * cols;
     let end = (start + cols).min(tab.items.len());
     let mut line = row()
@@ -961,12 +1026,12 @@ fn render_grid_row(v: &View<'_>, m: &Model, row_idx: usize, cols: usize, main_w:
 
     for idx in start..end {
         let item = &tab.items[idx];
-        line = line.child(render_grid_tile(v, m, item, idx, cell_w));
+        line = line.child(render_grid_tile(v, m, item, idx, cell_w, track_files));
     }
     line
 }
 
-fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell_w: f32) -> El {
+fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell_w: f32, track_file: bool) -> El {
     let theme = v.theme;
     let ink = v.ink;
     let selected = m.selected.contains(&item.path);
@@ -978,7 +1043,7 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
     let path_ctx = item.path.clone();
 
     let accent = theme.panel_accent_ink();
-    col()
+    let mut tile = col()
         .key(format!("hit:exp-tile:{index}"))
         .size(cell_w, GRID_ROW_H - 6.0)
         .padding(8.0)
@@ -1018,7 +1083,12 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
                 .w((cell_w - 18.0).max(48.0))
                 .align(Align::Center)
                 .max_lines(2),
-        )
+        );
+    if track_file {
+        // The tile's own drawn rect anchors the pane unfold when the folder is opened.
+        tile = tile.on_drawn_layout_tx(track_trigger(v, format!("file:{}", item.path)));
+    }
+    tile
 }
 
 fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32, radius: f32) -> El {
@@ -1753,5 +1823,48 @@ mod tests {
             let used = 20.0 + cols as f32 * cell + (cols as f32 - 1.0) * GRID_GAP;
             assert!((used - width).abs() < 0.01, "width {width}: cols={cols} cell={cell} used={used}");
         }
+    }
+
+    /// (b) While a pane unfold runs, the virtualized rows resolve the previous view — the
+    /// snapshotted folder or the previous tab still in the model — not the live tab, so the
+    /// old folder stays drawn underneath the clip.
+    #[test]
+    fn underlay_rows_resolve_the_previous_view_not_the_live_tab() {
+        let mut m = Model::default();
+        m.tabs.clear();
+        let mut old = crate::model::Tab::new(1, "C:\\old".into());
+        old.items = vec![FileItem {
+            name: "a.txt".into(),
+            path: "C:\\old\\a.txt".into(),
+            ext: "txt".into(),
+            is_dir: false,
+            is_hidden: false,
+            file_size: None,
+            modified_time: None,
+            created_time: None,
+            modified_raw: 0,
+            created_raw: 0,
+        }];
+        old.scroll_y = 42.0;
+        m.tabs.push(old);
+        m.tabs.push(crate::model::Tab::new(2, "C:\\new".into()));
+        m.active_tab = 1;
+
+        let snapshot = PrevPane::Snapshot(Box::new(m.tabs[0].clone()));
+        let tab = pane_row_tab(&m, Some(&snapshot));
+        assert_eq!(tab.path, "C:\\old");
+        assert_eq!(tab.items.len(), 1);
+        assert_eq!(tab.scroll_y, 42.0, "the previous viewport state is preserved");
+
+        let by_index = pane_row_tab(&m, Some(&PrevPane::Tab(0)));
+        assert_eq!(by_index.path, "C:\\old");
+        assert_eq!(by_index.items.len(), 1);
+
+        let live = pane_row_tab(&m, None);
+        assert_eq!(live.path, "C:\\new", "a live render draws the active tab");
+
+        // A stale index (the tab was closed meanwhile) falls back to the live tab.
+        let stale = pane_row_tab(&m, Some(&PrevPane::Tab(9)));
+        assert_eq!(stale.path, "C:\\new");
     }
 }

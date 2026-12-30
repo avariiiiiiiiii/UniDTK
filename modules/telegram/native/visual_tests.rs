@@ -6,7 +6,6 @@ use rune::el::El;
 use rune::runtime::{Cx, Env};
 use rune::{App, AppSpec, PointerButton, Runtime};
 use serde_json::{json, Value};
-use unidtk_shell::surface::project_origin;
 use unidtk_shell::widget::Placement;
 use unidtk_shell::{widget::WidgetType, Host};
 
@@ -609,15 +608,11 @@ fn a_folder_tab_feeds_its_own_drawn_rect_to_the_chat_list_morph() {
             "mainChatListPosition": 0
         }));
     }
+    host.widget_fixture_live_motion(1.0);
     let mut rt = runtime(host, view);
+    rt.poll = Some(Host::widget_fixture_poll);
     let panel = rect(&rt, "telegram-panel-root");
     let list = rect(&rt, "telegram-chat-scroll");
-    let target = Placement {
-        x: list[0] - panel[0],
-        y: list[1] - panel[1],
-        w: list[2],
-        h: list[3],
-    };
     let tabs = [
         ("telegram-tab:all", model::ChatListTab::All),
         ("telegram-tab:folder:1", model::ChatListTab::Folder(1)),
@@ -630,8 +625,8 @@ fn a_folder_tab_feeds_its_own_drawn_rect_to_the_chat_list_morph() {
             "{tab_key} must sit above the chat list ({drawn:?} vs {list:?})"
         );
         let local = Placement { x: drawn[0] - panel[0], y: drawn[1] - panel[1], w: drawn[2], h: drawn[3] };
-        // Every tab records the rectangle it was actually drawn at, and that is the rect the
-        // click hands to `Act::open_transition` -- not a guessed neighbouring patch.
+        // Every tab records the rectangle it was actually drawn at, and that exact rect — not
+        // a patch projected onto the list's top edge — is what the click hands to the unfold.
         let tracked = rt
             .state
             .widget_fixture_state::<Telegram>(ID)
@@ -645,22 +640,41 @@ fn a_folder_tab_feeds_its_own_drawn_rect_to_the_chat_list_morph() {
                 && (tracked.h - local.h).abs() <= 1.0,
             "{tab_key} tracked {tracked:?} but drew {local:?}"
         );
-        let origin = project_origin(local, target);
-        assert!(
-            (origin.y - target.y).abs() <= 1.0,
-            "{tab_key}: the clip starts on the chat list's top edge, got {origin:?} in {target:?}"
-        );
-        assert!(
-            origin.x >= target.x - 1.0 && origin.x + origin.w <= target.x + target.w + 1.0,
-            "{tab_key}: the projected origin stays inside the pane, got {origin:?}"
-        );
     }
-    // Clicking a tab switches the list in place: the pane never resizes under the morph.
+    // Clicking a tab unfolds the list from the pill's own rect over the previous tab's list;
+    // the pane never resizes under the morph.
     let folder_tab = point(&rt, "telegram-tab:folder:1");
-    click(&mut rt, folder_tab, PointerButton::Primary);
+    rt.pointer_move(folder_tab.0, folder_tab.1);
+    rt.button_down(folder_tab.0, folder_tab.1, PointerButton::Primary);
+    rt.button_up(folder_tab.0, folder_tab.1, PointerButton::Primary);
+    let mut clip = None;
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+        if let Some(presented) = rt.presented("telegram-chat-list-clip") {
+            clip = Some(presented.0);
+            break;
+        }
+    }
+    let clip = clip.expect("the list unfold runs after the press");
+    assert!(
+        clip[1] < list[1] - 8.0,
+        "mid-flight the window still unfolds from the pill above the list, not its top edge: {clip:?} vs {list:?}"
+    );
+    assert!(
+        rt.presented("prev-telegram-chat-scroll").is_some(),
+        "the previous tab's list stays drawn underneath the clip"
+    );
     assert_eq!(
         rt.state.widget_fixture_state::<Telegram>(ID).model.borrow().active_tab,
         model::ChatListTab::Folder(1)
+    );
+    assert_same_rect(list, rect(&rt, "telegram-chat-scroll"));
+    // Settled: the underlay is dropped and the live list keeps its exact viewport.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(
+        rt.presented("prev-telegram-chat-scroll").is_none(),
+        "the underlay is dropped once the morph settles"
     );
     assert_same_rect(list, rect(&rt, "telegram-chat-scroll"));
 }
@@ -814,4 +828,188 @@ fn the_pin_bar_pages_through_several_pins_and_unpins_in_place() {
     advance(&mut rt);
     assert!(rt.find("telegram-pin-unpin").is_none(), "read-only chats hide the unpin control");
     assert!(rt.find("telegram-pin-next").is_some());
+}
+
+/// The live Windows bug: TDLib references the original source of media the user
+/// sent from this PC in place (outgoing `inputFileLocal` files are never copied
+/// into `files_directory`), so the attachment path lies outside the cache root.
+/// An outgoing message attests that source and the player must open; the same
+/// path on an incoming message stays rejected.
+#[cfg(windows)]
+#[test]
+fn an_outgoing_video_source_outside_the_cache_opens_the_player() {
+    struct TempVideo {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+    impl Drop for TempVideo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "unidtk-telegram-visual-video-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sent.mp4");
+    std::fs::write(&path, b"fake user-sent video").unwrap();
+    let tmp = TempVideo { dir, path };
+    let source = tmp.path.to_string_lossy().into_owned();
+    let history = |from: &str| {
+        json!([{
+            "id": "1", "from": from, "canBeSaved": true, "text": "Клип", "time": "1767438000",
+            "attachmentKind": "video", "attachmentWidth": 1280, "attachmentHeight": 720,
+            "attachmentDuration": 42, "attachmentLocalPath": source
+        }])
+    };
+
+    let mut rt = runtime(fixture(false, true), view);
+    rt.update(|host, _| {
+        host.widget_fixture_state::<Telegram>(ID)
+            .model
+            .borrow_mut()
+            .take_messages(&history("me"));
+    });
+    advance(&mut rt);
+    let media = point(&rt, "telegram-media:1");
+    click(&mut rt, media, PointerButton::Primary);
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        assert!(
+            tg.player.is_some(),
+            "an attested outgoing source outside the cache must open the player"
+        );
+    }
+    assert!(
+        rt.find("telegram-player").is_some(),
+        "the player card must be presented after the click"
+    );
+
+    // Negative control: the same out-of-cache path on an incoming message is
+    // not attested and must stay rejected.
+    rt.update(|host, _| {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        tg.player = None;
+        tg.model.borrow_mut().take_messages(&history("fixture-bot"));
+    });
+    advance(&mut rt);
+    let media = point(&rt, "telegram-media:1");
+    click(&mut rt, media, PointerButton::Primary);
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        assert!(
+            tg.player.is_none(),
+            "an unattested out-of-cache path must stay rejected"
+        );
+    }
+}
+
+/// Presses a key and runs frames until its morph clip is presented, so the assertions below
+/// sample the unfold while it runs no matter how many frames the press handler needs.
+fn press_and_running_clip(rt: &mut Runtime<Host>, key: &str, clip_key: &str) -> [f32; 4] {
+    let p = point(rt, key);
+    rt.pointer_move(p.0, p.1);
+    rt.button_down(p.0, p.1, PointerButton::Primary);
+    rt.button_up(p.0, p.1, PointerButton::Primary);
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+        if let Some(presented) = rt.presented(clip_key) {
+            return presented.0;
+        }
+    }
+    panic!("the {clip_key} unfold never ran after pressing {key}");
+}
+
+#[test]
+fn a_chat_row_unfolds_the_main_pane_from_its_exact_rect_over_the_previous_pane() {
+    let mut host = fixture(false, true);
+    host.widget_fixture_live_motion(1.0);
+    let mut rt = runtime(host, view);
+    rt.poll = Some(Host::widget_fixture_poll);
+    let row = rect(&rt, "telegram-chat:102");
+    let main = rect(&rt, "telegram-main-pane");
+    let list_before = rect(&rt, "telegram-chat-scroll");
+    assert!(
+        row[0] + row[2] <= main[0] + 0.5,
+        "the chat row sits in the sidebar, left of the main pane: {row:?} vs {main:?}"
+    );
+    let clip = press_and_running_clip(&mut rt, "telegram-chat:102", "telegram-main-clip");
+    // (a) The window unfolds from the row's exact rect: mid-flight it still reaches left of
+    // the main pane over the sidebar, where the old projected origin snapped to the edge.
+    assert!(
+        clip[0] < main[0] - 8.0,
+        "mid-flight the window is still over the sidebar, not clamped to the pane edge: {clip:?} vs {main:?}"
+    );
+    assert!(
+        clip[0] >= row[0] - 2.0,
+        "and it started at the row itself, not left of it: {clip:?} vs {row:?}"
+    );
+    // (b) The previous pane — chat 101's thread — stays drawn underneath the clip.
+    assert!(
+        rt.presented("telegram-message:1").is_some(),
+        "the previous thread stays present underneath during the transition"
+    );
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        assert_eq!(tg.model.borrow().open_chat.as_deref(), Some("102"));
+        assert!(tg.prev_main.borrow().is_some(), "the previous pane is snapshotted");
+    }
+    // (c) The sidebar viewport keeps its geometry through the transition.
+    assert_same_rect(list_before, rect(&rt, "telegram-chat-scroll"));
+    // Settled: the underlay and its snapshot are dropped, the clip covers the whole pane.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(
+        rt.presented("telegram-message:1").is_none(),
+        "the underlay is dropped once the morph settles"
+    );
+    {
+        let tg = rt.state.widget_fixture_state::<Telegram>(ID);
+        assert!(tg.prev_main.borrow().is_none(), "the snapshot is released once settled");
+    }
+    assert_same_rect(list_before, rect(&rt, "telegram-chat-scroll"));
+    assert_same_rect(main, rect(&rt, "telegram-main-clip"));
+}
+
+#[test]
+fn a_forum_topic_row_unfolds_the_thread_from_its_exact_rect_over_the_topic_list() {
+    let mut host = fixture(false, false);
+    host.widget_fixture_live_motion(1.0);
+    let mut rt = runtime(host, view);
+    rt.poll = Some(Host::widget_fixture_poll);
+    rt.update(|host, _| topics(host));
+    advance(&mut rt);
+    let topic = rect(&rt, "telegram-topic:77");
+    let main = rect(&rt, "telegram-main-pane");
+    assert!(within(main, topic), "the topic row sits inside the main pane: {topic:?} vs {main:?}");
+    let clip = press_and_running_clip(&mut rt, "telegram-topic:77", "telegram-main-clip");
+    // (a) The window starts at the pressed row's own rect and has not yet covered the pane.
+    assert!(
+        clip[2] < main[2] - 8.0 || clip[3] < main[3] - 8.0,
+        "mid-flight the window has not yet covered the pane: {clip:?} vs {main:?}"
+    );
+    assert!(
+        clip[0] < topic[0] + topic[2]
+            && clip[0] + clip[2] > topic[0]
+            && clip[1] < topic[1] + topic[3]
+            && clip[1] + clip[3] > topic[1],
+        "the window still overlaps the pressed row: {clip:?} vs {topic:?}"
+    );
+    // (b) The topic list stays drawn underneath the unfolding thread.
+    assert!(
+        rt.presented("telegram-topics-scroll").is_some(),
+        "the topic list stays present underneath during the transition"
+    );
+    // Settled: the underlay is dropped.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(
+        rt.presented("telegram-topics-scroll").is_none(),
+        "the underlay is dropped once the morph settles"
+    );
 }

@@ -142,4 +142,24 @@ impl Host {
         any.downcast_mut::<W>()
             .expect("fixture widget type mismatch")
     }
+
+    /// Runs the fixture's local morphs at a real motion scale instead of settling them in
+    /// the press frame, so a test can observe mid-flight poses and underlays. Deterministic:
+    /// reduced motion is off and the profile is balanced, whatever the OS setting is.
+    pub fn widget_fixture_live_motion(&mut self, scale: f32) {
+        self.fixture_mode = false;
+        self.motion = crate::motion::Motion {
+            profile: crate::motion::Profile::Balanced,
+            scale: if scale.is_finite() { scale.clamp(0.0, 3.0) } else { 1.0 },
+            reduced: false,
+        };
+    }
+
+    /// The shell's frame poll as a `Runtime::poll` fn pointer (`rt.poll = Some(Host::widget_fixture_poll)`).
+    /// A headless fixture runtime never runs it on its own, so without this wiring a running
+    /// morph keeps no frames coming and never settles; with it, morphs advance and finish
+    /// exactly like on the live desk.
+    pub fn widget_fixture_poll(host: &mut Host, clock: f64, tx: &mut Tx) -> bool {
+        poll(host, clock, tx)
+    }
 }

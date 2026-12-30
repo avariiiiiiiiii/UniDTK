@@ -543,6 +543,16 @@ pub struct Act<'t> {
 pub(crate) type Reply = Box<dyn FnOnce(&mut dyn Widget, Result<Value, String>, &mut Act<'_>) + Send>;
 pub(crate) type FilePickReply = Box<dyn FnOnce(&mut dyn Widget, Result<Option<String>, String>, &mut Act<'_>) + Send>;
 
+/// The kind of a widget-owned local morph: a fading standalone popup, an opaque pane
+/// transition whose origin is projected into the target, or an opaque unfold that starts at
+/// the trigger's exact rectangle even outside the target (`r[motion.clip-morph]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalMorphKind {
+    Popup,
+    View,
+    Unfold,
+}
+
 pub(crate) enum Op {
     Call { cmd: String, args: Value, reply: Option<Reply>, timeout: std::time::Duration },
     PickFile { title: String, folder: bool, reply: FilePickReply },
@@ -553,7 +563,7 @@ pub(crate) enum Op {
     Open,
     OpenOverlay { origin: Placement, radius: f32, size: (f32, f32) },
     OpenCanvasOverlay { size: (f32, f32) },
-    OpenLocalMorph { key: String, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, view: bool },
+    OpenLocalMorph { key: String, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32, kind: LocalMorphKind },
     CloseLocalMorph { key: String },
     ResizeOverlay { size: (f32, f32) },
     Close,
@@ -672,7 +682,7 @@ impl<'t> Act<'t> {
     /// Repeating the call with a new `target` retargets without a jump.
     pub fn open_popup(&mut self, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32) {
         self.ops.push(Op::OpenLocalMorph {
-            key: key.to_string(), target, origin, origin_radius, target_radius, view: false,
+            key: key.to_string(), target, origin, origin_radius, target_radius, kind: LocalMorphKind::Popup,
         });
     }
 
@@ -681,7 +691,19 @@ impl<'t> Act<'t> {
     /// topics, settings, auth, back).
     pub fn open_transition(&mut self, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32) {
         self.ops.push(Op::OpenLocalMorph {
-            key: key.to_string(), target, origin, origin_radius, target_radius, view: true,
+            key: key.to_string(), target, origin, origin_radius, target_radius, kind: LocalMorphKind::View,
+        });
+    }
+
+    /// Opens an inner pane transition (`key`) that unfolds from the trigger's **exact**
+    /// rectangle into `target`, with no projection of the origin onto the target's edges:
+    /// a sidebar row, tab pill or folder tile that lies outside the pane starts the clip at
+    /// its own drawn rect, and the previous pane stays visible underneath until covered
+    /// (`r[motion.clip-morph]`, `r[motion.reversal]`). The widget keeps drawing the previous
+    /// content under the clip while `View::morph(key)` is running.
+    pub fn open_unfold(&mut self, key: &str, target: Placement, origin: Placement, origin_radius: f32, target_radius: f32) {
+        self.ops.push(Op::OpenLocalMorph {
+            key: key.to_string(), target, origin, origin_radius, target_radius, kind: LocalMorphKind::Unfold,
         });
     }
 

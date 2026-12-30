@@ -330,6 +330,14 @@ pub(crate) struct Telegram {
     last_confirm: Option<ConfirmAction>,
     last_lightbox: Option<Lightbox>,
     last_mentions: Vec<Member>,
+    /// The main pane as it was before a pane transition started: drawn underneath the
+    /// unfolding clip until the morph settles, so no blank gap shows while the new pane
+    /// expands over it (`r[motion.clip-morph]`).
+    prev_main: RefCell<Option<Model>>,
+    /// The chat-list tab drawn underneath an unfolding folder-tab switch.
+    prev_tab: Cell<Option<ChatListTab>>,
+    /// Scroll offset of the underlay chat list (kept apart from the live list's).
+    prev_chat_offset: Rc<Cell<(f32, f32)>>,
     /// The previous playback kept alive briefly so the player overlay can fold away.
     player_closing: Option<(player::Playback, Instant)>,
     reads: reads::ReadTracker,
@@ -412,8 +420,16 @@ impl Telegram {
         let origin = origin_key
             .and_then(|k| self.menu_anchor.local_rect(k))
             .unwrap_or(Placement { x: target.x - 48.0, y: 84.0, w: 48.0, h: 42.0 });
-        let origin = unidtk_shell::surface::project_origin(origin, target);
-        act.open_transition("tg-main", target, origin, 9.0, 0.0);
+        // The pane unfolds from the trigger's exact drawn rect — a chat row in the sidebar,
+        // a topic row, the back button — with no projection onto the pane's edges
+        // (`r[motion.clip-morph]`). The pane as it was stays drawn underneath the clip until
+        // the morph settles, so the switch never shows a blank gap.
+        let snapshot = {
+            let m = self.model.borrow();
+            (m.open_chat.is_some() || m.show_settings).then(|| m.clone())
+        };
+        *self.prev_main.borrow_mut() = snapshot;
+        act.open_unfold("tg-main", target, origin, 9.0, 0.0);
     }
 
     pub(crate) fn transition_chat_list(&mut self, origin_key: Option<&str>, act: &mut Act<'_>) {
@@ -424,8 +440,8 @@ impl Telegram {
         let origin = origin_key
             .and_then(|k| self.menu_anchor.local_rect(k))
             .unwrap_or(Placement { x: 8.0, y: target.y - 30.0, w: 48.0, h: 26.0 });
-        let origin = unidtk_shell::surface::project_origin(origin, target);
-        act.open_transition("tg-chat-list", target, origin, 7.0, 0.0);
+        // The list unfolds from the pressed tab pill's exact rect, above the list included.
+        act.open_unfold("tg-chat-list", target, origin, 7.0, 0.0);
     }
 
     pub(crate) fn dismiss_accounts(&mut self, act: &mut Act<'_>) {
@@ -669,6 +685,8 @@ impl Telegram {
         };
         if changed {
             self.dismiss_panel_popups(act);
+            // The previous tab's list stays drawn underneath the unfolding clip.
+            self.prev_tab.set(Some(self.model.borrow().active_tab));
             self.transition_chat_list(Some(&key), act);
         }
         act.tx.scroll_into_view_in("telegram-folder-tabs", key);
@@ -1214,16 +1232,21 @@ impl Telegram {
     }
 
     fn present_downloaded_media(&mut self, msg_id: &str, direct_click: bool, act: &mut Act<'_>) {
-        let Some((kind, path, caption, can_save)) = self.model.borrow().message(msg_id)
+        let Some((kind, path, caption, can_save, outgoing)) = self.model.borrow().message(msg_id)
             .and_then(|m| Some((
                 m.attachment_kind.clone()?,
                 m.attachment_path.clone()?,
                 m.text.clone(),
                 m.can_save,
+                m.outgoing,
             ))) else { return };
         let allow_external = can_save && self.current_chat_allows_export();
+        // TDLib references the original source of media the user sent from this PC
+        // in place instead of copying it into the cache, so an outgoing message's
+        // path may legitimately lie outside the cache root; incoming messages never
+        // carry out-of-cache local paths.
         if player::Playback::supports(&kind) {
-            match player::Playback::start(&kind, &path, allow_external) {
+            match player::Playback::start(&kind, &path, allow_external, outgoing) {
                 Ok(playback) => {
                     self.dismiss_lightbox(act);
                     self.model.borrow_mut().lightbox = None;
@@ -1244,7 +1267,7 @@ impl Telegram {
                 Err(error) => act.toast(error.to_string()),
             }
         } else if matches!(kind.as_str(), "photo" | "sticker") {
-            match player::trusted_still(&path) {
+            match player::trusted_still(&path, outgoing) {
                 Ok(path) => {
                     if self.player.is_some() {
                         self.dismiss_player(act);

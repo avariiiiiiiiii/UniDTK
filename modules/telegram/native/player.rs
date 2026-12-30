@@ -109,10 +109,17 @@ impl fmt::Display for PlaybackError {
 
 /// A path selected by Telegram and resolved beneath its local cache. No URL,
 /// UNC or device path may be passed to the OS decoder.
+///
+/// `outgoing_source` attests that the path is the local file of a message the
+/// user sent from this PC. TDLib references such `inputFileLocal` sources in
+/// place instead of copying them into `files_directory`, so they legitimately
+/// lie outside the cache root; incoming messages never carry out-of-cache
+/// local paths, which keeps the attestation out of a remote peer's reach.
 fn trusted_file(
     cache: &Path,
     path: &Path,
     accept: impl FnOnce(&Path) -> bool,
+    outgoing_source: bool,
 ) -> Result<PathBuf, PlaybackError> {
     if !local_path(path) || !local_path(cache) {
         return Err(PlaybackError::OutsideCache);
@@ -123,7 +130,10 @@ fn trusted_file(
     let path = path
         .canonicalize()
         .map_err(|_| PlaybackError::Unavailable)?;
-    if !local_path(&base) || !local_path(&path) || !path.starts_with(&base) {
+    if !local_path(&base)
+        || !local_path(&path)
+        || (!path.starts_with(&base) && !outgoing_source)
+    {
         return Err(PlaybackError::OutsideCache);
     }
     if !accept(&path) {
@@ -226,9 +236,9 @@ fn cache_root() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn trusted_still(raw: &str) -> Result<String, PlaybackError> {
+pub(super) fn trusted_still(raw: &str, outgoing_source: bool) -> Result<String, PlaybackError> {
     let cache = cache_root().ok_or(PlaybackError::Unavailable)?;
-    trusted_file(&cache, Path::new(raw), |p| Kind::Still.accepts(p))?;
+    trusted_file(&cache, Path::new(raw), |p| Kind::Still.accepts(p), outgoing_source)?;
     Ok(raw.to_owned())
 }
 
@@ -247,7 +257,7 @@ pub(super) fn system_open_path(raw: &str) -> Option<String> {
     if !system_suffix(Path::new(raw)) {
         return None;
     }
-    let path = trusted_file(&cache_root()?, Path::new(raw), system_suffix).ok()?;
+    let path = trusted_file(&cache_root()?, Path::new(raw), system_suffix, false).ok()?;
     path.into_os_string().into_string().ok()
 }
 
@@ -270,10 +280,11 @@ impl Playback {
         kind: &str,
         path: &str,
         allow_external: bool,
+        outgoing_source: bool,
     ) -> Result<Self, PlaybackError> {
         let kind = Kind::parse(kind).ok_or(PlaybackError::UnsupportedKind)?;
         let cache = cache_root().ok_or(PlaybackError::Unavailable)?;
-        let trusted = trusted_file(&cache, Path::new(path), |p| kind.accepts(p))?;
+        let trusted = trusted_file(&cache, Path::new(path), |p| kind.accepts(p), outgoing_source)?;
         let clip = match kind {
             Kind::Audio => Player::audio(trusted),
             Kind::Video => Player::file(trusted),
@@ -629,6 +640,120 @@ pub(super) fn overlay(v: &View<'_>, widget: &Telegram) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real on-disk fixture mirroring the live layout: a fake TDLib cache with a
+    /// downloaded video inside it (multi-account `accounts/<id>/files/videos`) and
+    /// the local source of a video the user sent from this PC outside the cache.
+    struct Fixture {
+        root: PathBuf,
+        cache: PathBuf,
+        downloaded: PathBuf,
+        sent_source: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("unidtk-tg-player-{}-{seq}", std::process::id()));
+            let cache = root.join("tdlib");
+            let downloaded = cache
+                .join("accounts")
+                .join("acc_fixture")
+                .join("files")
+                .join("videos")
+                .join("downloaded.mp4");
+            let sent_source = root.join("Videos").join("sent.mp4");
+            std::fs::create_dir_all(downloaded.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(sent_source.parent().unwrap()).unwrap();
+            std::fs::write(&downloaded, b"fake downloaded video").unwrap();
+            std::fs::write(&sent_source, b"fake user-sent video").unwrap();
+            Self { root, cache, downloaded, sent_source }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The live bug: TDLib references the original source of a video the user sent
+    /// from this PC in place (outgoing `inputFileLocal` files are never copied into
+    /// the cache), so the path lies outside the cache root and must still play once
+    /// the caller attests the message is outgoing.
+    #[test]
+    fn outgoing_message_source_outside_cache_must_be_playable() {
+        let f = Fixture::new();
+        // Unattested callers (the export gate) keep the cache-only policy.
+        assert_eq!(
+            trusted_file(&f.cache, &f.sent_source, |p| Kind::Video.accepts(p), false).unwrap_err(),
+            PlaybackError::OutsideCache
+        );
+        // The attested outgoing source plays and the decoder gets a normal DOS path.
+        let trusted =
+            trusted_file(&f.cache, &f.sent_source, |p| Kind::Video.accepts(p), true).unwrap();
+        assert!(!trusted.to_string_lossy().starts_with(r"\\?\"));
+        assert!(trusted.ends_with("sent.mp4"));
+        // Downloaded cache media plays without attestation, multi-account layout included.
+        assert!(trusted_file(&f.cache, &f.downloaded, |p| Kind::Video.accepts(p), false).is_ok());
+        assert!(trusted_file(&f.cache, &f.downloaded, |p| Kind::Video.accepts(p), true).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn outgoing_source_attestation_never_admits_urls_unc_devices_or_streams() {
+        let f = Fixture::new();
+        for p in [
+            "https://example.invalid/a.mp4",
+            r"\\example.invalid\share\a.mp4",
+            r"\\?\UNC\example.invalid\share\a.mp4",
+            r"\\.\NUL.mp4",
+            r"C:\cache\voice.mp4:payload",
+            r"videos\relative.mp4",
+        ] {
+            assert_eq!(
+                trusted_file(&f.cache, Path::new(p), |q| Kind::Video.accepts(q), true)
+                    .unwrap_err(),
+                PlaybackError::OutsideCache,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn attested_outgoing_source_still_checks_format_existence_and_size() {
+        let f = Fixture::new();
+        // The extension must match the kind even for an attested source.
+        assert_eq!(
+            trusted_file(&f.cache, &f.sent_source, |p| Kind::Audio.accepts(p), true).unwrap_err(),
+            PlaybackError::UnsupportedFormat
+        );
+        // A missing file is unavailable, not outside the cache.
+        let missing = f.root.join("Videos").join("gone.mp4");
+        assert_eq!(
+            trusted_file(&f.cache, &missing, |p| Kind::Video.accepts(p), true).unwrap_err(),
+            PlaybackError::Unavailable
+        );
+        // An empty file is unavailable.
+        let empty = f.root.join("Videos").join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            trusted_file(&f.cache, &empty, |p| Kind::Video.accepts(p), true).unwrap_err(),
+            PlaybackError::Unavailable
+        );
+        // The size cap applies to attested sources too (sparse file, no real bytes).
+        let big = f.root.join("Videos").join("big.mp4");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            trusted_file(&f.cache, &big, |p| Kind::Video.accepts(p), true).unwrap_err(),
+            PlaybackError::TooLarge
+        );
+    }
 
     #[test]
     fn kinds_never_direct_documents_or_unknown_formats_to_a_decoder() {

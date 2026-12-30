@@ -77,10 +77,22 @@ pub struct Explorer {
     /// Where the overlay root and the tab strip's triggers were drawn, so a press unfolds the
     /// pane from the tab it landed on (`r[shell.one-morph]`, `r[motion.clip-morph]`).
     pub(crate) tracks: tabs::Tracked,
+    /// The folder view drawn underneath a running pane unfold, so the new pane expands over
+    /// the previous one with no blank gap (`r[motion.clip-morph]`).
+    pub(crate) prev_pane: RefCell<Option<PrevPane>>,
     is_open: bool,
     bootstrapped: bool,
     search_due: Option<Instant>,
     thumb_due: Option<Instant>,
+}
+
+/// The previous folder view kept under a running pane unfold: either the previous tab, still
+/// alive in the model at its index, or the previous folder's listing moved out of the tab
+/// when a navigation replaced it (moved, never cloned).
+#[derive(Debug)]
+pub(crate) enum PrevPane {
+    Tab(usize),
+    Snapshot(Box<crate::model::Tab>),
 }
 
 impl Default for Explorer {
@@ -98,6 +110,7 @@ impl Default for Explorer {
             last_radius: Cell::new(14.0),
             last_pane: Cell::new(None),
             tracks: tabs::Tracked::default(),
+            prev_pane: RefCell::new(None),
             is_open: false,
             bootstrapped: false,
             search_due: None,
@@ -107,16 +120,26 @@ impl Default for Explorer {
 }
 
 impl Explorer {
-    /// Unfolds the center pane from the tab the user pressed (`r[shell.one-morph]`,
-    /// `r[motion.clip-morph]`): the clip starts at that tab's own drawn rectangle, projected
-    /// into the pane, and the shell's local morph grows it over the canonical
-    /// `calculateDuration` of the growth (`r[motion.no-hardcoded-ms]`, obeying reduced motion).
-    /// A press that arrives while the previous unfold still runs turns from the live clip
-    /// instead of restarting (`r[motion.reversal]`), which is what keeps A -> B -> C smooth.
+    /// Unfolds the center pane from the trigger the user pressed (`r[shell.one-morph]`,
+    /// `r[motion.clip-morph]`): the clip starts at that trigger's own drawn rectangle — a tab
+    /// pill above the pane, a sidebar row beside it, a folder tile inside it — with no
+    /// projection onto the pane's edges, and grows over the canonical `calculateDuration` of
+    /// the growth (`r[motion.no-hardcoded-ms]`, obeying reduced motion). A press that arrives
+    /// while the previous unfold still runs turns from the live clip instead of restarting
+    /// (`r[motion.reversal]`), which is what keeps A -> B -> C smooth.
     fn pane_transition(&mut self, trigger: &str, act: &mut Act<'_>) {
         let Some(target) = self.last_pane.get() else { return };
-        let origin = tabs::pane_origin(self.tracks.local(trigger), target);
-        act.open_transition(tabs::PANE_KEY, target, origin, tabs::TAB_RADIUS, 0.0);
+        let origin = tabs::pane_origin(self.tracks.local(trigger));
+        act.open_unfold(tabs::PANE_KEY, target, origin, tabs::TAB_RADIUS, 0.0);
+    }
+
+    /// Navigates with the pane unfolding from the pressed trigger's own drawn rect — a
+    /// sidebar place or drive — over the previous folder view (`r[motion.clip-morph]`).
+    fn navigate_from(&mut self, trigger: &str, raw_path: String, act: &mut Act<'_>) {
+        if self.tracks.local(trigger).is_some() {
+            self.pane_transition(trigger, act);
+        }
+        self.navigate(raw_path, act);
     }
 
     fn open_for_path(&mut self, raw_path: &str, act: &mut Act<'_>) {
@@ -340,6 +363,8 @@ impl Explorer {
         let norm = normalize_input_path(&path);
         {
             let mut m = self.model.borrow_mut();
+            // The previous tab stays drawn under the unfold from the `+` the user pressed.
+            *self.prev_pane.borrow_mut() = Some(PrevPane::Tab(m.active_tab));
             let id = m.next_tab_id;
             m.next_tab_id += 1;
             m.tabs.push(Tab::new(id, norm));
@@ -368,6 +393,8 @@ impl Explorer {
                 return;
             }
             let cur_y = self.list_offset.get().0;
+            // The tab being left stays drawn under the unfold from the pressed tab pill.
+            *self.prev_pane.borrow_mut() = Some(PrevPane::Tab(m.active_tab));
             m.tab_mut().scroll_y = cur_y;
             m.active_tab = idx;
             m.selected.clear();
@@ -418,6 +445,8 @@ impl Explorer {
             (was_active.then(|| m.tab().id), closed)
         };
         self.tracks.forget(&tabs::tab_key(closed));
+        // The closed tab leaves the model, so no previous-view underlay outlives it.
+        self.prev_pane.borrow_mut().take();
         if let Some(id) = switch_to {
             self.pane_transition(&tabs::tab_key(id), act);
         }
@@ -426,8 +455,24 @@ impl Explorer {
         act.redraw();
     }
 
+    /// Moves the previous folder's listing out of the tab into the underlay snapshot (moved,
+    /// never cloned) when a navigation to `target` replaces it, so the view can keep drawing
+    /// the previous folder under a running pane unfold.
+    fn snapshot_prev_pane_for(&mut self, target: &str) {
+        let mut m = self.model.borrow_mut();
+        let tab = m.tab_mut();
+        if !tab.path.eq_ignore_ascii_case(target) {
+            let items = std::mem::take(&mut tab.items);
+            let mut snapshot = tab.clone();
+            snapshot.items = items;
+            *self.prev_pane.borrow_mut() = Some(PrevPane::Snapshot(Box::new(snapshot)));
+        }
+    }
+
     pub(crate) fn navigate(&mut self, raw_path: String, act: &mut Act<'_>) {
         let target = normalize_input_path(&raw_path);
+        // Keep the previous folder view under a running pane unfold.
+        self.snapshot_prev_pane_for(&target);
         {
             let mut m = self.model.borrow_mut();
             let tab = m.tab_mut();
@@ -921,6 +966,12 @@ impl Explorer {
             (is_dir, m.picker.as_ref().map(|p| p.folder))
         };
         if is_dir {
+            // A folder opened from the grid or list unfolds the pane from that tile's or
+            // row's own drawn rect, over the previous folder view.
+            let trigger = format!("file:{path}");
+            if self.tracks.local(&trigger).is_some() {
+                self.pane_transition(&trigger, act);
+            }
             self.navigate(path.to_string(), act);
         } else if let Some(folder_mode) = picker_folder {
             if !folder_mode {
@@ -1831,5 +1882,90 @@ impl Widget for Explorer {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FileItem, Tab};
+
+    fn item(name: &str, path: &str, is_dir: bool) -> FileItem {
+        FileItem {
+            name: name.to_string(),
+            path: path.to_string(),
+            ext: String::new(),
+            is_dir,
+            is_hidden: false,
+            file_size: None,
+            modified_time: None,
+            created_time: None,
+            modified_raw: 0,
+            created_raw: 0,
+        }
+    }
+
+    fn explorer_with_old_folder() -> Explorer {
+        let e = Explorer::default();
+        {
+            let mut m = e.model.borrow_mut();
+            m.tabs.clear();
+            let mut tab = Tab::new(1, "C:/old".into());
+            tab.items = vec![item("a.txt", "C:/old/a.txt", false), item("sub", "C:/old/sub", true)];
+            tab.scroll_y = 17.0;
+            m.tabs.push(tab);
+            m.active_tab = 0;
+        }
+        e
+    }
+
+    /// (b) A navigation keeps the previous folder view under the unfold: its listing moves
+    /// out of the live tab into the snapshot (path, items and scroll preserved), so the view
+    /// can keep drawing it beneath the clip instead of showing a blank pane.
+    #[test]
+    fn a_navigation_moves_the_previous_listing_under_the_unfold() {
+        let mut e = explorer_with_old_folder();
+        e.snapshot_prev_pane_for("C:/new");
+        {
+            let m = e.model.borrow();
+            assert!(m.tab().items.is_empty(), "the live tab is re-scanned, its listing moved out");
+        }
+        match e.prev_pane.borrow().as_ref() {
+            Some(PrevPane::Snapshot(tab)) => {
+                assert_eq!(tab.path, "C:/old");
+                assert_eq!(tab.items.len(), 2);
+                assert_eq!(tab.items[0].path, "C:/old/a.txt");
+                assert_eq!(tab.scroll_y, 17.0, "the previous scroll position is preserved");
+            }
+            other => panic!("expected a moved-out snapshot, got {other:?}"),
+        }
+        // (c) The snapshot keeps the previous viewport state; the live tab's own scroll is
+        // reset by the navigation itself, never by the morph.
+        e.prev_pane.borrow_mut().take();
+        e.snapshot_prev_pane_for("C:/old");
+        assert!(e.prev_pane.borrow().is_none(), "a same-path navigation keeps no snapshot");
+    }
+
+    /// (b) A tab switch keeps the previous tab alive in the model and references it by index,
+    /// so the underlay draws it without copying its listing.
+    #[test]
+    fn a_tab_switch_references_the_previous_tab_by_index() {
+        let e = explorer_with_old_folder();
+        {
+            let mut m = e.model.borrow_mut();
+            m.tabs.push(Tab::new(2, "C:/new".into()));
+            *e.prev_pane.borrow_mut() = Some(PrevPane::Tab(m.active_tab));
+            m.active_tab = 1;
+        }
+        let prev = e.prev_pane.borrow();
+        match prev.as_ref() {
+            Some(PrevPane::Tab(idx)) => {
+                let m = e.model.borrow();
+                assert_eq!(*idx, 0);
+                assert_eq!(m.tabs[*idx].path, "C:/old");
+                assert_eq!(m.tabs[*idx].items.len(), 2, "the previous listing is still in the model");
+            }
+            other => panic!("expected a tab index, got {other:?}"),
+        }
     }
 }
