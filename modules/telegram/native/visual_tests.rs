@@ -656,9 +656,18 @@ fn a_folder_tab_feeds_its_own_drawn_rect_to_the_chat_list_morph() {
         }
     }
     let clip = clip.expect("the list unfold runs after the press");
+    let pill = rect(&rt, "telegram-tab:folder:1");
     assert!(
-        clip[1] < list[1] - 8.0,
-        "mid-flight the window still unfolds from the pill above the list, not its top edge: {clip:?} vs {list:?}"
+        clip[1] >= list[1] - 0.5 && clip[1] <= list[1] + 1.0,
+        "mid-flight the window anchors cleanly on the list's top edge: {clip:?} vs {list:?}"
+    );
+    assert!(
+        clip[0] <= pill[0] + pill[2] && clip[0] + clip[2] >= pill[0],
+        "and aligns horizontally with the clicked folder tab pill: {clip:?} vs {pill:?}"
+    );
+    assert!(
+        clip[2] < list[2] - 8.0 || clip[3] < list[3] - 8.0,
+        "mid-flight the window has not yet covered the full list: {clip:?} vs {list:?}"
     );
     assert!(
         rt.presented("prev-telegram-chat-scroll").is_some(),
@@ -939,19 +948,23 @@ fn a_chat_row_unfolds_the_main_pane_from_its_exact_rect_over_the_previous_pane()
         "the chat row sits in the sidebar, left of the main pane: {row:?} vs {main:?}"
     );
     let clip = press_and_running_clip(&mut rt, "telegram-chat:102", "telegram-main-clip");
-    // (a) The window unfolds from the row's exact rect: mid-flight it still reaches left of
-    // the main pane over the sidebar, where the old projected origin snapped to the edge.
+    // (a) The window projects cleanly onto the main pane's left divider right beside the clicked
+    // row (zero dead frames over the sidebar, zero sidebar clipping) and expands from that band.
     assert!(
-        clip[0] < main[0] - 8.0,
-        "mid-flight the window is still over the sidebar, not clamped to the pane edge: {clip:?} vs {main:?}"
+        clip[0] >= main[0] - 0.5 && clip[0] <= main[0] + 1.0,
+        "mid-flight the window stays anchored on the main pane left edge: {clip:?} vs {main:?}"
     );
     assert!(
-        clip[0] >= row[0] - 2.0,
-        "and it started at the row itself, not left of it: {clip:?} vs {row:?}"
+        clip[2] < main[2] - 8.0 || clip[3] < main[3] - 8.0,
+        "mid-flight the window has not yet covered the full pane: {clip:?} vs {main:?}"
     );
-    // (b) The previous pane — chat 101's thread — stays drawn underneath the clip.
     assert!(
-        rt.presented("telegram-message:1").is_some(),
+        clip[1] <= row[1] + row[3] && clip[1] + clip[3] >= row[1],
+        "the unfolding window stays aligned with the clicked sidebar row band: {clip:?} vs {row:?}"
+    );
+    // (b) The previous pane — chat 101's thread — stays drawn underneath the clip under `prev-`.
+    assert!(
+        rt.presented("prev-telegram-message:1").is_some(),
         "the previous thread stays present underneath during the transition"
     );
     {
@@ -965,7 +978,7 @@ fn a_chat_row_unfolds_the_main_pane_from_its_exact_rect_over_the_previous_pane()
     std::thread::sleep(std::time::Duration::from_millis(700));
     advance(&mut rt);
     assert!(
-        rt.presented("telegram-message:1").is_none(),
+        rt.presented("prev-telegram-message:1").is_none(),
         "the underlay is dropped once the morph settles"
     );
     {
@@ -1000,16 +1013,102 @@ fn a_forum_topic_row_unfolds_the_thread_from_its_exact_rect_over_the_topic_list(
             && clip[1] + clip[3] > topic[1],
         "the window still overlaps the pressed row: {clip:?} vs {topic:?}"
     );
-    // (b) The topic list stays drawn underneath the unfolding thread.
+    // (b) The topic list stays drawn underneath the unfolding thread under `prev-`.
     assert!(
-        rt.presented("telegram-topics-scroll").is_some(),
+        rt.presented("prev-telegram-topics-scroll").is_some(),
         "the topic list stays present underneath during the transition"
     );
     // Settled: the underlay is dropped.
     std::thread::sleep(std::time::Duration::from_millis(700));
     advance(&mut rt);
     assert!(
-        rt.presented("telegram-topics-scroll").is_none(),
+        rt.presented("prev-telegram-topics-scroll").is_none(),
         "the underlay is dropped once the morph settles"
+    );
+}
+
+#[test]
+fn repeated_chat_switches_unfold_every_time_with_namespaced_underlay() {
+    let mut host = fixture(false, true);
+    host.widget_fixture_live_motion(1.0);
+    let mut rt = runtime(host, view);
+    rt.poll = Some(Host::widget_fixture_poll);
+    let main = rect(&rt, "telegram-main-pane");
+
+    // Switch #1: 101 -> 102
+    let clip1 = press_and_running_clip(&mut rt, "telegram-chat:102", "telegram-main-clip");
+    assert!(
+        clip1[0] >= main[0] - 0.5 && (clip1[2] < main[2] - 8.0 || clip1[3] < main[3] - 8.0),
+        "switch #1 must unfold inside main pane from row 102 edge: {clip1:?} vs {main:?}"
+    );
+    assert!(
+        rt.presented("prev-telegram-main-pane").is_some(),
+        "underlay main pane must be namespaced under prev- so it never collides with live keys"
+    );
+    assert!(
+        rt.presented("prev-telegram-message:1").is_some(),
+        "underlay messages must be namespaced under prev-"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(rt.presented("prev-telegram-main-pane").is_none(), "underlay drops after switch #1 settles");
+
+    // Switch #2: 102 -> 101 (must animate cleanly a second time!)
+    let clip2 = press_and_running_clip(&mut rt, "telegram-chat:101", "telegram-main-clip");
+    assert!(
+        clip2[0] >= main[0] - 0.5 && (clip2[2] < main[2] - 8.0 || clip2[3] < main[3] - 8.0),
+        "switch #2 must unfold inside main pane from row 101 edge: {clip2:?} vs {main:?}"
+    );
+    assert!(rt.presented("prev-telegram-main-pane").is_some(), "switch #2 underlay is namespaced");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(rt.presented("prev-telegram-main-pane").is_none(), "underlay drops after switch #2 settles");
+
+    // Switch #3: 101 -> 102 again (same target & origin geometry as switch #1!)
+    let clip3 = press_and_running_clip(&mut rt, "telegram-chat:102", "telegram-main-clip");
+    assert!(
+        clip3[0] >= main[0] - 0.5 && (clip3[2] < main[2] - 8.0 || clip3[3] < main[3] - 8.0),
+        "switch #3 must unfold cleanly inside main pane from row 102 again: {clip3:?} vs {main:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    advance(&mut rt);
+    assert!(rt.presented("prev-telegram-main-pane").is_none(), "underlay drops after switch #3 settles");
+}
+
+#[test]
+fn folder_tab_unfold_namespaces_virtual_chat_row_keys_with_zero_duplicates() {
+    let mut host = fixture(false, true);
+    host.widget_fixture_live_motion(1.0);
+    let mut rt = runtime(host, view);
+    rt.poll = Some(Host::widget_fixture_poll);
+    rt.update(|host, _| {
+        let tg = host.widget_fixture_state::<Telegram>(ID);
+        let mut m = tg.model.borrow_mut();
+        let chats = m.chats.clone();
+        m.folders = vec![model::ChatFolder { id: 2, title: "Личные".into(), icon: None, unread: 0 }];
+        m.folder_chats.insert(2, chats);
+        m.active_tab = model::ChatListTab::Folder(2);
+    });
+    advance(&mut rt);
+
+    let list = rect(&rt, "telegram-chat-scroll");
+    let clip = press_and_running_clip(&mut rt, "telegram-tab:all", "telegram-chat-list-clip");
+    assert!(clip[2] < list[2] - 8.0 || clip[3] < list[3] - 8.0, "folder tab must unfold chat list: {clip:?} vs {list:?}");
+    // Advance mid-flight (~60ms) so the clip opens past row 0 and both live & underlay
+    // virtual_rows materialize their rows simultaneously.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let p_scroll = rt.presented("prev-telegram-chat-scroll");
+    let l_scroll = rt.presented("telegram-chat-scroll");
+    let l_rows = rt.presented("telegram-chat-rows");
+    let l_clip = rt.presented("telegram-chat-list-clip");
+    let p_row = rt.presented("prev-telegram-chat:101").is_some();
+    let p_vrow = rt.presented("prev-101").is_some();
+    let l_row = rt.presented("telegram-chat:101").is_some();
+    let l_vrow = rt.presented("101").is_some();
+    assert!(
+        p_scroll.is_some() && p_row && p_vrow && l_row && l_vrow,
+        "p_scroll={p_scroll:?} l_scroll={l_scroll:?} l_rows={l_rows:?} l_clip={l_clip:?} p_row={p_row} p_vrow={p_vrow} l_row={l_row} l_vrow={l_vrow}"
     );
 }

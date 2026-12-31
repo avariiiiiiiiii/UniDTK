@@ -20,7 +20,7 @@
 4. **Hard ban on superficial verification and premature handoff ("Compiling is not done"):**
    - A successful compilation or passing unit tests **NEVER means** the task is done.
    - It is **strictly forbidden** to hand off a solution or claim completion to the user without completing the full architectural compliance audit, canonical live build, CLI diagnostics, and user-perspective QA gate in Section 2.2.
-   - Direct calls to raw utilities such as `cargo check` or `node --check` are forbidden. All end-to-end diagnostics go through the single canonical CLI bridge (`udtk doctor`, including `udtk doctor -check`). Node.js is entirely absent from the runtime and the CLI.
+   - Direct calls to raw utilities such as `cargo check`, `cargo test`, or `node --check` are forbidden. All end-to-end diagnostics go through the single canonical CLI bridge (`udtk doctor`, including `udtk doctor -check` and `udtk doctor -test`). Node.js is entirely absent from the runtime and the CLI.
 
 ---
 
@@ -61,7 +61,7 @@ Every change in `UniDTK` must strictly follow the project architecture (see [`do
      - Confirm **every** new or touched popup, menu, overlay, modal, and view switch goes through `surface::Morph` (`Act::open_popup` / `open_transition` / `open_overlay` / `open_canvas_overlay`) with canonical motion tokens, reversible close, LIFO `Escape`/outside-click handling, and valid `HIT_KEYS` coverage.
      - Confirm **all** colors, typography, radii, borders, shadows, and surface optics come from shared `Theme` / `Look` tokens with readable contrast in both Nothing Classic and Sea Glass.
      - Confirm no blocking main-thread work, no raw DB/path violations, and no dead/leftover files.
-   - Run `cargo test --release --workspace -j 1` (whenever Rust code changed) and `udtk doc --check` — both must pass cleanly.
+   - Run `udtk doctor -test` (whenever Rust code changed; its `-cargo` engine runs `cargo test --release --workspace -j 1`) and `udtk doc --check` — both must pass cleanly.
 
 2. **Canonical release build & live deployment (`udtk build`):**
    - **The release build and deployment are done ONLY with the single command `udtk build [-j N]`** (from the checkout, `target\release\udtk.exe`; the default thread count comes from `.cargo/config.toml` and `-j` overrides via `CARGO_BUILD_JOBS`). It is forbidden to build by hand with `cargo build`, to copy binaries into `Program Files`, or to rebuild in separate phases. `udtk build` stops the application itself, builds all native release binaries in one `cargo build --release --bins` pass, packages the standalone NSIS installer (`toolchain/windows/installer.nsi` via `makensis`, zero Tauri/WebView2), silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. Self-build from `Program Files` is forbidden (ACL).
@@ -99,9 +99,10 @@ Every change in `UniDTK` must strictly follow the project architecture (see [`do
 The project implements its own native command-line tool (binary `udtk`, source `opt/cli/main.rs`, built by the single Cargo project `toolchain` into `target/release/udtk.exe`). It uses TCP IPC (`127.0.0.1:26540`) and the native Rune host inspector (`r[ipc.host-inspector]`), without external scripts, WebView2/CDP, or third-party environments.
 
 ### 3.1 Diagnostics, compilation, and status:
-* `udtk doctor [-kernel|-modules|-ping|-env|-check|-quick|-simulate|-all]` (or the built `target/release/udtk.exe doctor ...`)  
+* `udtk doctor [-kernel|-modules|-ping|-env|-check|-test|-quick|-simulate|-all]` (or the built `target/release/udtk.exe doctor ...`)  
   Comprehensive diagnostics: compilation, presence of bundled runtimes (`tdjson.dll`, `onnxruntime.dll`, `unidtk-vpn-core.exe`, `unidtk-xray-core.exe`, `wintun.dll`), `.env` variables, Task Scheduler task status, core IPC availability, native host readiness, and safe user simulation (`--simulate`).
 * `udtk doctor -check` — checks backend compilation via the CLI bridge (runs a build check, takes tens of seconds, not instant).
+* `udtk doctor -test [-forge|-cargo] [-j N] [-p <pkg>]` — **the only test command**: builds and runs the release test suite from a checkout, over the whole workspace or only over the `-p` / `--package` packages (repeatable). `-forge` forces the Zero-LLVM `forge.exe` engine (default `-j 2`), `-cargo` forces LLVM `cargo test` (default `-j 1`, the `cargo test --release --workspace -j 1` run); with neither flag it takes `forge.exe` when it is present and `cargo` otherwise, and `-cargo` together with `-forge` is refused. `forge.exe` is discovered via `%FORGE_HOME%`, `opt/forge`, `~/.forge`, then `PATH`.
 * `udtk doctor -ping` — checks the responsiveness of the core IPC server and native host proxy.
 * `udtk invoke <cmd> [json-args]` — direct call of a core or module command by its name from the manifest (`player_status`, `vpn_status`, `telegram_status`, `log_stats`, …).
   **`invoke` is a socket door, and it is read-only by design.** Commands declared in the contract as `write` (writing to the log, volume, VPN/Telegram/explorer operations) are **not** served through it. A refusal with the reason "changes state, and write commands stay on the UI door" is the norm, not a fault. Writes go only through the authenticated WebSocket interface door; from the CLI they are exercised via the native inspector (`udtk gui` / `udtk host`) or verified by their effects (`udtk logs`). Full list — `udtk help --json`.
@@ -125,7 +126,7 @@ The project implements its own native command-line tool (binary `udtk`, source `
 * `udtk stop` — graceful stop of the application (`WM_CLOSE` to the kernel window, then forced termination of whatever holds the DLLs, and `schtasks /end` for the elevated helpers) — so that the files can be replaced.
 * `udtk run [args...]` — launches the installed application (it lives in the same directory as the CLI: in the shipped product `C:\Program Files\UniDTK`, in a dev run `target\release`).
 
-**Release build order (verified in practice).** Only `udtk build` builds and deploys. The application must be stopped before the files are replaced (otherwise `os error 32` without a file name); `udtk build` performs the stop itself. The build is heavy: thin LTO is memory-hungry, so the thread count is set in `.cargo/config.toml` (`[build] jobs`), and the compiler stack is `RUST_MIN_STACK=134217728`; `-j N` overrides via `CARGO_BUILD_JOBS`. Tests: `cargo test --release --workspace -j 1` (`-j 2` brings down two LTO builds at once, `0xc000012d`).
+**Release build order (verified in practice).** Only `udtk build` builds and deploys. The application must be stopped before the files are replaced (otherwise `os error 32` without a file name); `udtk build` performs the stop itself. The build is heavy: thin LTO is memory-hungry, so the thread count is set in `.cargo/config.toml` (`[build] jobs`), and the compiler stack is `RUST_MIN_STACK=134217728`; `-j N` overrides via `CARGO_BUILD_JOBS`. Tests: `udtk doctor -test`, whose `-cargo` engine runs `cargo test --release --workspace -j 1` (`-j 2` brings down two LTO builds at once, `0xc000012d`) and whose `forge` engine defaults to `-j 2`.
 
 **The CLI in depth** (one contract, two doors, own protocol) — [the `udtk` book](docs/udtk/README.md); the history of the migration is [docs/history/rfcs/udtk-migration.md](docs/history/rfcs/udtk-migration.md).
 

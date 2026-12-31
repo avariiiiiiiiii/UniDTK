@@ -696,7 +696,12 @@ impl Host {
                     && (existing.morph.origin_radius - origin_radius.min(origin.w.min(origin.h) / 2.0).max(0.0)).abs() < 0.01
                     && (existing.morph.target_radius - target_radius.min(target.w.min(target.h) / 2.0).max(0.0)).abs() < 0.01;
                 if same_geom {
-                    if !existing.morph.is_open() {
+                    let pose = existing.morph.pose(now);
+                    if view && pose.open && pose.done {
+                        existing.morph = build(&motion);
+                        tx.instant();
+                        crate::surface::keep_frames(tx);
+                    } else if !existing.morph.is_open() {
                         existing.morph.reopen(now);
                         tx.instant();
                         crate::surface::keep_frames(tx);
@@ -3060,7 +3065,16 @@ pub(crate) fn poll(state: &mut Host, _: f64, tx: &mut Tx) -> bool {
     }
     let local_running = state.local_morphs.iter().any(|m| !m.morph.pose(instant).done);
     let local_before = state.local_morphs.len();
-    state.local_morphs.retain(|m| m.morph.is_open() || !m.morph.pose(instant).done);
+    // Popups (`fades`) remain mounted until closed; one-shot view/unfold pane transitions
+    // retire as soon as they settle so they drop underlays and never block a repeat trigger.
+    state.local_morphs.retain(|m| {
+        let pose = m.morph.pose(instant);
+        if m.morph.fades() {
+            m.morph.is_open() || !pose.done
+        } else {
+            !pose.done
+        }
+    });
     let local_dropped = state.local_morphs.len() != local_before;
     #[cfg(target_os = "android")]
     let drawer_changed = state.app_drawer.poll(instant, tx);
@@ -3340,6 +3354,32 @@ mod redraw_tests {
         let pane = host.local_morph("probe", "pane").unwrap();
         assert_eq!(pane.morph.tile, second, "a settled transition restarts from the newly clicked origin");
         assert!(pane.morph.pose(Instant::now()).progress < 1.0);
+    }
+
+    #[test]
+    fn settled_unfold_restarts_from_same_geometry_and_retires_in_poll() {
+        let mut host = Host::new(crate::inspector::Inspector::new().unwrap(), Some(crate::desk::Layout::empty()), (800.0, 600.0), 1.0, Default::default(), TYPES);
+        let mut init_tx = Tx::default();
+        let _ = poll(&mut host, 0.0, &mut init_tx);
+        host.widgets.insert("probe".into(), Slot { gen: 1, ty: &PROBE, widget: Box::new(Probe { redraws: false }), visible: false, due: None });
+        let mut tx = Tx::default();
+        let target = Placement { x: 200.0, y: 80.0, w: 540.0, h: 480.0 };
+        let origin = Placement { x: 210.0, y: 90.0, w: 110.0, h: 110.0 };
+        // Also open a popup to verify popups stay alive once settled while unfolds retire.
+        host.open_local_morph("probe", "popup", Placement { x: 100.0, y: 40.0, w: 200.0, h: 100.0 }, origin, 8.0, 10.0, LocalMorphKind::Popup, &mut tx);
+        host.open_local_morph("probe", "pane", target, origin, 9.0, 0.0, LocalMorphKind::Unfold, &mut tx);
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        // Even before poll retires it, re-triggering the exact same slot (e.g. grid slot 0 -> subfolder slot 0
+        // or clicking `+` tab twice) must start a fresh unfold instead of snapping via same_geom early return.
+        host.open_local_morph("probe", "pane", target, origin, 9.0, 0.0, LocalMorphKind::Unfold, &mut tx);
+        let restarted = host.local_morph("probe", "pane").expect("unfold restarted");
+        assert!(restarted.morph.pose(Instant::now()).progress < 0.5, "same-geometry unfold must restart fresh");
+        // Once settled, poll retires the one-shot unfold so no immortal entry lingers, while the popup stays open.
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        let mut poll_tx = Tx::default();
+        let _ = poll(&mut host, 0.0, &mut poll_tx);
+        assert!(host.local_morph("probe", "pane").is_none(), "settled unfold must be retired by poll");
+        assert!(host.local_morph("probe", "popup").is_some(), "settled open popup must stay alive until closed");
     }
 
     #[test]

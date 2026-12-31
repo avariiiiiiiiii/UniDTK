@@ -6,9 +6,9 @@ Each item was checked against the code on 2026-11-02. Items marked *not re-verif
 
 1. Four writes are still served only by Tauri: `set_module_enabled`, `ai_dj_model_download`, `telegram_set_archived`, and `explorer_sort_set`. They are not in `WS_WRITES`.
 2. Read commands that are not in `WS_COMMANDS`: `get_system_volume`, `get_disabled_modules`, `telegram_chats_archive`, `telegram_messages_around`, `explorer_sort_get`, and the kernel's own readers (`log_stats`, `log_max_id`, `log_delta`, `logs`). The volume reaches the page as an event, not as a call.
-3. Request-id deduplication for writes, and a refusal of automatic retries of writes, are part of the plan. They are **not** implemented in [ipc.rs](../../core/kernel/ipc.rs) or [ws.rs](../../core/kernel/ws.rs). Until they are, a write that times out on the client may still run on the server.
+3. Request-id deduplication for writes, and a refusal of automatic retries of writes, are part of the plan. They are **not** implemented in [ipc.rs](../../core/kernel/ipc.rs) or [ws.rs](../../core/kernel/platform/windows/ws.rs). Until they are, a write that times out on the client may still run on the server.
 4. The default transport is still `tauri`. `shadow` and `ws` are opt-in, through `sessionStorage`.
-5. The contract's emitter is the only path to Tauri for events in the kernel's own code. A search of [core/kernel/input.rs](../../core/kernel/input.rs) and [core/kernel/main.rs](../../core/kernel/main.rs) finds no other direct `emit`. Modules were not searched again for this rewrite (*not re-verified*).
+5. The contract's emitter is the only path to Tauri for events in the kernel's own code. A search of [core/kernel/platform/windows/input.rs](../../core/kernel/platform/windows/input.rs) and [core/kernel/main.rs](../../core/kernel/main.rs) finds no other direct `emit`. Modules were not searched again for this rewrite (*not re-verified*).
 
 **Diagnostics and the install.**
 

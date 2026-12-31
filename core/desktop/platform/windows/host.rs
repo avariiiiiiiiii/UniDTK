@@ -12,16 +12,7 @@ use crate::inspector::Inspector;
 use crate::supervisor::{ControlCommand, ControlSink, StartHandshake};
 use crate::ws_client::{HostRegistrationInfo, Inbound, LinkConfig, Outbox, WsClientHandle};
 
-/// Replaces Rune's bundled Inter (kept as the sans slot), with the theme's own faces: Ndot
-/// (`fontDisplay`) and Geist (`fontBody`), converted from the page's WOFF2 because Rune reads
-/// TrueType. Segoe UI, Consolas and Cascadia come from the system.
-const FONTS: &[&[u8]] = &[
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-Regular.ttf"),
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-Medium.ttf"),
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-SemiBold.ttf"),
-    include_bytes!("../../assets/fonts/Ndot 55/Ndot 55.ttf"),
-    include_bytes!("../../assets/fonts/Geist/Geist[wght].ttf"),
-];
+use crate::platform::FONTS;
 
 /// Elements that take input carry one of these key prefixes, and the hit region is built from
 /// exactly them: widgets (`widget:clock`), and everything else the host puts on the desk that

@@ -1,19 +1,32 @@
-//! The module table `toolchain/build.rs` generates from `modules/*/ui/metadata.json` and
-//! `icon.svg` (`OUT_DIR/modules.json`), parsed by `unidtk_api::modules`. The kernel seeds a
-//! first desk layout from it; the native host embeds the same file and parses its own copy;
-//! the page reads the same files at runtime. `r[modules.metadata]`.
+//! The module table `toolchain/build.rs` generates from `modules/*/metadata.json` and
+//! `icon.svg` (`OUT_DIR/modules.json`), parsed by `unidtk_api::modules`. The entry point
+//! (`core/kernel/main.rs` on Windows, `core/desktop/android_main.rs` on Android) embeds
+//! that generated JSON and passes it to [`install`] before the kernel boots; unit tests
+//! fall back to reading `modules/` directly. `r[modules.metadata]`.
 
 use std::sync::OnceLock;
 
 use serde_json::Value;
 pub use unidtk_api::modules::ModuleInfo;
 
-const TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/modules.json"));
+static TABLE: OnceLock<Vec<ModuleInfo>> = OnceLock::new();
+
+/// Installs the build-generated `modules.json` table; the first call wins.
+pub fn install(table: &str) {
+    let _ = TABLE.set(unidtk_api::modules::parse(table));
+}
 
 /// Every module with a readable `metadata.json`, sorted by id; `explorer` included.
 pub fn modules() -> &'static [ModuleInfo] {
-    static MODULES: OnceLock<Vec<ModuleInfo>> = OnceLock::new();
-    MODULES.get_or_init(|| unidtk_api::modules::parse(TABLE))
+    TABLE.get_or_init(|| {
+        if cfg!(test) {
+            unidtk_api::modules::read_dir(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules"),
+            )
+        } else {
+            Vec::new()
+        }
+    })
 }
 
 /// `getDefaultWidgetConfig`: the first layout from the modules' default placements.

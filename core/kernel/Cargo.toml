@@ -1,0 +1,87 @@
+[package]
+name = "unidtk-kernel"
+version = "0.1.1"
+edition = "2021"
+description = "The invisible UniDTK microkernel shared by the Windows service binary and the Android in-process launcher"
+# `main.rs` beside `lib.rs` is the `unidtk` Windows binary of the application package
+# (toolchain/Cargo.toml); this package builds the shared kernel library only.
+autobins = false
+autotests = false
+
+[lib]
+name = "unidtk_kernel"
+path = "lib.rs"
+
+[dependencies]
+unidtk-api = { path = "../api" }
+unidtk-mod-glyph-bar = { path = "../../modules/glyph-bar/rust" }
+unidtk-mod-vpn = { path = "../../modules/vpn/rust" }
+unidtk-mod-telegram = { path = "../../modules/telegram/rust" }
+unidtk-mod-explorer = { path = "../../modules/explorer/rust" }
+unidtk-mod-mp3-player = { path = "../../modules/mp3-player/rust" }
+unidtk-mod-micrographics = { path = "../../modules/micrographics/rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1.3"
+redb = "2.1"
+crossbeam-channel = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "5"
+base64 = "0.22"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rune-core = { path = "../rune/rune-core" }
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+ureq = { version = "2", features = ["socks-proxy"] }
+png = "0.18"
+ring = "0.17"
+sha2 = "0.10"
+url = "2"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_UI_Input",
+  "Win32_Networking_WinInet",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_LibraryLoader",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_UI_HiDpi",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Devices_HumanInterfaceDevice",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Media_KernelStreaming",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Ioctl",
+  "Win32_System_Registry",
+  "Win32_System_Shutdown",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_UI_TextServices",
+  "Win32_UI_Accessibility",
+  "implement",
+]
+
+[target.'cfg(windows)'.dependencies.windows-core]
+version = "0.58"

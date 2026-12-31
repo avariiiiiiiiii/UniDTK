@@ -12,6 +12,7 @@ default-members = ["toolchain"]
 members = [
   "toolchain",
   "core/api",
+  "core/kernel",
   # The native UI engine, copied from Rune (see core/rune/UPSTREAM.md).
   "core/rune/procwatch",
   "core/rune/rune",

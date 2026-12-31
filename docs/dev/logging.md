@@ -22,7 +22,7 @@ The first version of this work was a task note: replace the plain `shell.log` fi
 | [core/kernel/panic_hook.rs](../../core/kernel/panic_hook.rs) | Panic reports, written with a synchronous flush. |
 | [core/kernel/ipc.rs](../../core/kernel/ipc.rs) | The socket door: `frontend_log` and `log_stats` for the CLI. |
 | [core/api/src/lib.rs](../../core/api/src/lib.rs) | `unidtk_api::log`, the function modules call. |
-| [core/desktop/desktop_host.rs](../../core/desktop/desktop_host.rs) | `note()`, the native Rune host's diagnostic log (`unidtk-desktop.log`), alongside `frontend_log` over the UI WebSocket door. |
+| [core/desktop/platform/windows/desktop_host.rs](../../core/desktop/platform/windows/desktop_host.rs) | `note()`, the native Rune host's diagnostic log (`unidtk-desktop.log`), alongside `frontend_log` over the UI WebSocket door. |
 | [opt/cli/main.rs](../../opt/cli/main.rs) | The `udtk logs` command. |
 
 On disk there are two files:

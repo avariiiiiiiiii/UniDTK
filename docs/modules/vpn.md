@@ -26,7 +26,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [scheduler-tasks/UniDTKSingboxTask.xml](../../scheduler-tasks/UniDTKSingboxTask.xml) | Task `UniDTKSingbox`, which runs `vpn-helper.exe start`. |
 | [scheduler-tasks/UniDTKVpnStopTask.xml](../../scheduler-tasks/UniDTKVpnStopTask.xml) | Task `UniDTKVpnStop`, which runs `vpn-helper.exe stop`. |
 | [core/api/src/paths.rs](../../core/api/src/paths.rs) | Where binaries and state files live. |
-| [core/kernel/main.rs](../../core/kernel/main.rs) and [core/kernel/shutdown.rs](../../core/kernel/shutdown.rs) | App shutdown and the Windows session-end listener. |
+| [core/kernel/main.rs](../../core/kernel/main.rs) and [core/kernel/platform/windows/shutdown.rs](../../core/kernel/platform/windows/shutdown.rs) | App shutdown and the Windows session-end listener. |
 
 On the Rune desk, open Settings → Desk → VPN → Configure VPN. The pane loads the stored values before showing the form. It sends one write at a time and changes the switches when the kernel acknowledges the command. The home server switch sends the last confirmed configuration with the new `enabled` value. Save Server sends the form's edits. A blank port means 443 and a filled port must be in 1–65535.
 
@@ -410,14 +410,14 @@ The kernel's `app_shutdown(app, wait_for_vpn)` has two modes, and each one gives
 
 | Caller | Call | What the VPN does |
 | :--- | :--- | :--- |
-| The `quit_app` command, and the Windows session-end message `WM_ENDSESSION` (see [core/kernel/shutdown.rs](../../core/kernel/shutdown.rs)) | `app_shutdown(app, true)` → `Module::shutdown(2 s)` | Waits up to 2 seconds for the helper. |
+| The `quit_app` command, and the Windows session-end message `WM_ENDSESSION` (see [core/kernel/platform/windows/shutdown.rs](../../core/kernel/platform/windows/shutdown.rs)) | `app_shutdown(app, true)` → `Module::shutdown(2 s)` | Waits up to 2 seconds for the helper. |
 | The exit request of the main event loop ([core/kernel/main.rs](../../core/kernel/main.rs), the `RunEvent::ExitRequested` arm) | `app_shutdown(app, false)` → `Module::shutdown(0)` | Does not wait. A zero budget fires the stop without awaiting it. |
 
 The main loop must never sleep, which is why it passes `false`. The source comment says so directly.
 
 The waiting path is `shutdown_and_wait(runtime, 2 s)`. It first checks whether anything is up: if port 12908 is closed and the TUN is gone, it returns at once, and no scheduled task is run. Otherwise it fires the stop and waits up to 2 seconds for the done marker, and for the port and TUN to disappear.
 
-The 2-second wait exists because of the session-end case. A window that is a child of `WorkerW` never receives `WM_ENDSESSION`, so [core/kernel/shutdown.rs](../../core/kernel/shutdown.rs) creates a hidden top-level window on its own thread for that message. The file states the reason: if the app dies while sing-box keeps its TUN up, a strict route can black-hole the network after the next boot.
+The 2-second wait exists because of the session-end case. A window that is a child of `WorkerW` never receives `WM_ENDSESSION`, so [core/kernel/platform/windows/shutdown.rs](../../core/kernel/platform/windows/shutdown.rs) creates a hidden top-level window on its own thread for that message. The file states the reason: if the app dies while sing-box keeps its TUN up, a strict route can black-hole the network after the next boot.
 
 ---
 

@@ -1344,6 +1344,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires on-demand onnxruntime.dll and discogs-maest-129e ONNX weights"]
     fn test_load_onnx_model() {
         ensure_ort_initialized().expect("onnxruntime.dll must load in repo tests");
         let path = find_model_path();
@@ -1362,8 +1363,12 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires on-demand onnxruntime.dll, verified discogs-maest-129e weights, and UNIDTK_TEST_AUDIO_FILE"]
     fn test_extract_analysis_real_audio() {
-        let p = Path::new(r"C:\Users\admin\Music\qbc-music\Alex G\Forever [iu8Lh4xvx3g].m4a");
+        let Ok(audio_path) = std::env::var("UNIDTK_TEST_AUDIO_FILE") else {
+            return;
+        };
+        let p = Path::new(&audio_path);
         if p.exists() {
             let res = extract_analysis(p);
             println!("extract_analysis result: {:?}", res.as_ref().map(|(emb, bpm, key)| (emb.len(), *bpm, key.clone())));

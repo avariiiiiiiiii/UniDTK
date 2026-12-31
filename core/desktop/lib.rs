@@ -17,30 +17,19 @@
 
 #![recursion_limit = "256"]
 
-#[cfg(target_os = "android")]
-mod app_drawer;
 mod arrange;
 pub mod card;
 mod catalog;
 pub mod controls;
 pub mod desk;
 mod desk_cards;
-#[cfg(windows)]
-mod desktop_host;
-#[cfg(not(windows))]
-#[path = "desktop_host_android.rs"]
-mod desktop_host;
-#[cfg(windows)]
-mod host;
-#[cfg(not(windows))]
-#[path = "host_android.rs"]
-mod host;
 mod inspector;
 mod menu;
 mod menu_desk;
 mod menu_folders;
 mod menu_look;
 pub mod motion;
+mod platform;
 mod protocol;
 mod redraw_probe;
 pub mod settings;
@@ -54,13 +43,12 @@ mod theme_record;
 mod toast;
 mod wallpaper;
 pub mod widget;
-#[cfg(windows)]
-mod ws_client;
-#[cfg(not(windows))]
-#[path = "ws_client_android.rs"]
-mod ws_client;
 #[cfg(all(test, windows))]
 mod tests;
+
+#[cfg(target_os = "android")]
+pub(crate) use platform::app_drawer;
+pub(crate) use platform::{desktop_host, host, ws_client};
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,13 +90,13 @@ fn view(_: &Probe, _: &mut rune::runtime::Cx<Probe>) -> rune::el::El {
 
 pub use shell::Host;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 pub use ws_client::{
     install_inprocess_kernel, EventCallbackFn, KernelDispatchFn, KernelSubToggleFn,
     KernelSubscribeFn,
 };
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 pub fn run_android(table: &str, widgets: &'static [&'static widget::WidgetType]) {
     catalog::install(table);
     if let Err(error) = host::run(widgets) {

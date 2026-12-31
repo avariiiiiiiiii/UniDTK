@@ -88,19 +88,26 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
     let tab_bar = render_tab_bar(v, &m, w, sep);
     let toolbar = render_toolbar(widget, v, &m, w, sep);
     let sidebar = render_sidebar(widget, v, &m, body_h, sep);
-    let center = render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Live);
     let (pane_frame, pane_state) = pane_morph(v, pane);
     let pane_running = matches!(v.morph(tabs::PANE_KEY), Some((_, pose)) if !(pose.done && pose.open));
+    let pane_surface = theme.panel_surface_color();
+    let center = render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Live);
 
     // The pane is the one part a press unfolds (`r[shell.one-morph]`): it keeps its slot in
     // the body row and is drawn clipped by the morph's clip from the trigger that opened it.
-    // While the unfold runs, the previous folder view stays drawn underneath it — inert, so
-    // its stale rows take no clicks mid-flight; once settled, the snapshot is dropped.
+    // While the unfold runs, the previous folder view stays drawn underneath an inert dissolve
+    // scrim so old tiles soften smoothly instead of colliding with the moving clip edge; once
+    // settled, the snapshot is dropped.
     let mut mid = row().w(w).h(body_h).child(sidebar);
     if pane_running {
         mid = mid.child(
             el().w(main_w).h(body_h).inert()
-                .child(render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Underlay)),
+                .child(render_center(widget, v, &m, main_w, body_h, sep, PaneSrc::Underlay))
+                .child(unidtk_shell::surface::underlay_scrim(
+                    Placement { x: 0.0, y: 0.0, w: main_w, h: body_h },
+                    pane_state,
+                    pane_surface,
+                )),
         );
     } else {
         widget.prev_pane.borrow_mut().take();
@@ -134,7 +141,14 @@ pub fn render_overlay(widget: &Explorer, v: &View<'_>) -> El {
         .child(toolbar)
         .child(mid)
         .child(bottom)
-        .child(unidtk_shell::surface::clip_el("explorer-pane-clip", pane_frame, pane_state, center))
+        .child(unidtk_shell::surface::clip_el_unfold(
+            "explorer-pane-clip",
+            pane_frame,
+            pane_state,
+            pane_surface,
+            v.ink,
+            center,
+        ))
 }
 
 /// A whole-pane box: what the clip is before the first transition, and once it settles.
@@ -660,12 +674,14 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
         (PaneSrc::Underlay, None) => m.tab(),
     };
 
+    let key_ns = if src == PaneSrc::Live { "" } else { "prev-" };
+
     if tab.path == MY_PC {
-        return render_this_pc(widget, v, m, main_w, body_h);
+        return render_this_pc(widget, v, m, main_w, body_h, src);
     }
 
     if let Some(ref err) = tab.error {
-        return col()
+        let mut out = col()
             .w(main_w)
             .h(body_h)
             .items_center()
@@ -684,14 +700,17 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
                     .max_w(440.0)
                     .align(Align::Center)
                     .wrap_anywhere(),
-            )
-            .child(
+            );
+        if src == PaneSrc::Live {
+            out = out.child(
                 row()
                     .gap(8.0)
-                    .child(pill_btn(v, "hit:exp-err-retry", "Повторить", true, |e, act| e.refresh(act)))
-                    .child(pill_btn(v, "hit:exp-err-back", "Назад", false, |e, act| e.go_back(act)))
-                    .child(pill_btn(v, "hit:exp-err-pc", "Этот компьютер", false, |e, act| e.navigate(MY_PC.to_string(), act))),
+                    .child(pill_btn(v, "exp-err-retry", "Повторить", true, |e, act| e.refresh(act)))
+                    .child(pill_btn(v, "exp-err-back", "Назад", false, |e, act| e.go_back(act)))
+                    .child(pill_btn(v, "exp-err-pc", "Этот компьютер", false, |e, act| e.navigate(MY_PC.to_string(), act))),
             );
+        }
+        return out;
     }
 
     if tab.loading && tab.items.is_empty() {
@@ -704,21 +723,25 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
     }
 
     if tab.items.is_empty() {
-        return col()
-            .key("hit:exp-empty-area")
+        let mut empty = col()
+            .key(format!("{key_ns}exp-empty-area"))
             .w(main_w)
             .h(body_h)
             .items_center()
             .justify_center()
             .gap(10.0)
-            .on_secondary_press_local(v.on_secondary::<Explorer>(|e, pt, act| e.open_context_menu(None, pt, act)))
-            .child(text("Папка пуста").font(body_style(theme, 13.0, 500.0)).color(ink.alpha(0.66)))
-            .child(
-                row()
-                    .gap(8.0)
-                    .child(pill_btn(v, "hit:exp-empty-folder", "Новая папка", false, |e, act| e.create_new_folder(act)))
-                    .child(pill_btn(v, "hit:exp-empty-file", "Новый файл", false, |e, act| e.create_new_file(act))),
-            );
+            .child(text("Папка пуста").font(body_style(theme, 13.0, 500.0)).color(ink.alpha(0.66)));
+        if src == PaneSrc::Live {
+            empty = empty
+                .on_secondary_press_local(v.on_secondary::<Explorer>(|e, pt, act| e.open_context_menu(None, pt, act)))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(pill_btn(v, "exp-empty-folder", "Новая папка", false, |e, act| e.create_new_folder(act)))
+                        .child(pill_btn(v, "exp-empty-file", "Новый файл", false, |e, act| e.create_new_file(act))),
+                );
+        }
+        return empty;
     }
 
     let header_h = if m.view_mode == ViewMode::List { 30.0 } else { 0.0 };
@@ -727,7 +750,7 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
 
     let mut container = col().w(main_w).h(body_h);
     if m.view_mode == ViewMode::List {
-        container = container.child(render_list_header(v, m, main_w, sep));
+        container = container.child(render_list_header(v, m, main_w, sep, src));
     }
 
     let model_rc = Rc::clone(&widget.model);
@@ -755,7 +778,6 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
         src,
     );
 
-    let key_ns = if src == PaneSrc::Live { "" } else { "prev-" };
     let rows = col()
         .key(format!("{key_ns}explorer-file-rows"))
         .w_full()
@@ -768,8 +790,11 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
                 let guard = pane_row_prev(host, src);
                 let tab = pane_row_tab(&m, guard.as_ref().and_then(|g| g.as_ref()));
                 match mode {
-                    ViewMode::List => tab.items.get(i).map_or_else(|| format!("row:{i}"), |it| it.path.clone()).into(),
-                    ViewMode::Grid => format!("grid-row:{}:{}", tab.id, i).into(),
+                    ViewMode::List => tab.items.get(i).map_or_else(
+                        || format!("{key_ns}row:{i}"),
+                        |it| format!("{key_ns}{}", it.path),
+                    ).into(),
+                    ViewMode::Grid => format!("{key_ns}grid-row:{}:{i}", tab.id).into(),
                 }
             },
             move |host: &unidtk_shell::Host, i| {
@@ -781,9 +806,9 @@ fn render_center(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h
                 match mode {
                     ViewMode::List => {
                         let Some(item) = tab.items.get(i) else { return el() };
-                        render_list_row(&view, &m, item, i, main_w, rename_edit, src == PaneSrc::Live)
+                        render_list_row(&view, &m, item, i, main_w, rename_edit, src)
                     }
-                    ViewMode::Grid => render_grid_row(&view, &m, tab, i, cols, main_w, cell_w, src == PaneSrc::Live),
+                    ViewMode::Grid => render_grid_row(&view, &m, tab, i, cols, main_w, cell_w, src),
                 }
             },
         )
@@ -825,9 +850,10 @@ fn pane_row_tab<'a>(m: &'a Model, prev: Option<&'a PrevPane>) -> &'a Tab {
     }
 }
 
-fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
+fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color, src: PaneSrc) -> El {
     let theme = v.theme;
     let ink = v.ink;
+    let key_ns = if src == PaneSrc::Live { "" } else { "prev-" };
     let arrow = |col: SortColumn| {
         if m.sort_col == col {
             if m.sort_asc { " ▲" } else { " ▼" }
@@ -841,17 +867,20 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
                    width: Option<f32>,
                    align_end: bool| {
         let mut cell = row()
-            .key(key)
+            .key(format!("{key_ns}{key}"))
             .h(30.0)
             .items_center()
-            .hover(theme.bg_elevated.alpha(0.08))
-            .on_press(v.on::<Explorer>(move |e, act| e.toggle_sort(col_id, act)))
             .child(
                 text(label)
                     .font(body_style(theme, 11.2, if m.sort_col == col_id { 600.0 } else { 500.0 }))
                     .color(if m.sort_col == col_id { ink } else { ink.alpha(0.66) })
                     .single_line(),
             );
+        if src == PaneSrc::Live {
+            cell = cell
+                .hover(theme.bg_elevated.alpha(0.08))
+                .on_press(v.on::<Explorer>(move |e, act| e.toggle_sort(col_id, act)));
+        }
         if let Some(w) = width {
             cell = cell.w(w);
             if align_end {
@@ -871,10 +900,10 @@ fn render_list_header(v: &View<'_>, m: &Model, main_w: f32, sep: Color) -> El {
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], sep)
         .child(el().size(22.0, 22.0))
-        .child(col_btn("hit:exp-sort-name", format!("Имя{}", arrow(SortColumn::Name)), SortColumn::Name, None, false))
-        .child(col_btn("hit:exp-sort-size", format!("Размер{}", arrow(SortColumn::Size)), SortColumn::Size, Some(96.0), true))
-        .child(col_btn("hit:exp-sort-type", format!("Тип{}", arrow(SortColumn::Type)), SortColumn::Type, Some(110.0), false))
-        .child(col_btn("hit:exp-sort-mod", format!("Изменён{}", arrow(SortColumn::Modified)), SortColumn::Modified, Some(148.0), false))
+        .child(col_btn("exp-sort-name", format!("Имя{}", arrow(SortColumn::Name)), SortColumn::Name, None, false))
+        .child(col_btn("exp-sort-size", format!("Размер{}", arrow(SortColumn::Size)), SortColumn::Size, Some(96.0), true))
+        .child(col_btn("exp-sort-type", format!("Тип{}", arrow(SortColumn::Type)), SortColumn::Type, Some(110.0), false))
+        .child(col_btn("exp-sort-mod", format!("Изменён{}", arrow(SortColumn::Modified)), SortColumn::Modified, Some(148.0), false))
 }
 
 fn render_list_row(
@@ -884,20 +913,22 @@ fn render_list_row(
     index: usize,
     main_w: f32,
     rename_edit: Option<&rune::TextEdit>,
-    track_file: bool,
+    src: PaneSrc,
 ) -> El {
+    let live = src == PaneSrc::Live;
+    let key_ns = if live { "" } else { "prev-" };
     let theme = v.theme;
     let ink = v.ink;
     let selected = m.selected.contains(&item.path);
     let focused = m.focus_path.as_deref() == Some(item.path.as_str());
     let is_cut = m.clipboard.cut && m.clipboard.paths.iter().any(|p| p == &item.path);
-    let is_renaming = m.renaming_path.as_deref() == Some(item.path.as_str());
+    let is_renaming = live && m.renaming_path.as_deref() == Some(item.path.as_str());
 
     let icon_el = render_item_thumb_or_icon(v, m, item, 22.0, 5.0);
 
     let name_el = if let Some(edit) = rename_edit.filter(|_| is_renaming) {
         rune::text_input(edit, body_style(theme, 12.0, 400.0))
-            .key(format!("hit:exp-rename-row:{index}"))
+            .key(format!("exp-rename-row:{index}"))
             .on_edit(v.edit(|e: &mut Explorer| &mut e.rename_edit))
             .single_line()
             .color(ink)
@@ -943,8 +974,10 @@ fn render_list_row(
     let path_ctx = item.path.clone();
 
     let accent = theme.panel_accent_ink();
+    // Path-based key guarantees a fresh node (and drawn-layout report) on subfolder navigation,
+    // and omits `hit:` because `card:overlay:explorer` already owns the overlay's `SetWindowRgn`.
     let mut r = row()
-        .key(format!("hit:exp-row:{index}"))
+        .key(format!("{key_ns}exp-row:{}", item.path))
         .w(main_w)
         .h(LIST_ROW_H - 2.0)
         .my(1.0)
@@ -999,21 +1032,21 @@ fn render_list_row(
                 .truncate(),
         );
 
-    if track_file {
+    if live {
         // The row's own drawn rect anchors the pane unfold when the folder is opened.
         r = r.on_drawn_layout_tx(track_trigger(v, format!("file:{}", item.path)));
-    }
-    if !is_renaming {
-        r = r
-            .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
-            .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
-                e.open_context_menu(Some(path_ctx.clone()), pt, act);
-            }));
+        if !is_renaming {
+            r = r
+                .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
+                .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
+                    e.open_context_menu(Some(path_ctx.clone()), pt, act);
+                }));
+        }
     }
     r
 }
 
-fn render_grid_row(v: &View<'_>, m: &Model, tab: &Tab, row_idx: usize, cols: usize, main_w: f32, cell_w: f32, track_files: bool) -> El {
+fn render_grid_row(v: &View<'_>, m: &Model, tab: &Tab, row_idx: usize, cols: usize, main_w: f32, cell_w: f32, src: PaneSrc) -> El {
     let start = row_idx * cols;
     let end = (start + cols).min(tab.items.len());
     let mut line = row()
@@ -1026,12 +1059,14 @@ fn render_grid_row(v: &View<'_>, m: &Model, tab: &Tab, row_idx: usize, cols: usi
 
     for idx in start..end {
         let item = &tab.items[idx];
-        line = line.child(render_grid_tile(v, m, item, idx, cell_w, track_files));
+        line = line.child(render_grid_tile(v, m, item, cell_w, src));
     }
     line
 }
 
-fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell_w: f32, track_file: bool) -> El {
+fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, cell_w: f32, src: PaneSrc) -> El {
+    let live = src == PaneSrc::Live;
+    let key_ns = if live { "" } else { "prev-" };
     let theme = v.theme;
     let ink = v.ink;
     let selected = m.selected.contains(&item.path);
@@ -1043,8 +1078,10 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
     let path_ctx = item.path.clone();
 
     let accent = theme.panel_accent_ink();
+    // Path-based key ensures slot 0 in a subfolder registers its own drawn rect, and omits `hit:`
+    // so tiles inside `card:overlay:explorer` never churn `SetWindowRgn` during scroll/unfold.
     let mut tile = col()
-        .key(format!("hit:exp-tile:{index}"))
+        .key(format!("{key_ns}exp-tile:{}", item.path))
         .size(cell_w, GRID_ROW_H - 6.0)
         .padding(8.0)
         .gap(6.0)
@@ -1071,10 +1108,6 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
             1.0
         })
         .hover(theme.bg_elevated.alpha(0.1))
-        .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
-        .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
-            e.open_context_menu(Some(path_ctx.clone()), pt, act);
-        }))
         .child(thumb)
         .child(
             text(item.name.clone())
@@ -1084,9 +1117,14 @@ fn render_grid_tile(v: &View<'_>, m: &Model, item: &FileItem, index: usize, cell
                 .align(Align::Center)
                 .max_lines(2),
         );
-    if track_file {
+    if live {
         // The tile's own drawn rect anchors the pane unfold when the folder is opened.
-        tile = tile.on_drawn_layout_tx(track_trigger(v, format!("file:{}", item.path)));
+        tile = tile
+            .on_drawn_layout_tx(track_trigger(v, format!("file:{}", item.path)))
+            .on_press(v.on::<Explorer>(move |e, act| e.click_item_pointer(&path_press, act)))
+            .on_secondary_press_local(v.on_secondary::<Explorer>(move |e, pt, act| {
+                e.open_context_menu(Some(path_ctx.clone()), pt, act);
+            }));
     }
     tile
 }
@@ -1128,7 +1166,9 @@ fn render_item_thumb_or_icon(v: &View<'_>, m: &Model, item: &FileItem, side: f32
         .child(v.svg(icon_svg, icon_sz, icon_col))
 }
 
-fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h: f32) -> El {
+fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_h: f32, src: PaneSrc) -> El {
+    let live = src == PaneSrc::Live;
+    let key_ns = if live { "" } else { "prev-" };
     let theme = v.theme;
     let ink = v.ink;
     let offset = widget.list_offset.clone();
@@ -1147,33 +1187,38 @@ fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_
             let mut line = row().w_full().gap(8.0);
             for place in chunk {
                 let target = place.path.clone();
+                let track = format!("exp-pc-place:{}", place.path);
+                let press_track = track.clone();
                 let icon = icons::folder_icon_for(&place.name, &place.path);
-                line = line.child(
-                    row()
-                        .key(format!("hit:exp-pc-place:{}", place.path))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(52.0)
-                        .px(12.0)
-                        .gap(10.0)
-                        .radius(12.0)
-                        .items_center()
-                        .fill(theme.bg_elevated.alpha(0.06))
-                        .border(1.0, theme.bg_elevated.alpha(0.12))
-                        .border_layout()
-                        .hover(theme.bg_elevated.alpha(0.11))
-                        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
-                        .child(v.svg(icon, 20.0, theme.panel_accent_ink()))
-                        .child(
-                            text(place.name.clone())
-                                .font(body_style(theme, 12.5, 500.0))
-                                .color(ink)
-                                .single_line()
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                );
+                let mut card = row()
+                    .key(format!("{key_ns}{track}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(52.0)
+                    .px(12.0)
+                    .gap(10.0)
+                    .radius(12.0)
+                    .items_center()
+                    .fill(theme.bg_elevated.alpha(0.06))
+                    .border(1.0, theme.bg_elevated.alpha(0.12))
+                    .border_layout()
+                    .hover(theme.bg_elevated.alpha(0.11))
+                    .child(v.svg(icon, 20.0, theme.panel_accent_ink()))
+                    .child(
+                        text(place.name.clone())
+                            .font(body_style(theme, 12.5, 500.0))
+                            .color(ink)
+                            .single_line()
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    );
+                if live {
+                    card = card
+                        .on_drawn_layout_tx(track_trigger(v, track))
+                        .on_press(v.on::<Explorer>(move |e, act| e.navigate_from(&press_track, target.clone(), act)));
+                }
+                line = line.child(card);
             }
             grid = grid.child(line);
         }
@@ -1193,27 +1238,33 @@ fn render_this_pc(widget: &Explorer, v: &View<'_>, m: &Model, main_w: f32, body_
         for chunk in m.drives.chunks(2) {
             let mut line = row().w_full().gap(10.0);
             for drive in chunk {
-                line = line.child(render_drive_card(v, drive));
+                line = line.child(render_drive_card(v, drive, src));
             }
             grid = grid.child(line);
         }
         body = body.child(grid);
     }
 
-    col()
-        .key("explorer-list-scroll")
+    let mut scroll = col()
+        .key(format!("{key_ns}explorer-list-scroll"))
         .w(main_w)
         .h(body_h)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])))
-        .child(body)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if live {
+        scroll = scroll.on_scroll_offset(move |at| offset.set((at.offset[1], at.max[1])));
+    }
+    scroll.child(body)
 }
 
-fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
+fn render_drive_card(v: &View<'_>, drive: &DriveInfo, src: PaneSrc) -> El {
+    let live = src == PaneSrc::Live;
+    let key_ns = if live { "" } else { "prev-" };
     let theme = v.theme;
     let ink = v.ink;
     let target = drive.path.clone();
+    let track = format!("exp-pc-drive:{}", drive.path);
+    let press_track = track.clone();
     let accent = theme.panel_accent_ink();
     let frac = drive.used_fraction().unwrap_or(0.0);
     let bar_col = if frac > 0.9 { theme.status_error } else { accent };
@@ -1222,8 +1273,8 @@ fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
         _ => drive.path.clone(),
     };
 
-    col()
-        .key(format!("hit:exp-pc-drive:{}", drive.path))
+    let mut card = col()
+        .key(format!("{key_ns}{track}"))
         .grow(1.0)
         .min_w(0.0)
         .padding(14.0)
@@ -1232,8 +1283,13 @@ fn render_drive_card(v: &View<'_>, drive: &DriveInfo) -> El {
         .fill(theme.bg_elevated.alpha(0.06))
         .border(1.0, theme.bg_elevated.alpha(0.13))
         .border_layout()
-        .hover(theme.bg_elevated.alpha(0.11))
-        .on_press(v.on::<Explorer>(move |e, act| e.navigate(target.clone(), act)))
+        .hover(theme.bg_elevated.alpha(0.11));
+    if live {
+        card = card
+            .on_drawn_layout_tx(track_trigger(v, track))
+            .on_press(v.on::<Explorer>(move |e, act| e.navigate_from(&press_track, target.clone(), act)));
+    }
+    card
         .child(
             row()
                 .w_full()

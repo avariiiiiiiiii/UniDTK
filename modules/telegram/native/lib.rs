@@ -417,19 +417,19 @@ impl Telegram {
 
     fn transition_main(&mut self, origin_key: Option<&str>, act: &mut Act<'_>) {
         let target = MAIN_RECT;
-        let origin = origin_key
+        let raw_origin = origin_key
             .and_then(|k| self.menu_anchor.local_rect(k))
             .unwrap_or(Placement { x: target.x - 48.0, y: 84.0, w: 48.0, h: 42.0 });
-        // The pane unfolds from the trigger's exact drawn rect — a chat row in the sidebar,
-        // a topic row, the back button — with no projection onto the pane's edges
-        // (`r[motion.clip-morph]`). The pane as it was stays drawn underneath the clip until
-        // the morph settles, so the switch never shows a blank gap.
+        // Project off-pane triggers (sidebar chat rows, top buttons) onto the nearest edge of
+        // `MAIN_RECT` at the exact trigger band while preserving in-pane triggers (forum topic
+        // rows) at their exact drawn rectangle (`r[motion.clip-morph]`).
+        let origin = unidtk_shell::surface::project_origin(raw_origin, target);
         let snapshot = {
             let m = self.model.borrow();
-            (m.open_chat.is_some() || m.show_settings).then(|| m.clone())
+            (m.open_chat.is_some() || m.show_settings).then(|| m.snapshot_main_pane())
         };
         *self.prev_main.borrow_mut() = snapshot;
-        act.open_unfold("tg-main", target, origin, 9.0, 0.0);
+        act.open_unfold("tg-main", target, origin, 12.0, 0.0);
     }
 
     pub(crate) fn transition_chat_list(&mut self, origin_key: Option<&str>, act: &mut Act<'_>) {
@@ -437,11 +437,11 @@ impl Telegram {
             .menu_anchor
             .local_rect("telegram-chat-scroll")
             .unwrap_or(Placement { x: 0.0, y: 140.0, w: SIDEBAR_W, h: PANEL_H - 140.0 });
-        let origin = origin_key
+        let raw_origin = origin_key
             .and_then(|k| self.menu_anchor.local_rect(k))
             .unwrap_or(Placement { x: 8.0, y: target.y - 30.0, w: 48.0, h: 26.0 });
-        // The list unfolds from the pressed tab pill's exact rect, above the list included.
-        act.open_unfold("tg-chat-list", target, origin, 7.0, 0.0);
+        let origin = unidtk_shell::surface::project_origin(raw_origin, target);
+        act.open_unfold("tg-chat-list", target, origin, 9.0, 0.0);
     }
 
     pub(crate) fn dismiss_accounts(&mut self, act: &mut Act<'_>) {

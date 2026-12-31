@@ -2344,31 +2344,21 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "unidtk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
- "bincode",
  "chrono",
- "crossbeam-channel",
  "dirs",
- "libc",
  "png",
  "pulldown-cmark",
- "redb",
  "ring",
  "rune",
- "rune-core",
  "serde",
  "serde_json",
  "sha2",
- "tungstenite",
  "unidtk-api",
- "unidtk-mod-explorer",
- "unidtk-mod-glyph-bar",
- "unidtk-mod-micrographics",
- "unidtk-mod-mp3-player",
+ "unidtk-kernel",
  "unidtk-mod-telegram",
- "unidtk-mod-vpn",
  "unidtk-native-clock",
  "unidtk-native-explorer",
  "unidtk-native-glyph-bar",
@@ -2377,7 +2367,6 @@ dependencies = [
  "unidtk-native-telegram",
  "unidtk-native-vpn",
  "unidtk-shell",
- "ureq",
  "url",
  "windows 0.58.0",
  "windows-core 0.58.0",
@@ -2391,6 +2380,37 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "unidtk-kernel"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "bincode",
+ "chrono",
+ "crossbeam-channel",
+ "dirs",
+ "libc",
+ "png",
+ "redb",
+ "ring",
+ "rune-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tungstenite",
+ "unidtk-api",
+ "unidtk-mod-explorer",
+ "unidtk-mod-glyph-bar",
+ "unidtk-mod-micrographics",
+ "unidtk-mod-mp3-player",
+ "unidtk-mod-telegram",
+ "unidtk-mod-vpn",
+ "ureq",
+ "url",
+ "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -2550,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "unidtk-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "chrono",

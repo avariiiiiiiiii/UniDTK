@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 134217728
+
+jobs:
+  check:
+    name: Test & docs
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/windows"
+          key: win-ci
+
+      - name: Build CLI & verify docs
+        shell: pwsh
+        run: |
+          cargo build --release -p unidtk --bin udtk -j 2
+          .\target\windows\release\udtk.exe doc --check
+
+      - name: Workspace release tests (-j 1 for LTO RAM budget)
+        shell: pwsh
+        run: cargo test --release --workspace -j 1

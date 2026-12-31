@@ -1,6 +1,6 @@
 # The Kernel
 
-The kernel is the binary `unidtk.exe`, built from `core/kernel`. It is the invisible frame that every visible part runs on. This chapter states what belongs to it and the rules it keeps while starting and running.
+The kernel is the shared library crate `unidtk-kernel` (`core/kernel/lib.rs`), compiled into the Windows host binary `unidtk.exe` (`core/kernel/main.rs`) and linked in-process by the Android tablet launcher library `libunidtk_android.so` (`core/desktop/android_main.rs`). It is the invisible frame that every visible part runs on. This chapter states what belongs to it and the rules it keeps while starting and running.
 
 ## What is the kernel and what is a module
 
@@ -10,11 +10,11 @@ The kernel is what cannot be switched off without the shell ceasing to be a shel
 
 The kernel owns:
 
-- the frame: windows, overlays, layout, lifecycle, and attaching the window to the desktop (`core/kernel/wallpaper.rs`);
-- the widget system: loading, placing, dragging, adding and removing widgets;
+- the frame: windows, overlays, layout, lifecycle, and OS platform adapters under `core/kernel/platform/{windows,android}/` (one explicit `#[cfg]` dispatch in `core/kernel/platform/mod.rs`; the desktop shell mirrors this layout under `core/desktop/platform/{windows,android}/`);
+- the widget system: loading, placing, dragging, adding and removing widgets (widget list generated once by `toolchain/build.rs` into `OUT_DIR/widgets.rs` and shared by `core/desktop/main.rs` and `core/desktop/android_main.rs`);
 - the command inventory and the event bus (`core/kernel/command_inventory.rs`, `core/kernel/events.rs`), and the list of modules (`core/kernel/registry.rs`, exposed to the CLI offline via `unidtk.exe --cli-manifest` / `--doctor-modules` so `udtk.exe` never duplicates module binaries);
 - storage: `unidtk.redb` and `unidtk_logs.redb` (see [Storage](storage.md));
-- signed OTA updates (`core/kernel/updater.rs`, `core/kernel/ota_manifest.rs`), checking GitHub Releases and staging verified NSIS upgrades into `%LOCALAPPDATA%\UniDTK\updates\`;
+- signed OTA updates (`core/kernel/platform/windows/updater.rs`, `core/kernel/ota_manifest.rs`), checking GitHub Releases and staging verified NSIS upgrades into `%LOCALAPPDATA%\UniDTK\updates\`;
 - the contract crate `unidtk-api` (`core/api`), which is all a module may depend on;
 - the IPC server and the tray.
 

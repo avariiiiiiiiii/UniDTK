@@ -542,7 +542,7 @@ fn app_command_manifest() -> Vec<serde_json::Value> {
 
 fn cli_commands() -> serde_json::Value {
     serde_json::json!([
-                { "name": "doctor", "args": "[-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]", "desc": "Run non-destructive subsystem, module, environment, and IPC diagnostics" },
+                { "name": "doctor", "args": "[-kernel] [-modules] [-ping] [-env] [-check [-forge|-cargo]] [-test [-forge|-cargo] [-j N] [-p <pkg>]] [-quick] [-simulate] [-all]", "desc": "Run non-destructive subsystem, module, environment, and IPC diagnostics; -test runs the release test suite on the forge or cargo engine" },
                 { "name": "invoke", "args": "<cmd> [json-args]", "desc": "Invoke module or kernel IPC command directly" },
                 { "name": "logs", "args": "[-windows|--windows] [-android|--android] [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]", "desc": "Read log records from redb (Windows) or the device logcat (Android)" },
                 { "name": "gui", "args": "[--json] [--force] [--host] <step>...", "desc": "Drive the native desktop host: tree | click:<key-or-path> | drag:<key-or-path>:<dx>:<dy>" },
@@ -555,7 +555,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "path", "args": "[status|ensure|remove]", "desc": "Check, register or remove the CLI directory in the User PATH" },
                 { "name": "ota", "args": "[status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]", "desc": "Inspect OTA status, sign a GitHub Release ota-manifest.json with Ed25519, or verify a manifest" },
                 { "name": "doc", "args": "[--check]", "desc": "Render the project book and open it in the browser; --check finds what rotted in it" },
-                { "name": "build", "args": "[-windows|--windows] [-android|--android] [-forge|--forge] [-j N]", "desc": "Build the release, make the installer, install and verify (no flag = both platforms; -forge uses the Zero-LLVM Forge backend)" },
+                { "name": "build", "args": "[-windows|--windows] [-android|--android] [-forge|--forge] [-pack|--pack] [-j N]", "desc": "Build the release, make the installer, install and verify (no flag = both platforms; -forge uses the Zero-LLVM Forge backend; -pack stops after packaging without installing or restarting)" },
                 { "name": "stop", "desc": "Stop the running app (graceful quit, then force) so its files can be replaced" },
                 { "name": "run", "args": "[-windows|--windows] [-android|--android] [args...]", "desc": "Launch the app that sits next to this CLI (-android installs and starts the APK on a USB device)" },
                 { "name": "help", "args": "[--json]", "desc": "Print the command reference (--json emits a machine-readable manifest)" },
@@ -668,7 +668,7 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
     let root = find_repo_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let mut out = String::new();
     if platforms.windows {
-        out.push_str(&build_windows(&root, jobs, platforms.forge)?);
+        out.push_str(&build_windows(&root, jobs, platforms.forge, platforms.pack)?);
         out.push('\n');
     }
     if platforms.android {
@@ -679,9 +679,10 @@ fn build_cmd(args: &[String]) -> Result<String, String> {
 
 /// The Windows half of `udtk build`: `cargo build --release --bins` (or
 /// `forge build --release --bins` when `-forge` is set), standalone NSIS
-/// installer (`makensis`), silent per-machine install into
-/// `C:\Program Files\UniDTK`, SHA-256 verification, and live IPC restart gate.
-fn build_windows(root: &std::path::Path, jobs: Option<usize>, use_forge: bool) -> Result<String, String> {
+/// installer (`makensis`), and unless `-pack` is set: silent per-machine
+/// install into `C:\Program Files\UniDTK`, SHA-256 verification, and live IPC
+/// restart gate.
+fn build_windows(root: &std::path::Path, jobs: Option<usize>, use_forge: bool, pack_only: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("no current exe: {e}"))?;
     if exe.to_string_lossy().to_ascii_lowercase().contains("program files") {
         return Err(
@@ -695,8 +696,10 @@ fn build_windows(root: &std::path::Path, jobs: Option<usize>, use_forge: bool) -
         find_forge_exe(root)?;
     }
     // 0. stop the running app so its DLLs unlock; a build that cannot stop it
-    // would fail later with an opaque "os error 32"
-    stop_cmd().map_err(|e| format!("cannot start the build: {e}"))?;
+    // would fail later with an opaque "os error 32" (skipped in -pack CI mode).
+    if !pack_only {
+        stop_cmd().map_err(|e| format!("cannot start the build: {e}"))?;
+    }
     // relocate our own exe so cargo can relink it (os error 32 otherwise); the
     // guard puts it back on every way out that is not a successful build
     let mut held_exe = HeldExe::hold(&exe)?;
@@ -735,9 +738,13 @@ fn build_windows(root: &std::path::Path, jobs: Option<usize>, use_forge: bool) -
     prune_stale_resources(&root, &release_dir);
     // 2. package standalone NSIS installer
     run_makensis(&root)?;
-    // 3. install silently and prove by hashes
     let installer = find_installer(&root)
         .ok_or_else(|| "installer not found under target/windows/release/bundle/nsis".to_string())?;
+    if pack_only {
+        let sha256 = sha256_of(&installer).unwrap_or_default();
+        return Ok(format!("package OK: {} (sha256 {sha256})\n", installer.display()));
+    }
+    // 3. install silently and prove by hashes
     let programs_dir = program_files_install_dir();
     run_installer_and_verify(&installer, &release_dir, &programs_dir)?;
 
@@ -1069,16 +1076,18 @@ struct BuildPlatforms {
     windows: bool,
     android: bool,
     forge: bool,
+    pack: bool,
 }
 
-/// Parse `-j N` (or `--jobs=N`), `-forge`/`--forge`, plus the platform
-/// selectors out of `udtk build ...`. With no platform selector the build
-/// covers both platforms.
+/// Parse `-j N` (or `--jobs=N`), `-forge`/`--forge`, `-pack`/`--pack`, plus the
+/// platform selectors out of `udtk build ...`. With no platform selector the
+/// build covers both platforms.
 fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<String>, Result<(), String>) {
     let mut jobs: Option<usize> = None;
     let mut windows = false;
     let mut android = false;
     let mut forge = false;
+    let mut pack = false;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1089,7 +1098,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
                     _ => {
                         return (
                             jobs,
-                            BuildPlatforms { windows, android, forge },
+                            BuildPlatforms { windows, android, forge, pack },
                             rest,
                             Err(format!("bad job count: {v}")),
                         )
@@ -1098,7 +1107,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
                 None => {
                     return (
                         jobs,
-                        BuildPlatforms { windows, android, forge },
+                        BuildPlatforms { windows, android, forge, pack },
                         rest,
                         Err("`-j` requires a number".into()),
                     )
@@ -1107,6 +1116,7 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
             "-windows" | "--windows" => windows = true,
             "-android" | "--android" => android = true,
             "-forge" | "--forge" => forge = true,
+            "-pack" | "--pack" => pack = true,
             _ => rest.push(a.clone()),
         }
     }
@@ -1117,10 +1127,142 @@ fn parse_build_args(args: &[String]) -> (Option<usize>, BuildPlatforms, Vec<Stri
     }
     (
         jobs,
-        BuildPlatforms { windows, android, forge },
+        BuildPlatforms { windows, android, forge, pack },
         rest,
         Ok(()),
     )
+}
+
+/// The test engine for `udtk doctor -test` / `udtk doctor -check`.
+///
+/// `Auto` resolves to `Forge` when `find_forge_exe` succeeds and to `Cargo`
+/// otherwise; `Cargo` and `Forge` force one backend explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestEngine {
+    Auto,
+    Cargo,
+    Forge,
+}
+
+/// The parsed `-test` options: which engine to use, an optional job-count
+/// override, and the package list (empty means the whole workspace).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DoctorTestOpts {
+    engine: TestEngine,
+    jobs: Option<usize>,
+    packages: Vec<String>,
+}
+
+/// Parses a job count, rejecting zero and non-integers.
+fn parse_jobs(v: &str) -> Result<usize, String> {
+    match v.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("bad job count: '{v}' (expected an integer >= 1)")),
+    }
+}
+
+/// Extracts the `-cargo` / `-forge` / `-j` / `-p` options from the doctor
+/// argument list. Pure function: every decision the test runner needs is made
+/// here so the behavior is unit-testable without spawning a process.
+///
+/// Accepts `-j N`, `--jobs N`, `-jN`, `--jobs=N`, `-p pkg`, `--package pkg`,
+/// and `--package=pkg`. All other flags are section selectors handled by
+/// `doctor_cmd` and are skipped here.
+fn parse_doctor_test_args(args: &[String]) -> Result<DoctorTestOpts, String> {
+    let mut cargo = false;
+    let mut forge = false;
+    let mut jobs: Option<usize> = None;
+    let mut packages: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-cargo" | "--cargo" => cargo = true,
+            "-forge" | "--forge" => forge = true,
+            "-j" | "--jobs" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => jobs = Some(parse_jobs(v)?),
+                    None => return Err(format!("`{a}` requires a number")),
+                }
+            }
+            "-p" | "--package" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.is_empty() => packages.push(v.clone()),
+                    _ => return Err(format!("`{a}` requires a package name")),
+                }
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--jobs=") {
+                    jobs = Some(parse_jobs(v)?);
+                } else if let Some(v) = a.strip_prefix("--package=") {
+                    if v.is_empty() {
+                        return Err("`--package=` requires a package name".into());
+                    }
+                    packages.push(v.to_string());
+                } else if let Some(v) = a.strip_prefix("-j") {
+                    // Combined `-jN` form; `--jobs` and bare `-j` are handled above.
+                    if !v.is_empty() && !v.starts_with('-') && v.chars().all(|c| c.is_ascii_digit()) {
+                        jobs = Some(parse_jobs(v)?);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if cargo && forge {
+        return Err("cannot combine -cargo and -forge".into());
+    }
+    let engine = if forge {
+        TestEngine::Forge
+    } else if cargo {
+        TestEngine::Cargo
+    } else {
+        TestEngine::Auto
+    };
+    Ok(DoctorTestOpts { engine, jobs, packages })
+}
+
+/// Resolves `Auto` to a concrete engine based on whether `forge.exe` was found.
+fn resolve_test_engine(engine: TestEngine, forge_available: bool) -> TestEngine {
+    match engine {
+        TestEngine::Auto => {
+            if forge_available {
+                TestEngine::Forge
+            } else {
+                TestEngine::Cargo
+            }
+        }
+        e => e,
+    }
+}
+
+/// Builds the test command's argument vector for the resolved engine.
+///
+/// Pure function: `forge_available` stands in for `find_forge_exe` succeeding
+/// so the `Auto` fallback is unit-testable. Forge defaults to `-j 2` (its
+/// Turbo scheduler), cargo to `-j 1` (the thin-LTO OOM guard in
+/// `.cargo/config.toml`). Packages replace `--workspace` with repeated `-p`.
+fn doctor_test_args(opts: &DoctorTestOpts, forge_available: bool) -> (TestEngine, Vec<String>) {
+    let engine = resolve_test_engine(opts.engine, forge_available);
+    let default_jobs = match engine {
+        TestEngine::Forge => 2,
+        _ => 1,
+    };
+    let jobs = opts.jobs.unwrap_or(default_jobs);
+    let mut args = vec!["test".to_string(), "--release".to_string()];
+    if opts.packages.is_empty() {
+        args.push("--workspace".to_string());
+    } else {
+        for pkg in &opts.packages {
+            args.push("-p".to_string());
+            args.push(pkg.clone());
+        }
+    }
+    args.push("-j".to_string());
+    args.push(jobs.to_string());
+    (engine, args)
 }
 
 /// udtk run — launch the application that sits **next to this CLI**.
@@ -2076,10 +2218,119 @@ const ALLOWED_DOCTOR_FLAGS: &[&str] = &[
     "-ping", "--ping",
     "-env", "--env",
     "-check", "--check",
+    "-test", "--test",
+    "-cargo", "--cargo",
+    "-forge", "--forge",
+    "-j", "--jobs",
+    "-p", "--package",
     "-quick", "--quick",
     "-simulate", "--simulate",
     "-all", "--all",
 ];
+
+/// Whether `arg` is a valid `udtk doctor` flag, including the value-carrying
+/// forms `-jN`, `--jobs=N` and `--package=<pkg>` (a separate value after
+/// `-j`/`--jobs`/`-p`/`--package` is skipped by the loop in `doctor_cmd`).
+fn is_allowed_doctor_flag(arg: &str) -> bool {
+    if ALLOWED_DOCTOR_FLAGS.contains(&arg) {
+        return true;
+    }
+    if arg.starts_with("--jobs=") || arg.starts_with("--package=") {
+        return true;
+    }
+    // Combined `-jN` form.
+    arg.starts_with("-j") && arg.len() > 2 && arg[2..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether the flag consumes the following argument as its value.
+fn doctor_flag_takes_value(arg: &str) -> bool {
+    matches!(arg, "-j" | "--jobs" | "-p" | "--package")
+}
+
+/// Runs the release test suite for `udtk doctor -test`.
+///
+/// Parses the engine options, requires a checkout (`find_repo_root`), resolves
+/// `forge.exe` for `Forge`/`Auto`, and streams the child's output directly via
+/// `.status()` so the live test log reaches the caller's terminal. Returns
+/// `Err` on a non-zero exit so `udtk` itself exits non-zero.
+fn doctor_test(args: &[String]) -> Result<String, String> {
+    let opts = parse_doctor_test_args(args)?;
+    let root = find_repo_root().ok_or("udtk doctor -test needs a checkout (repo root not found)")?;
+    let toolchain = find_toolchain().ok_or("toolchain not found (run from repo root)")?;
+    let forge_available = find_forge_exe(&root).is_ok();
+    let (engine, test_args) = doctor_test_args(&opts, forge_available);
+    let envs = load_env();
+    let (driver_label, mut cmd) = match engine {
+        TestEngine::Forge => {
+            let forge = find_forge_exe(&root)?;
+            let mut c = std::process::Command::new(&forge);
+            c.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
+            c.env("FORGE_TURBO", "true");
+            if let Some(home) = forge_home_for(&root) {
+                c.env("FORGE_HOME", home);
+            }
+            ("forge", c)
+        }
+        _ => ("cargo", std::process::Command::new("cargo")),
+    };
+    cmd.current_dir(&toolchain).args(&test_args);
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        cmd.env("RUST_MIN_STACK", "134217728");
+    }
+    let shown = format!("{driver_label} {}", test_args.join(" "));
+    println!("udtk doctor -test: running `{shown}` ...");
+    let status = cmd.status().map_err(|e| format!("failed to run {shown}: {e}"))?;
+    if status.success() {
+        Ok(format!("{shown}: OK"))
+    } else {
+        Err(format!(
+            "{shown}: FAILED (exit {})",
+            status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string())
+        ))
+    }
+}
+
+/// The `-check` section on the Zero-LLVM backend: `forge check --workspace`
+/// with the same environment `udtk build -forge` uses.
+fn run_forge_check() -> (bool, String) {
+    let root = match find_repo_root() {
+        Some(r) => r,
+        None => return (false, "forge check: repo root not found (run from a checkout)".to_string()),
+    };
+    let forge = match find_forge_exe(&root) {
+        Ok(f) => f,
+        Err(e) => return (false, format!("forge check: {e}")),
+    };
+    let toolchain = match find_toolchain() {
+        Some(t) => t,
+        None => return (false, "forge check: toolchain not found (run from repo root)".to_string()),
+    };
+    let envs = load_env();
+    let mut cmd = std::process::Command::new(&forge);
+    cmd.current_dir(&toolchain)
+        .args(["check", "--workspace"])
+        .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+        .env("FORGE_TURBO", "true");
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(output) => {
+            let success = output.status.success();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let summary = if success {
+                "forge check: OK (backend compiles cleanly)".to_string()
+            } else {
+                format!("forge check: FAILED\n{}", stderr.trim())
+            };
+            (success, summary)
+        }
+        Err(e) => (false, format!("forge check: failed to run forge: {e}")),
+    }
+}
 
 
 /// The `-env` section, derived from the modules' dependency manifests.
@@ -2546,23 +2797,31 @@ fn run_ping_check() -> (bool, String) {
 ///   -modules / --modules : dry-run functional emulation of all modules (unidtk-api)
 ///   -ping / --ping       : check live runtime IPC socket (127.0.0.1:26540) and log telemetry
 ///   -env / --env         : verify DLLs, .env, and scheduled tasks
-///   -check / --check     : cargo check on backend
+///   -check / --check     : cargo check on backend (-forge switches to `forge check`)
+///   -test / --test       : release test suite; -forge|-cargo pick the engine, -j N jobs, -p <pkg> packages
 ///   -quick / --quick     : skip cargo check (env + kernel + modules + ping)
 ///   -simulate / --simulate : native desktop host runtime simulation
 ///   -all / --all         : comprehensive audit (default)
 fn doctor_cmd(args: &[String]) -> Result<String, (i32, String)> {
     if args.iter().any(|a| a == "--host") { return host::doctor(args).map_err(|e| (1, e)); }
-    for arg in args.iter().skip(1) {
-        if arg.starts_with('-') && !ALLOWED_DOCTOR_FLAGS.contains(&arg.as_str()) {
+    let mut idx = 1;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg.starts_with('-') && !is_allowed_doctor_flag(arg) {
             return Err((
                 2,
                 format!(
-                    "unrecognized flag '{arg}'\nUsage: udtk doctor [-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]"
+                    "unrecognized flag '{arg}'\nUsage: udtk doctor [-kernel] [-modules] [-ping] [-env] [-check [-forge|-cargo]] [-test [-forge|-cargo] [-j N] [-p <pkg>]] [-quick] [-simulate] [-all]"
                 ),
             ));
         }
+        if doctor_flag_takes_value(arg) {
+            idx += 1; // the value belongs to the flag, not to the flag list
+        }
+        idx += 1;
     }
 
+    let test_flag = args.iter().any(|a| a == "-test" || a == "--test");
     let check_flag = args.iter().any(|a| a == "-check" || a == "--check");
     let env_flag = args.iter().any(|a| a == "-env" || a == "--env");
     let kernel_flag = args.iter().any(|a| a == "-kernel" || a == "--kernel");
@@ -2572,7 +2831,42 @@ fn doctor_cmd(args: &[String]) -> Result<String, (i32, String)> {
     let sim_flag = args.iter().any(|a| a == "-simulate" || a == "--simulate");
     let all_flag = args.iter().any(|a| a == "-all" || a == "--all");
 
+    // Engine and test options, parsed once up front: pure validation, no
+    // process is spawned here. `-cargo`/`-forge` need `-test` or `-check`;
+    // `-j`/`-p` belong to `-test` alone.
+    let test_opts = parse_doctor_test_args(args).map_err(|e| (2, e))?;
+    let engine_flag = test_opts.engine != TestEngine::Auto;
+    let jobs_or_packages = test_opts.jobs.is_some() || !test_opts.packages.is_empty();
+    if engine_flag && !test_flag && !check_flag {
+        return Err((
+            2,
+            "`-cargo`/`-forge` select the engine for `-test` or `-check`; pass one of those first".to_string(),
+        ));
+    }
+    if jobs_or_packages && !test_flag {
+        return Err((
+            2,
+            "`-j`/`-p` belong to `-test` alone: udtk doctor -test [-forge|-cargo] [-j N] [-p <pkg>]".to_string(),
+        ));
+    }
+
     let any_selective = check_flag || env_flag || kernel_flag || modules_flag || ping_flag || sim_flag;
+
+    // `-test` runs the release test suite first and streams its log live; on
+    // its own it is the whole command, combined with section selectors the
+    // selected sections still run afterwards. A non-zero test exit aborts.
+    let mut test_summary: Option<String> = None;
+    if test_flag {
+        match doctor_test(args) {
+            Ok(summary) => {
+                if !any_selective && !quick_flag && !all_flag {
+                    return Ok(summary);
+                }
+                test_summary = Some(summary);
+            }
+            Err(e) => return Err((1, e)),
+        }
+    }
 
     let (run_compiler, run_env, run_kernel, run_modules, run_ping, run_sim) = if any_selective && !all_flag && !quick_flag {
         (check_flag, env_flag, kernel_flag, modules_flag, ping_flag, sim_flag)
@@ -2584,12 +2878,19 @@ fn doctor_cmd(args: &[String]) -> Result<String, (i32, String)> {
 
     let mut out = String::new();
     out.push_str("UniDTK doctor\n=============\n");
+    if let Some(summary) = test_summary {
+        out.push_str(&format!("{summary}\n\n"));
+    }
     let mut total_failures = 0usize;
 
     // ── Compiler & Build Check ──
     if run_compiler {
         out.push_str("compiler & build:\n");
-        let (ok, msg) = run_cargo_check();
+        let (ok, msg) = if test_opts.engine == TestEngine::Forge {
+            run_forge_check()
+        } else {
+            run_cargo_check()
+        };
         out.push_str(&format!("  {msg}\n\n"));
         if !ok {
             total_failures += 1;
@@ -2835,7 +3136,7 @@ fn help() -> String {
     "udtk — debug bridge to the running UniDTK app (Unified Desktop Täglich Kit)
 
 USAGE:
-  udtk doctor [-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]
+  udtk doctor [-kernel] [-modules] [-ping] [-env] [-check [-forge|-cargo]] [-test [-forge|-cargo] [-j N] [-p <pkg>]] [-quick] [-simulate] [-all]
   udtk invoke <cmd> [json-args]
   udtk logs [-windows|--windows] [-android|--android] [--limit N] [--since ID] [--level LEVEL] [--source SOURCE]
   udtk gui [--json] [--force] [--host] <step>...   # tree | click:<key-or-path> | drag:<key-or-path>:<dx>:<dy>
@@ -2850,7 +3151,7 @@ USAGE:
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
   udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]
-  udtk build [-windows|--windows] [-android|--android] [-forge|--forge] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
+  udtk build [-windows|--windows] [-android|--android] [-forge|--forge] [-pack|--pack] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
         .to_string()
 }
 
@@ -3123,7 +3424,19 @@ mod tests {
         assert!(p.windows && !p.android && p.forge);
         let (_, p, _, err) = super::parse_build_args(&s(&["-android", "-forge"]));
         assert!(err.is_ok());
-        assert!(!p.windows && p.android && p.forge);
+        assert!(!p.windows && p.android && p.forge && !p.pack);
+    }
+
+    #[test]
+    fn build_args_pack_selects_package_only_mode() {
+        let s = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let (jobs, p, _, err) = super::parse_build_args(&s(&["-windows", "-pack", "-j", "2"]));
+        assert!(err.is_ok());
+        assert_eq!(jobs, Some(2));
+        assert!(p.windows && !p.android && p.pack);
+        let (_, p, _, err) = super::parse_build_args(&s(&["--pack"]));
+        assert!(err.is_ok());
+        assert!(p.windows && p.android && p.pack);
     }
 
     #[test]
@@ -3398,6 +3711,128 @@ mod tests {
         assert!(prepared.contains("vpn-helper.exe"));
         assert!(prepared.contains("boot-start --data"));
         assert!(prepared.contains("S-1-5-18"));
+    }
+
+    fn doctor_argv(rest: &[&str]) -> Vec<String> {
+        std::iter::once("doctor".to_string())
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_doctor_test_args_defaults_to_auto() {
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test"])).unwrap();
+        assert_eq!(opts.engine, super::TestEngine::Auto);
+        assert_eq!(opts.jobs, None);
+        assert!(opts.packages.is_empty());
+    }
+
+    #[test]
+    fn parse_doctor_test_args_engine_flags() {
+        let forge = super::parse_doctor_test_args(&doctor_argv(&["-test", "-forge"])).unwrap();
+        assert_eq!(forge.engine, super::TestEngine::Forge);
+        let cargo = super::parse_doctor_test_args(&doctor_argv(&["-test", "--cargo"])).unwrap();
+        assert_eq!(cargo.engine, super::TestEngine::Cargo);
+    }
+
+    #[test]
+    fn parse_doctor_test_args_jobs_forms() {
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test", "-j", "4"])).unwrap();
+        assert_eq!(opts.jobs, Some(4));
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test", "-j2"])).unwrap();
+        assert_eq!(opts.jobs, Some(2));
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test", "--jobs=3"])).unwrap();
+        assert_eq!(opts.jobs, Some(3));
+    }
+
+    #[test]
+    fn parse_doctor_test_args_package_forms() {
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test", "-p", "a", "-p", "b"])).unwrap();
+        assert_eq!(opts.packages, vec!["a".to_string(), "b".to_string()]);
+        let opts = super::parse_doctor_test_args(&doctor_argv(&["-test", "--package=c"])).unwrap();
+        assert_eq!(opts.packages, vec!["c".to_string()]);
+    }
+
+    #[test]
+    fn parse_doctor_test_args_rejects_cargo_forge_conflict() {
+        let err = super::parse_doctor_test_args(&doctor_argv(&["-test", "-cargo", "-forge"])).unwrap_err();
+        assert!(err.contains("cannot combine"), "{err}");
+    }
+
+    #[test]
+    fn parse_doctor_test_args_rejects_bad_values() {
+        assert!(super::parse_doctor_test_args(&doctor_argv(&["-test", "-j", "0"])).is_err());
+        assert!(super::parse_doctor_test_args(&doctor_argv(&["-test", "-j", "abc"])).is_err());
+        assert!(super::parse_doctor_test_args(&doctor_argv(&["-test", "-j"])).is_err());
+        assert!(super::parse_doctor_test_args(&doctor_argv(&["-test", "-p"])).is_err());
+    }
+
+    #[test]
+    fn doctor_test_args_resolve_engine_and_jobs() {
+        let auto = super::DoctorTestOpts { engine: super::TestEngine::Auto, jobs: None, packages: Vec::new() };
+        let (engine, args) = super::doctor_test_args(&auto, true);
+        assert_eq!(engine, super::TestEngine::Forge);
+        assert_eq!(args, vec!["test", "--release", "--workspace", "-j", "2"]);
+        let (engine, args) = super::doctor_test_args(&auto, false);
+        assert_eq!(engine, super::TestEngine::Cargo);
+        assert_eq!(args, vec!["test", "--release", "--workspace", "-j", "1"]);
+        let forge = super::DoctorTestOpts { engine: super::TestEngine::Forge, jobs: None, packages: Vec::new() };
+        let (engine, args) = super::doctor_test_args(&forge, false);
+        assert_eq!(engine, super::TestEngine::Forge);
+        assert_eq!(args, vec!["test", "--release", "--workspace", "-j", "2"]);
+        let cargo = super::DoctorTestOpts { engine: super::TestEngine::Cargo, jobs: None, packages: Vec::new() };
+        let (engine, args) = super::doctor_test_args(&cargo, true);
+        assert_eq!(engine, super::TestEngine::Cargo);
+        assert_eq!(args, vec!["test", "--release", "--workspace", "-j", "1"]);
+    }
+
+    #[test]
+    fn doctor_test_args_packages_replace_workspace() {
+        let opts = super::DoctorTestOpts {
+            engine: super::TestEngine::Auto,
+            jobs: Some(4),
+            packages: vec!["a".to_string(), "b".to_string()],
+        };
+        let (_, args) = super::doctor_test_args(&opts, true);
+        assert_eq!(args, vec!["test", "--release", "-p", "a", "-p", "b", "-j", "4"]);
+    }
+
+    #[test]
+    fn doctor_flag_validation_accepts_test_option_forms() {
+        for ok in [
+            "-test", "--test", "-cargo", "--cargo", "-forge", "--forge", "-j", "--jobs", "-j4",
+            "--jobs=3", "-p", "--package", "--package=c",
+        ] {
+            assert!(super::is_allowed_doctor_flag(ok), "{ok}");
+        }
+        for bad in ["-j0x", "-jobs", "-testx", "-p=a"] {
+            assert!(!super::is_allowed_doctor_flag(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn doctor_cmd_rejects_engine_flags_without_test_or_check() {
+        for flag in ["-cargo", "-forge"] {
+            let err = super::doctor_cmd(&doctor_argv(&[flag])).unwrap_err();
+            assert_eq!(err.0, 2);
+            assert!(err.1.contains("-test"), "{flag}: {}", err.1);
+        }
+    }
+
+    #[test]
+    fn doctor_cmd_rejects_jobs_and_packages_without_test() {
+        for rest in [vec!["-j", "4"], vec!["-p", "a"], vec!["-check", "-j", "4"]] {
+            let err = super::doctor_cmd(&doctor_argv(&rest)).unwrap_err();
+            assert_eq!(err.0, 2);
+            assert!(err.1.contains("-test"), "{rest:?}: {}", err.1);
+        }
+    }
+
+    #[test]
+    fn doctor_cmd_rejects_cargo_forge_together() {
+        let err = super::doctor_cmd(&doctor_argv(&["-test", "-cargo", "-forge"])).unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("cannot combine"), "{}", err.1);
     }
 }
 

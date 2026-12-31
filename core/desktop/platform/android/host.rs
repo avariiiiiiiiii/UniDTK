@@ -27,13 +27,7 @@ use crate::ws_client::{Inbound, LinkConfig, Outbox, WsClientHandle};
 /// Activity recreation cleanly stops the old link before the new one attaches.
 static ANDROID_LINK: Mutex<Option<WsClientHandle>> = Mutex::new(None);
 
-const FONTS: &[&[u8]] = &[
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-Regular.ttf"),
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-Medium.ttf"),
-    include_bytes!("../rune/rune-text-fonts/assets/Inter-SemiBold.ttf"),
-    include_bytes!("../../assets/fonts/Ndot 55/Ndot 55.ttf"),
-    include_bytes!("../../assets/fonts/Geist/Geist[wght].ttf"),
-];
+use crate::platform::FONTS;
 
 pub(crate) fn region_scale(render_scale: f32, window_scale: f64) -> f64 {
     if render_scale.is_finite() && render_scale > 0.0 {

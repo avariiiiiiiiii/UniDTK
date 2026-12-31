@@ -6,9 +6,10 @@
 
 ```text
 udtk doctor [-kernel] [-modules] [-ping] [-env] [-check] [-quick] [-simulate] [-all]
+udtk doctor -test [-forge|-cargo] [-j N] [-p <pkg>]
 ```
 
-Each flag has a long form with two dashes (`--kernel`, and so on). The whitelist is `ALLOWED_DOCTOR_FLAGS`, and any other flag is refused with exit 2.
+Each flag has a long form with two dashes (`--kernel`, `--test`, `--forge`, `--cargo`, `--jobs`, `--package`, and so on). The whitelist is `ALLOWED_DOCTOR_FLAGS`, and any other flag is refused with exit 2. `-j N` and `-p <pkg>` belong to `-test` alone.
 
 | Flag | Section | What it does |
 |---|---|---|
@@ -19,6 +20,7 @@ Each flag has a long form with two dashes (`--kernel`, and so on). The whitelist
 | `-ping` | Runtime and IPC | Connects to the socket, asks `ping`, and reads the journal statistics |
 | `-quick` | Shortcut | `env`, `kernel`, `modules`, and `ping`. No compilation |
 | `-simulate` | User simulation | Probes of the live app and of the rendering functions (11.6) |
+| `-test` | Test bridge | Builds and runs the release test suite of the checkout; engine and threads as in 11.7 |
 | `-all` | Everything | The full audit. This is the default |
 
 Selection rules, as coded in `doctor_cmd`:
@@ -26,6 +28,7 @@ Selection rules, as coded in `doctor_cmd`:
 - If a selective flag is given and neither `-all` nor `-quick` is, **only** the chosen sections run.
 - With `-quick`, the sections are `env`, `kernel`, `modules`, and `ping`.
 - Otherwise (no flag, or `-all`), the sections are `compiler`, `env`, `kernel`, `modules`, and `ping`. `-simulate` runs only when asked for.
+- `-test` is not one of those sections at all: it is the test bridge, kept apart from the audit and described in 11.7.
 
 ## 11.2 Compiler and environment
 
@@ -82,7 +85,29 @@ Without a running app, the CDP part degrades to `[INFO] CDP simulation unavailab
 
 Step 8 does click the live desk, so it guards against that defect. It runs only from a quiet desk (`harness.isDeskQuiet()`: no surface, no expanded card, no settings menu); otherwise it prints `[SKIP]` and leaves your surfaces open. It waits for each open and close to settle by counting frames (`harness.waitMotionSettled`), not with a timer, so it never races the motion tokens. It stops at the first surface that Escape does not close. A module declares `motion.open` only for a click without side effects: the volume bar and the player do not, because their clicks change the volume or the playback. The build lint fails when a `motion.open` class is named in none of the module's `ui/*.js` files.
 
-## 11.7 Result
+## 11.7 Tests (`-test`)
+
+`-test` (or `--test`) is the test bridge of the CLI: it builds and runs the release test suite of a checkout, so that a developer or an agent never calls `cargo test` by hand, exactly as `-check` spares them `cargo check`. It is the sibling of `-check`: `-check` compiles the workspace, `-test` runs it.
+
+```text
+udtk doctor -test [-forge|-cargo] [-j N] [-p <pkg>]
+```
+
+The suite is the whole workspace unless `-p <pkg>` (or `--package <pkg>`) names a package; the flag may be repeated, and then only those packages run. The mode needs a checkout, not a running app.
+
+| Engine flag | Driver | Default threads |
+|---|---|---|
+| none | `forge.exe` when it is found, `cargo` otherwise | `-j 2` with `forge`, `-j 1` with `cargo` |
+| `-forge` | Zero-LLVM `forge.exe`, always | `-j 2` |
+| `-cargo` | LLVM `cargo test`, always | `-j 1` |
+
+`forge.exe` is discovered by the same routine as [`udtk build -forge`](ch14-build-step-by-step.md), with no hardcoded machine paths: `%FORGE_HOME%\bin`, the repo-local `opt\forge`, `%USERPROFILE%\.forge\bin`, then `PATH`. When it is missing, the default mode falls back to `cargo`, while `-forge` fails and names the locations it checked.
+
+The thread defaults are measurements, not taste. Thin LTO makes each release test binary heavy, and a second job starts a second LTO link, which a 16 GB machine answers with `0xc000012d`; that is why the `cargo` engine runs `-j 1`, the same run as `cargo test --release --workspace -j 1`. The `forge` engine keeps `-j 2`. `-j N` overrides either default through `CARGO_BUILD_JOBS`.
+
+`-cargo` and `-forge` together are refused with exit 2: the pair names both engines, and the command does not guess which one was meant.
+
+## 11.8 Result
 
 The last line is one of two:
 

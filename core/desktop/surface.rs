@@ -83,6 +83,70 @@ pub fn clip_el(key: impl Into<String>, frame: Placement, pose: Pose, content: El
     out
 }
 
+/// Framed variant of [`clip_el`] for in-surface pane unfolds (`r[shell.one-morph]`,
+/// `r[motion.clip-morph]`, `r[theme.tokens-only]`).
+///
+/// While mid-flight (`!(pose.done && pose.open)`), the unfolding clip window carries an opaque
+/// `surface` backdrop and a fading `1 pt` rounded hairline border (`border`) following
+/// `pose.clip.radius` so the incoming pane reads as a physical surface expanding cleanly over
+/// the receding underlay instead of slicing text at an unframed seam. Once settled, both the
+/// backdrop and hairline drop away so resting panes keep their native material and grain.
+pub fn clip_el_unfold(
+    key: impl Into<String>,
+    frame: Placement,
+    pose: Pose,
+    surface: rune::Color,
+    border: rune::Color,
+    content: El,
+) -> El {
+    let window = pose.clip.window(frame);
+    let active = !(pose.done && pose.open);
+    let rim = (1.0 - pose.progress).clamp(0.0, 1.0);
+    let mut out = el()
+        .key(key.into())
+        .instant_changes()
+        .absolute(frame.x + window.x, frame.y + window.y)
+        .size(window.w, window.h)
+        .clip_rounded(pose.clip.radius)
+        .opacity(pose.opacity.clamp(0.0, 1.0));
+    if active {
+        out = out.fill(surface);
+    }
+    out = out.child(
+        el().instant_changes()
+            .absolute(-window.x, -window.y)
+            .size(frame.w, frame.h)
+            .child(content),
+    );
+    if active && rim > 0.01 {
+        out = out.child(
+            el().instant_changes()
+                .absolute(0.0, 0.0)
+                .size(window.w, window.h)
+                .radius(pose.clip.radius)
+                .border(1.0, border.alpha(0.22 * rim))
+                .inert(),
+        );
+    }
+    if !pose.open {
+        out = out.inert();
+    }
+    out
+}
+
+/// Dissolve scrim drawn over a previous-pane underlay while an unfold runs.
+/// Uses zero offscreen GPU render targets while smoothly fading old tiles/text into `surface`
+/// (`0.35 -> 1.0` alpha across `pose.progress`) so old glyphs never collide harshly at the
+/// moving clip seam (`r[theme.tokens-only]`).
+pub fn underlay_scrim(frame: Placement, pose: Pose, surface: rune::Color) -> El {
+    let alpha = (0.35 + 0.65 * pose.progress).clamp(0.0, 1.0);
+    el().instant_changes()
+        .absolute(frame.x, frame.y)
+        .size(frame.w, frame.h)
+        .fill(surface.alpha(alpha))
+        .inert()
+}
+
 /// The clip in the box's coordinates: insets top, right, bottom, left, and the corner radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
@@ -357,12 +421,12 @@ impl Morph {
         self.origin_radius = origin_radius;
         self.target_radius = target_radius;
         self.full = motion.surface_duration((frame.w, frame.h), (origin.w, origin.h));
+        let from = if self.exact {
+            overlay_clip_exact(frame, visible, pose.clip.radius)
+        } else {
+            overlay_clip(frame, visible, pose.clip.radius)
+        };
         if was_open {
-            let from = if self.exact {
-                overlay_clip_exact(frame, visible, pose.clip.radius)
-            } else {
-                overlay_clip(frame, visible, pose.clip.radius)
-            };
             self.leg = Leg {
                 open: true,
                 start: now,
@@ -373,6 +437,13 @@ impl Morph {
                 wash_delay: 0.0,
                 wash_duration: if self.fade { 0.0 } else { 0.3 * self.full },
             };
+        } else {
+            // Keep the closing leg anchored to the live visible window in the new frame's
+            // coordinates so an immediate `reopen(now)` turns smoothly without a jump.
+            self.leg.start = now;
+            self.leg.from = from;
+            self.leg.opacity_from = if self.fade { pose.opacity } else { 1.0 };
+            self.leg.wash_from = if self.fade { 0.0 } else { pose.wash };
         }
     }
 
@@ -922,5 +993,29 @@ mod tests {
         assert_eq!(morph.frame, new_frame);
         assert_eq!(morph.tile, new_origin);
         assert_eq!(morph.frame_at(now), new_frame);
+    }
+
+    #[test]
+    fn retarget_while_closing_preserves_live_window_on_reopen() {
+        let now = Instant::now();
+        let old_frame = place(257.0, 0.0, 523.0, 620.0);
+        let new_frame = place(200.0, 40.0, 640.0, 540.0);
+        let old_origin = place(5.0, 142.0, 246.0, 58.0);
+        let new_origin = place(5.0, 280.0, 246.0, 58.0);
+        let mut morph = Morph::open_unfold("tg-main", &motion(), old_frame, old_origin, 9.0, 0.0, now);
+        let t_close = now + std::time::Duration::from_millis(200);
+        morph.close(t_close);
+        let t_mid = t_close + std::time::Duration::from_millis(60);
+        let before = visible_rect(old_frame, morph.pose(t_mid).clip);
+        morph.retarget(&motion(), new_frame, new_origin, 9.0, 0.0, t_mid);
+        morph.reopen(t_mid);
+        let after = visible_rect(new_frame, morph.pose(t_mid).clip);
+        assert!(
+            (before.x - after.x).abs() < 0.5
+                && (before.y - after.y).abs() < 0.5
+                && (before.w - after.w).abs() < 0.5
+                && (before.h - after.h).abs() < 0.5,
+            "retargeting a closing unfold must not jump when reopened: {before:?} vs {after:?}"
+        );
     }
 }

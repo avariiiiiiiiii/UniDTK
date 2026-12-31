@@ -24,7 +24,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [core/kernel/main.rs](../../core/kernel/main.rs) | Starts the module through the registry and sets the emitter that publishes events to the broker. |
 | [core/kernel/events.rs](../../core/kernel/events.rs) | The event broker that serves the UI WebSocket door and keeps the newest `system-volume` value. |
 | [core/kernel/ipc.rs](../../core/kernel/ipc.rs) | Routes the socket and UI WebSocket commands to the module. |
-| [core/desktop/ws_client.rs](../../core/desktop/ws_client.rs) | Delivers `system-volume` events and volume/mute commands between the native desk and the kernel UI door. |
+| [core/desktop/platform/windows/ws_client.rs](../../core/desktop/platform/windows/ws_client.rs) | Delivers `system-volume` events and volume/mute commands between the native desk and the kernel UI door. |
 
 The module is a vertical slice, so its backend and its page share one folder ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)). Its crate depends on `unidtk-api` and not on the kernel ([modules.contract-only](../reference/modules.md#r-modules.contract-only)). It never calls another module; it talks only through the contract's events ([modules.no-module-to-module](../reference/modules.md#r-modules.no-module-to-module)).
 
@@ -128,7 +128,7 @@ listen("system-volume", (event) => {
 }).catch(() => {});
 ```
 
-Events arrive over the authenticated kernel WebSocket door ([core/desktop/ws_client.rs](../../core/desktop/ws_client.rs)); the native Rune widget subscribes to `system-volume` and fetches the initial level via `get_system_volume`. (The retired WebView2 `core/ui/unidtk-bridge.js` facade was removed in session 162.)
+Events arrive over the authenticated kernel WebSocket door ([core/desktop/platform/windows/ws_client.rs](../../core/desktop/platform/windows/ws_client.rs)); the native Rune widget subscribes to `system-volume` and fetches the initial level via `get_system_volume`. (The retired WebView2 `core/ui/unidtk-bridge.js` facade was removed in session 162.)
 
 When a strip is first drawn and no reading has arrived, `renderGlyphBar` calls `refreshSystemVolume()`, which runs `invoke("get_system_volume")`. That read uses the Tauri door, because `get_system_volume` is not in the bridge's `WS_COMMANDS` list.
 

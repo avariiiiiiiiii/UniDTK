@@ -19,7 +19,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [modules/micrographics/rust/micrographics.rs](../../modules/micrographics/rust/micrographics.rs) | The module: fetching, caching, the refresh thread, and the door handler. |
 | [modules/micrographics/native/lib.rs](../../modules/micrographics/native/lib.rs) | The native Rune desk half: token building, cell layout, pill backdrops, and event subscriptions. |
 | [modules/micrographics/metadata.json](../../modules/micrographics/metadata.json) | Module declaration: `backend: true`, `singleton: true`, the tints, and the `mgLayout` look option. |
-| [core/kernel/weather_location.rs](../../core/kernel/weather_location.rs) | The kernel side of the permission request: native Win32 foreground consent host window and WinRT `Geolocator::RequestAccessAsync`. |
+| [core/kernel/platform/windows/weather_location.rs](../../core/kernel/platform/windows/weather_location.rs) | The kernel side of the permission request: native Win32 foreground consent host window and WinRT `Geolocator::RequestAccessAsync`. |
 | [core/kernel/command_inventory.rs](../../core/kernel/command_inventory.rs) | Declares the kernel's `weather_location_request` as write; `weather_current` is in the module's own table. |
 
 The crate `unidtk-mod-micrographics` depends on `unidtk-api` and not on the kernel, as [modules.contract-only](../reference/modules.md#r-modules.contract-only) requires.
@@ -74,7 +74,7 @@ The panel gets its data in two ways, both in `widget.js`. It listens for the `we
 
 Permission is never requested by the worker. The only way to start the request is the "Определить место" button, which appears in edit mode when the location status is neither `available` nor `retrying`. The button calls `weather_location_request`, a write command, and shows "Определяю…" until the call returns.
 
-The kernel side is in [core/kernel/weather_location.rs](../../core/kernel/weather_location.rs):
+The kernel side is in [core/kernel/platform/windows/weather_location.rs](../../core/kernel/platform/windows/weather_location.rs):
 
 1. An atomic flag `IN_FLIGHT` rejects a second request. The state becomes `requesting`, which bumps the access revision and makes older results stale.
 2. A worker thread starts. If the application is not the foreground process, it shows a small window (label `weather-location-permission`, 440 × 250, page `location-permission.html`) and waits for it to take focus. A second thread completes the request as `unavailable` after 15 seconds if no consent dialog has started.
@@ -159,7 +159,7 @@ The refresh thread keeps three independent `RefreshSchedule` values, so one unav
 
 Each failure stretches the next attempt: 5 s after the first failure, then 10, 20, 40, 80, 160 s, capped at 5 minutes (`BACKOFF_MAX`). A success resets the count. A failed place lookup uses the same table.
 
-The thread does not poll. `wait_delay` parks it until the earliest due time or an unpark. Four events wake it: `network-changed` (emitted in [core/kernel/network.rs](../../core/kernel/network.rs)), `system-resumed` (emitted in [core/kernel/shutdown.rs](../../core/kernel/shutdown.rs)), a change of the VPN's `(connected, selected_tag)` pair, and a change of the permission decision. A network or permission change wakes all three clocks and clears the held position, so nothing from the old route is reused.
+The thread does not poll. `wait_delay` parks it until the earliest due time or an unpark. Four events wake it: `network-changed` (emitted in [core/kernel/platform/windows/network.rs](../../core/kernel/platform/windows/network.rs)), `system-resumed` (emitted in [core/kernel/platform/windows/shutdown.rs](../../core/kernel/platform/windows/shutdown.rs)), a change of the VPN's `(connected, selected_tag)` pair, and a change of the permission decision. A network or permission change wakes all three clocks and clears the held position, so nothing from the old route is reused.
 
 ---
 

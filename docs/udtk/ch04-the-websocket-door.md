@@ -2,13 +2,13 @@
 
 ## 4.1 Why a second door
 
-The socket of Chapter 2 is read-only by policy. The page, however, must change state: play music, connect the VPN, move a folder. The page therefore gets its own door. It is a WebSocket server on the kernel, in [core/kernel/ws.rs](../../core/kernel/ws.rs). It uses the same dispatcher as the socket, but it is protected by a secret that only the page knows. Because it is protected, it serves the UI door.
+The socket of Chapter 2 is read-only by policy. The page, however, must change state: play music, connect the VPN, move a folder. The page therefore gets its own door. It is a WebSocket server on the kernel, in [core/kernel/platform/windows/ws.rs](../../core/kernel/platform/windows/ws.rs). It uses the same dispatcher as the socket, but it is protected by a secret that only the page knows. Because it is protected, it serves the UI door.
 
 ## 4.2 The token, and where it is handed out
 
 The token is made once per launch by `ws::new_token()`. It is 32 hexadecimal characters, built from two values of the standard library's OS-seeded hasher (`RandomState`) plus the process id and the time. No new dependency is needed. The token only has to be unpredictable to other local processes, and it changes on every launch.
 
-The token reaches the native desktop host over its private supervised stdin handshake ([core/kernel/host_supervisor.rs](../../core/kernel/host_supervisor.rs)), carrying `{"wsPort": ..., "wsToken": ...}` directly to `unidtk-desktop.exe` (`core/desktop/ws_client.rs`). Previously, while the WebView2 page existed, `core/ui/unidtk-bridge.js` fetched the same token via Tauri's `session_info`. The token is never written to a file, to a URL, or to the command line.
+The token reaches the native desktop host over its private supervised stdin handshake ([core/kernel/platform/windows/host_supervisor.rs](../../core/kernel/platform/windows/host_supervisor.rs)), carrying `{"wsPort": ..., "wsToken": ...}` directly to `unidtk-desktop.exe` (`core/desktop/platform/windows/ws_client.rs`). Previously, while the WebView2 page existed, `core/ui/unidtk-bridge.js` fetched the same token via Tauri's `session_info`. The token is never written to a file, to a URL, or to the command line.
 
 The socket's `ping` reply publishes the **port** of the door as `wsPort`, but never the token. The comment in `handle_ping` explains why: that reply travels over the unauthenticated socket.
 
@@ -62,7 +62,7 @@ The rules for subscribing:
 
 ## 4.6 The client side: the facade and the transport flag
 
-The native host connects exclusively over this WebSocket door ([core/desktop/ws_client.rs](../../core/desktop/ws_client.rs)). Historically, during the WebView2 migration, the retired `core/ui/unidtk-bridge.js` facade switched transports with a session flag (`tauri`, `shadow`, `ws`):
+The native host connects exclusively over this WebSocket door ([core/desktop/platform/windows/ws_client.rs](../../core/desktop/platform/windows/ws_client.rs)). Historically, during the WebView2 migration, the retired `core/ui/unidtk-bridge.js` facade switched transports with a session flag (`tauri`, `shadow`, `ws`):
 
 The facade chooses the transport **once**, when the module loads:
 

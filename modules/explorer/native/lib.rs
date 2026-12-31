@@ -129,8 +129,12 @@ impl Explorer {
     /// (`r[motion.reversal]`), which is what keeps A -> B -> C smooth.
     fn pane_transition(&mut self, trigger: &str, act: &mut Act<'_>) {
         let Some(target) = self.last_pane.get() else { return };
-        let origin = tabs::pane_origin(self.tracks.local(trigger));
-        act.open_unfold(tabs::PANE_KEY, target, origin, tabs::TAB_RADIUS, 0.0);
+        let raw_origin = tabs::pane_origin(self.tracks.local(trigger));
+        // Project off-pane triggers (tab pills, `+`, sidebar places) onto the nearest pane edge
+        // while keeping in-pane folder tiles, rows, and drive cards at their exact drawn rect
+        // (`r[motion.clip-morph]`).
+        let origin = unidtk_shell::surface::project_origin(raw_origin, target);
+        act.open_unfold(tabs::PANE_KEY, target, origin, tabs::TAB_RADIUS.max(10.0), 0.0);
     }
 
     /// Navigates with the pane unfolding from the pressed trigger's own drawn rect — a

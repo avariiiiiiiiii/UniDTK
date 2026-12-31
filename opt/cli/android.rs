@@ -366,21 +366,34 @@ pub fn build_android(root: &Path, jobs: Option<usize>, use_forge: bool) -> Resul
         "zipalign",
     )?;
     let packaging = verify_apk_packaging(&aligned)?;
-    // 8. sign with the debug keystore (generated once, then reused)
-    let keystore = root.join("target/android/debug.keystore");
-    ensure_keystore(&keystore)?;
+    // 8. sign with the configured release keystore (CI) or local debug keystore
+    let custom_ks = std::env::var_os("UNIDTK_ANDROID_KEYSTORE").filter(|v| !v.is_empty());
+    let (keystore, ks_pass, key_pass, key_alias) = match custom_ks {
+        Some(path) => (
+            PathBuf::from(path),
+            std::env::var("UNIDTK_ANDROID_KEYSTORE_PASS").unwrap_or_else(|_| "android".into()),
+            std::env::var("UNIDTK_ANDROID_KEY_PASS").unwrap_or_else(|_| "android".into()),
+            std::env::var("UNIDTK_ANDROID_KEY_ALIAS").ok().filter(|v| !v.is_empty()),
+        ),
+        None => {
+            let ks = root.join("target/android/debug.keystore");
+            ensure_keystore(&ks)?;
+            (ks, "android".into(), "android".into(), None)
+        }
+    };
     let release_apk = root.join("target/android/release/unidtk-android.apk");
     let release_dir = release_apk.parent().unwrap_or(Path::new(".")).to_path_buf();
     std::fs::create_dir_all(&release_dir).map_err(|e| format!("{}: {e}", release_dir.display()))?;
-    run(
-        Command::new(&tools.apksigner)
-            .args(["sign", "--ks"])
-            .arg(&keystore)
-            .args(["--ks-pass", "pass:android", "--key-pass", "pass:android", "--out"])
-            .arg(&release_apk)
-            .arg(&aligned),
-        "apksigner sign",
-    )?;
+    let mut sign_cmd = Command::new(&tools.apksigner);
+    sign_cmd
+        .args(["sign", "--ks"])
+        .arg(&keystore)
+        .args(["--ks-pass", &format!("pass:{ks_pass}"), "--key-pass", &format!("pass:{key_pass}")]);
+    if let Some(alias) = key_alias {
+        sign_cmd.args(["--ks-key-alias", &alias]);
+    }
+    sign_cmd.arg("--out").arg(&release_apk).arg(&aligned);
+    run(&mut sign_cmd, "apksigner sign")?;
     // 9. report the result
     let size_mb = std::fs::metadata(&release_apk).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
     let sha256 = crate::sha256_of(&release_apk).unwrap_or_default();

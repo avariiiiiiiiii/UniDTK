@@ -5,13 +5,14 @@
 ```bash
 udtk build                   # builds both Windows and Android (LLVM)
 udtk build -windows          # Windows release + silent NSIS install
+udtk build -windows -pack    # Windows release + NSIS package only (CI, skips install/restart)
 udtk build -android          # Android arm64 release APK (zero Gradle)
 udtk build -windows -forge   # Windows release via Zero-LLVM Forge backend
 udtk build -android -forge   # Android arm64 release APK via Zero-LLVM Forge
 udtk build -windows -j 1     # one compiler thread, for a machine low on memory
 ```
 
-The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. Pass `-forge` (or `--forge`) to swap `cargo` for the Zero-LLVM `forge` driver (discovered dynamically from `%FORGE_HOME%\bin`, `opt/forge`, `%USERPROFILE%\.forge\bin`, or `PATH`, setting `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows and `FORGE_TURBO=true` on both platforms). `.cargo/config.toml` sets `[build] jobs = 2`, `target-dir = "target/windows"`, and `RUST_MIN_STACK` for the compiler. The lessons behind those numbers are in 14.3.
+The `-j N` (or `--jobs=N`) argument sets `CARGO_BUILD_JOBS` for the build. Pass `-pack` (or `--pack`) to build the Windows release binaries and package the NSIS installer without stopping the local app, running the installer, or waiting for live IPC (used by `.github/workflows/release.yml`). Pass `-forge` (or `--forge`) to swap `cargo` for the Zero-LLVM `forge` driver (discovered dynamically from `%FORGE_HOME%\bin`, `opt/forge`, `%USERPROFILE%\.forge\bin`, or `PATH`, setting `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows and `FORGE_TURBO=true` on both platforms). `.cargo/config.toml` sets `[build] jobs = 2`, `target-dir = "target/windows"`, and `RUST_MIN_STACK` for the compiler. The lessons behind those numbers are in 14.3.
 
 ## 14.1 Preconditions
 
@@ -27,7 +28,7 @@ The Android build never stops the running Windows desktop app and does not use G
 2. Strips debug symbols from `libunidtk_android.so` via `llvm-strip --strip-debug` and stages it alongside `opt/singbox/android-arm64/libunidtk_vpn_core.so` into `target/android/staging/lib/arm64-v8a/`.
 3. Compiles all `.kt` files under `core/rune/rune/android/src/main/java/dev/rune` and `toolchain/android/kotlin` with `kotlinc -jvm-target 17` and converts them with `d8 --min-api 29`.
 4. Compiles and links `toolchain/android/res` and `toolchain/android/AndroidManifest.xml` with `aapt2` (`--min-sdk-version 29 --target-sdk-version 36`).
-5. Packs `classes*.dex` and `lib/` with `jar uf0M` (uncompressed `STORE` entries, no extra manifest) from `staging`, aligns to 16 KiB via `zipalign -f -P 16 4`, and signs into `target/android/release/unidtk-android.apk` with `apksigner` using the cached debug keystore (`target/android/debug.keystore`).
+5. Packs `classes*.dex` and `lib/` with `jar ufM`, aligns to 16 KiB via `zipalign -f -P 16 4`, and signs into `target/android/release/unidtk-android.apk` with `apksigner` using `UNIDTK_ANDROID_KEYSTORE` / `UNIDTK_ANDROID_KEYSTORE_PASS` / `UNIDTK_ANDROID_KEY_PASS` / `UNIDTK_ANDROID_KEY_ALIAS` when set, or the cached debug keystore (`target/android/debug.keystore`) locally.
 6. Deploy and inspect via `udtk run -android`, `udtk shot -android`, and `udtk logs -android`.
 
 ## 14.2 The steps

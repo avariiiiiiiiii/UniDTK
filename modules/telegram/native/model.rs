@@ -352,6 +352,79 @@ pub struct Model {
 }
 
 impl Model {
+    /// Lightweight snapshot of only the active main-pane state for rendering the inert underlay
+    /// during an `open_unfold` transition (`r[motion.clip-morph]`), avoiding cloning the full
+    /// sidebar/folder/archive chat lists, drafts, accounts, and member tables on every click.
+    pub fn snapshot_main_pane(&self) -> Model {
+        let open_chat_record = self
+            .open_chat
+            .as_deref()
+            .and_then(|cid| self.find_chat(cid))
+            .cloned()
+            .into_iter()
+            .collect();
+        let messages = if !self.show_settings && !self.show_topics && self.open_chat.is_some() {
+            self.messages.clone()
+        } else {
+            Vec::new()
+        };
+        let topics = if !self.show_settings && self.show_topics {
+            self.topics.clone()
+        } else {
+            Vec::new()
+        };
+        Model {
+            connection: self.connection.clone(),
+            account: self.account.clone(),
+            active_account_id: self.active_account_id.clone(),
+            my_user_id: self.my_user_id.clone(),
+            authorized: self.authorized,
+            chats: open_chat_record,
+            open_chat: self.open_chat.clone(),
+            open_title: self.open_title.clone(),
+            open_thread_id: self.open_thread_id,
+            open_thread_title: self.open_thread_title.clone(),
+            topics,
+            topic_return: self.topic_return.clone(),
+            show_topics: self.show_topics,
+            loading_topics: self.loading_topics,
+            next_cursor: self.next_cursor.clone(),
+            linked_only: self.linked_only,
+            topic_query: self.topic_query.clone(),
+            topics_error: self.topics_error.clone(),
+            first_unread: self.first_unread.clone(),
+            messages,
+            detached_history: self.detached_history,
+            loading_messages: self.loading_messages,
+            initial_history_failed: self.initial_history_failed,
+            can_post: self.can_post,
+            can_edit_existing: self.can_edit_existing,
+            loading_older: self.loading_older,
+            has_more_older: self.has_more_older,
+            error: self.error.clone(),
+            show_settings: self.show_settings,
+            show_in_chat_search: self.show_in_chat_search,
+            search_cursor: self.search_cursor,
+            searching_messages: self.searching_messages,
+            highlighted_msg: self.highlighted_msg.clone(),
+            pins: self.pins.clone(),
+            pin_index: self.pin_index,
+            pinned: self.pinned.clone(),
+            reply_to: self.reply_to.clone(),
+            reply_quote: self.reply_quote.clone(),
+            editing: self.editing.clone(),
+            pending_attachment: self.pending_attachment.clone(),
+            revealed_spoilers: self.revealed_spoilers.clone(),
+            downloading_ids: self.downloading_ids.clone(),
+            proxy_kind: self.proxy_kind,
+            api_hash_configured: self.api_hash_configured,
+            storage: self.storage,
+            optimizing_storage: self.optimizing_storage,
+            revision: self.revision,
+            ..Model::default()
+        }
+    }
+
     pub fn is_lazy_booting(&self) -> bool {
         matches!(self.connection.as_str(), "sleeping" | "starting")
             || matches!(self.auth_state.as_str(), "sleeping" | "starting")

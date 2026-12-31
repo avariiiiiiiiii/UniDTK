@@ -1,0 +1,429 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 0.1.2)"
+        required: true
+        type: string
+      notes:
+        description: "Optional release notes summary (also embedded in ota-manifest.json)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 134217728
+
+jobs:
+  prepare:
+    name: Prepare version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      ref: ${{ steps.meta.outputs.ref }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Bump versions & tag (workflow_dispatch) or verify tag (push)
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version must be SemVer MAJOR.MINOR.PATCH (got '$VERSION')"
+              exit 1
+            fi
+            TAG="v${VERSION}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::Tag ${TAG} already exists"
+              exit 1
+            fi
+
+            python3 - "$VERSION" <<'PY'
+          import pathlib, re, sys
+
+          ver = sys.argv[1]
+
+          def bump_cargo(path: str):
+              p = pathlib.Path(path)
+              text = p.read_text(encoding="utf-8")
+              updated, n = re.subn(
+                  r'(?m)^(version\s*=\s*")[^"]+(")',
+                  rf'\g<1>{ver}\g<2>',
+                  text,
+                  count=1,
+              )
+              assert n == 1, f"failed to bump version in {path}"
+              p.write_text(updated, encoding="utf-8")
+
+          for manifest in [
+              "toolchain/Cargo.toml",
+              "core/kernel/Cargo.toml",
+              "core/desktop/Cargo.toml",
+          ]:
+              bump_cargo(manifest)
+
+          # Sync Cargo.lock package versions for the three core manifests.
+          lock_p = pathlib.Path("Cargo.lock")
+          lock = lock_p.read_text(encoding="utf-8")
+          for pkg in ["unidtk", "unidtk-kernel", "unidtk-shell"]:
+              lock = re.sub(
+                  rf'(\[\[package\]\]\nname = "{re.escape(pkg)}"\nversion = ")[^"]+(")',
+                  rf'\g<1>{ver}\g<2>',
+                  lock,
+              )
+          lock_p.write_text(lock, encoding="utf-8")
+
+          # NSIS installer fallback define.
+          nsi_p = pathlib.Path("toolchain/windows/installer.nsi")
+          nsi = nsi_p.read_text(encoding="utf-8")
+          nsi, n = re.subn(
+              r'(?m)^(!define PRODUCT_VERSION ")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              nsi,
+              count=1,
+          )
+          assert n == 1, "failed to bump PRODUCT_VERSION in installer.nsi"
+          nsi_p.write_text(nsi, encoding="utf-8")
+
+          # AndroidManifest.xml: versionName + monotonic versionCode + 1.
+          am_p = pathlib.Path("toolchain/android/AndroidManifest.xml")
+          am = am_p.read_text(encoding="utf-8")
+          m_code = re.search(r'android:versionCode="(\d+)"', am)
+          assert m_code, "android:versionCode missing in AndroidManifest.xml"
+          next_code = int(m_code.group(1)) + 1
+          am = re.sub(
+              r'android:versionCode="\d+"',
+              f'android:versionCode="{next_code}"',
+              am,
+              count=1,
+          )
+          am, n = re.subn(
+              r'android:versionName="[^"]+"',
+              f'android:versionName="{ver}"',
+              am,
+              count=1,
+          )
+          assert n == 1, "android:versionName missing in AndroidManifest.xml"
+          am_p.write_text(am, encoding="utf-8")
+          print(f"Bumped all manifests to {ver} (Android versionCode={next_code})")
+          PY
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add toolchain/Cargo.toml core/kernel/Cargo.toml core/desktop/Cargo.toml Cargo.lock toolchain/windows/installer.nsi toolchain/android/AndroidManifest.xml
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): v${VERSION}"
+              git push origin HEAD:main
+            fi
+            git tag -a "${TAG}" -m "UniDTK ${TAG}"
+            git push origin "${TAG}"
+            REF="$(git rev-parse HEAD)"
+            NOTES="${INPUT_NOTES}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            REF="${GITHUB_SHA}"
+            NOTES=""
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<EOF_NOTES"
+            printf '%s\n' "$NOTES"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Test & doc check
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/windows"
+          key: win-verify
+
+      - name: Build CLI & verify documentation
+        shell: pwsh
+        run: |
+          cargo build --release -p unidtk --bin udtk -j 2
+          .\target\windows\release\udtk.exe doc --check
+
+      - name: Run workspace release test suite (-j 1 for LTO RAM budget)
+        shell: pwsh
+        run: cargo test --release --workspace -j 1
+
+  windows:
+    name: Build Windows installer
+    needs: [prepare, verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/windows"
+          key: win-build
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (Test-Path $nsisDir) {
+            Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+          }
+
+      - name: Cache Windows VPN core (sing-box + wintun)
+        id: singbox-win
+        uses: actions/cache@v4
+        with:
+          path: |
+            opt/singbox/sing-box.exe
+            opt/singbox/wintun.dll
+          key: singbox-win-${{ hashFiles('opt/singbox/build-core.ps1', 'opt/singbox/unidtk_vpn_core_main.go') }}
+
+      - name: Set up Go (on VPN core cache miss)
+        if: steps.singbox-win.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Build Windows VPN core (sing-box + wintun)
+        if: steps.singbox-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: pwsh -File opt/singbox/build-core.ps1 -Target windows-x64
+
+      - name: Build & package Windows NSIS installer via udtk
+        shell: pwsh
+        run: |
+          cargo build --release -p unidtk --bin udtk -j 2
+          .\target\windows\release\udtk.exe build -windows -pack -j 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: target/windows/release/bundle/nsis/UniDTK_${{ needs.prepare.outputs.version }}_x64-setup.exe
+          if-no-files-found: error
+
+  android:
+    name: Build Android APK
+    needs: [prepare, verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/android"
+          key: android-build
+
+      - name: Ensure Android SDK (platform 36, build-tools 36, NDK 27)
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
+          $sdkmgr = Get-ChildItem "$sdk\cmdline-tools" -Filter "sdkmanager.bat" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (!$sdkmgr) { throw "sdkmanager.bat not found under $sdk" }
+          "y`ny`ny`ny`ny`ny`n" | & $sdkmgr --sdk_root="$sdk" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" | Out-Host
+          "ANDROID_HOME=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Cache & install Kotlin compiler (kotlinc)
+        id: kotlin-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\kotlinc
+          key: kotlinc-2.1.20-win
+
+      - name: Download kotlinc on cache miss
+        if: steps.kotlin-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\kotlin-compiler.zip"
+          Invoke-WebRequest -Uri "https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP" -Force
+          Remove-Item $zip -Force
+
+      - name: Export KOTLIN_HOME
+        shell: pwsh
+        run: |
+          "KOTLIN_HOME=$env:RUNNER_TEMP\kotlinc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$env:RUNNER_TEMP\kotlinc\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Cache Android VPN core (libunidtk_vpn_core.so)
+        id: singbox-android
+        uses: actions/cache@v4
+        with:
+          path: opt/singbox/android-arm64/libunidtk_vpn_core.so
+          key: singbox-android-${{ hashFiles('opt/singbox/build-core.ps1', 'opt/singbox/unidtk_vpn_core_android.go') }}
+
+      - name: Set up Go (on Android VPN core cache miss)
+        if: steps.singbox-android.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Build Android VPN core (libunidtk_vpn_core.so)
+        if: steps.singbox-android.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: pwsh -File opt/singbox/build-core.ps1 -Target android-arm64
+
+      - name: Restore Android signing keystore
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if ($env:ANDROID_KEYSTORE_B64) {
+            $ksPath = "$env:RUNNER_TEMP\android-release.keystore"
+            [IO.File]::WriteAllBytes($ksPath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_B64))
+            "UNIDTK_ANDROID_KEYSTORE=$ksPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Write-Warning "ANDROID_KEYSTORE_B64 secret not set; falling back to ephemeral debug.keystore"
+          }
+
+      - name: Build & sign Android APK via udtk
+        shell: pwsh
+        env:
+          UNIDTK_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          UNIDTK_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          UNIDTK_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          cargo build --release -p unidtk --bin udtk -j 2
+          .\target\windows\release\udtk.exe build -android -j 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: target/android/release/unidtk-android.apk
+          if-no-files-found: error
+
+  publish:
+    name: Sign OTA & publish GitHub Release
+    needs: [prepare, windows, android]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/windows"
+          key: win-verify
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-assets
+
+      - name: Sign ota-manifest.json & publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:OTA_SIGNING_KEY)) {
+            throw "OTA_SIGNING_KEY secret is required to sign ota-manifest.json"
+          }
+          cargo build --release -p unidtk --bin udtk -j 2
+
+          $setupVersioned = "release-assets\UniDTK_${env:REL_VERSION}_x64-setup.exe"
+          $setupStable    = "release-assets\UniDTK_x64-setup.exe"
+          $apk            = "release-assets\unidtk-android.apk"
+          $manifest       = "release-assets\ota-manifest.json"
+          $keyPath        = "$env:RUNNER_TEMP\ota-signing.key"
+
+          Copy-Item $setupVersioned $setupStable -Force
+          [IO.File]::WriteAllText($keyPath, $env:OTA_SIGNING_KEY.Trim(), (New-Object System.Text.UTF8Encoding($false)))
+          try {
+            $signArgs = @("ota", "sign", $setupVersioned, "--version", $env:REL_VERSION, "--key", $keyPath, "--out", $manifest)
+            if (![string]::IsNullOrWhiteSpace($env:REL_NOTES)) {
+              $signArgs += @("--notes", $env:REL_NOTES)
+            }
+            & .\target\windows\release\udtk.exe @signArgs
+            if ($LASTEXITCODE -ne 0) { throw "udtk ota sign failed" }
+            & .\target\windows\release\udtk.exe ota verify $manifest
+            if ($LASTEXITCODE -ne 0) { throw "udtk ota verify failed" }
+          } finally {
+            if (Test-Path $keyPath) { Remove-Item $keyPath -Force }
+          }
+
+          $releaseArgs = @(
+            "release", "create", $env:REL_TAG,
+            $setupVersioned, $setupStable, $manifest, $apk,
+            "--title", "UniDTK ${env:REL_TAG}",
+            "--latest"
+          )
+          if (![string]::IsNullOrWhiteSpace($env:REL_NOTES)) {
+            $releaseArgs += @("--notes", $env:REL_NOTES)
+          } else {
+            $releaseArgs += "--generate-notes"
+          }
+          gh @releaseArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
