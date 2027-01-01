@@ -69,7 +69,7 @@ bytemuck = { version = "1.25", features = ["min_const_generics"] }
 libc = "0.2"
 procwatch = { path = "core/rune/procwatch" }
 raw-window-handle = "0.6"
-rune = { path = "core/rune/rune", default-features = false, features = ["unidtk-desktop"] }
+rune = { path = "core/rune/rune", default-features = false, features = ["unidtk-ui"] }
 rune-a11y = { path = "core/rune/rune-a11y" }
 rune-alloc = { path = "core/rune/rune-alloc" }
 rune-codecs = { path = "core/rune/rune-codecs" }

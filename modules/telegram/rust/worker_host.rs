@@ -642,8 +642,20 @@ impl WorkerHost {
         cmd: &str,
         args: &Value,
     ) -> Result<Value, String> {
+        self.call_rpc_with_timeout(cmd, args, DEFAULT_RPC_TIMEOUT)
+    }
+
+    /// Same as [`Self::call_rpc`] with a caller-chosen reply timeout — for
+    /// commands whose server-side walk can legitimately outlast the default
+    /// (e.g. the multi-page pinned-message fetch).
+    pub(crate) fn call_rpc_with_timeout(
+        self: &Arc<Self>,
+        cmd: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let worker = self.ensure_running_and_acquire_rpc()?;
-        let res = self.send_rpc(&worker, cmd, args, DEFAULT_RPC_TIMEOUT);
+        let res = self.send_rpc(&worker, cmd, args, timeout);
         self.release_rpc(true);
         res
     }

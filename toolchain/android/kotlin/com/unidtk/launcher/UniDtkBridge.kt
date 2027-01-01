@@ -406,6 +406,102 @@ object UniDtkBridge {
         }
     }
 
+    // ---------------------------------------------------------------- OTA updates
+
+    /** Version code of this launcher package, or 0 when it cannot be read. */
+    @JvmStatic
+    fun getAppVersionCode(): Long {
+        val context = appContext ?: return 0L
+        return try {
+            @Suppress("DEPRECATION")
+            val info = context.packageManager.getPackageInfo(SELF_PACKAGE, 0)
+            if (Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    /**
+     * Whether the user granted "Install unknown apps" for this package. Below API 26 there is
+     * no such gate, so the answer is `true`; a missing context answers `false` defensively.
+     */
+    @JvmStatic
+    fun canRequestPackageInstalls(): Boolean {
+        val context = appContext ?: return false
+        return try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Installs a staged OTA APK through the system package installer.
+     *
+     * Returns `"ok"`, `"permission_required"` (the "Install unknown apps" settings page was
+     * opened - the user must grant it and press Install again), or `"error:..."`.
+     * The path must canonicalize to a regular `.apk` under this app's `filesDir` or `cacheDir`;
+     * an arbitrary external path is refused as a security boundary.
+     */
+    @JvmStatic
+    fun installApk(path: String): String {
+        val context = appContext ?: return "error:android context unavailable"
+        return try {
+            val file = File(path).canonicalFile
+            if (!file.isFile) return "error:apk not found"
+            if (!file.name.endsWith(".apk", ignoreCase = true)) return "error:not an apk file"
+            if (!isUnderAppRoot(file, context)) return "error:apk outside app storage"
+            if (!canRequestPackageInstalls()) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$SELF_PACKAGE"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startIntent(intent)
+                return "permission_required"
+            }
+            val uri = UniDtkFileProvider.uriFor(file.path)
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK,
+                )
+            val activity = hostActivity?.get()
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                context.startActivity(intent)
+            }
+            "ok"
+        } catch (error: Throwable) {
+            "error:${describe(error)}"
+        }
+    }
+
+    /** The canonical path lives under this app's `filesDir` or `cacheDir`. */
+    private fun isUnderAppRoot(file: File, context: Context): Boolean {
+        val target = file.path
+        for (dir in arrayOf(context.filesDir, context.cacheDir)) {
+            val root = try {
+                dir?.canonicalPath.orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (root.isEmpty()) continue
+            if (target == root) return true
+            if (target.startsWith("$root/")) return true
+        }
+        return false
+    }
+
     // ---------------------------------------------------------------- volume
 
     /** The reading a dead or unfinished bridge answers: an empty, unmuted bar. */

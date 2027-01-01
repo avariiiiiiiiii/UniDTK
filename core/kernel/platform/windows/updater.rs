@@ -818,6 +818,7 @@ mod tests {
                 size: payload.len() as u64,
                 sha256: sha.clone(),
             },
+            android: None,
             signature: String::new(),
         };
         verify_staged_file(&file, &manifest).expect("valid staged file passes");

@@ -24,6 +24,7 @@ This is a working list, not a rule book: things that may be built, and known deb
 
 ## Tech debt
 
+- **Liquid Glass v2 optical polish (Apple iOS 26 / macOS Tahoe parity):** see [plan-liquid-glass-v2.md](plan-liquid-glass-v2.md) — upgrade `liquid_glass.hlsl` to true Snell convex squircle bezel refraction, crystal-clear light glass with bright lower caustics, pure achromatic razor 1px specular rim without synthetic pink/cyan tint or redundant flat border, cursor-reactive specular lighting (0% idle cost), and glass parity for Telegram `Q` search & light MP3 title pill.
 - Every open issue classified against `rune-transition`: [open issues against the Rune host](rune-migration-audit.md). Its carried-over native items are the next queue: `hover_motion_within` on the desk root, text fields that need `.grow(1.0)`/`.shrink()`, theme sliders that preview only on release, and the `#394`–`#406` group (a new toast still discards an undo, hard-coded shortcut table, three disagreeing default sizes, duplicate accessible names, tint dots).
 - Dead Telegram code: `activeTopicThreadId`, the `data-topic-id` branch, `hasBackend`.
 - Repo hygiene: `Cargo.lock`, `Server - SSH.cmd` (uncommitted), `.obsidian/` (decide: commit or gitignore).

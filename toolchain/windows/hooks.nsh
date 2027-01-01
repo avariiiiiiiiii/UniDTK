@@ -59,6 +59,9 @@
   Delete "$INSTDIR\libmpv-2.dll"
   Delete "$INSTDIR\onnxruntime.dll"
   Delete "$INSTDIR\ciadpi.exe"
+  ; The desk host was `unidtk-desktop.exe` before the `unidtk-ui` rename: an upgraded install
+  ; must not keep the stale host beside the new one, or a run that names it starts the old build.
+  Delete "$INSTDIR\unidtk-desktop.exe"
   RMDir /r "$INSTDIR\models"
   RMDir /r "$INSTDIR\modules"
   RMDir /r "$INSTDIR\fonts"

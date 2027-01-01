@@ -12,7 +12,7 @@ RequestExecutionLevel admin
   !define REPO_ROOT "..\.."
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.1"
+  !define PRODUCT_VERSION "0.1.2"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "${REPO_ROOT}\target\windows\release\bundle\nsis\UniDTK_${PRODUCT_VERSION}_x64-setup.exe"
@@ -60,7 +60,7 @@ Section "Install"
 
   ; Core native binaries and runtime DLLs.
   File "${REPO_ROOT}\target\windows\release\unidtk.exe"
-  File "${REPO_ROOT}\target\windows\release\unidtk-desktop.exe"
+  File "${REPO_ROOT}\target\windows\release\unidtk-ui.exe"
   File "${REPO_ROOT}\target\windows\release\unidtk-tg-worker.exe"
   File "${REPO_ROOT}\target\windows\release\udtk.exe"
   File "${REPO_ROOT}\target\windows\release\vpn-helper.exe"
@@ -163,7 +163,7 @@ Section "Uninstall"
 
   Delete "$SMPROGRAMS\UniDTK.lnk"
   Delete "$INSTDIR\unidtk.exe"
-  Delete "$INSTDIR\unidtk-desktop.exe"
+  Delete "$INSTDIR\unidtk-ui.exe"
   Delete "$INSTDIR\unidtk-tg-worker.exe"
   Delete "$INSTDIR\udtk.exe"
   Delete "$INSTDIR\vpn-helper.exe"

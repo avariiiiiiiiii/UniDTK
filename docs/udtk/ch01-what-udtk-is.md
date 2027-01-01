@@ -20,8 +20,8 @@ name = "vpn-helper"
 path = "../modules/vpn/helper/main.rs"
 
 [[bin]]
-name = "unidtk-desktop"
-path = "../core/desktop/main.rs"
+name = "unidtk-ui"
+path = "../core/ui/main.rs"
 ```
 
 | Binary | Source | Role |
@@ -29,13 +29,13 @@ path = "../core/desktop/main.rs"
 | `unidtk.exe` | [core/kernel/main.rs](../../core/kernel/main.rs) | The application: kernel, WebView, IPC server, modules |
 | `udtk.exe` | [opt/cli/main.rs](../../opt/cli/main.rs) | This CLI |
 | `vpn-helper.exe` | [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | A GUI-subsystem helper for the VPN, run as a scheduled task |
-| `unidtk-desktop.exe` | [core/desktop/main.rs](../../core/desktop/main.rs) | The native Rune desktop host; supervised by `unidtk.exe` when `desk.host` is `native`, or launched standalone via `udtk host run` |
+| `unidtk-ui.exe` | [core/ui/main.rs](../../core/ui/main.rs) | The native Rune desktop host; supervised by `unidtk.exe` when `desk.host` is `native`, or launched standalone via `udtk host run` |
 
 Nothing else is needed at run time. There are no script wrappers, no Node.js, and no external runtime.
 
 ## 1.2 Where the binaries live
 
-`udtk` finds the application by looking **next to itself**. The function `install_dir()` in [core/api/src/paths.rs](../../core/api/src/paths.rs) returns the directory of the running executable. In a shipped install that is `C:\Program Files\UniDTK`, where `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, and `unidtk-vpn-core.exe` sit together. In a development run it is `target\release` of the checkout.
+`udtk` finds the application by looking **next to itself**. The function `install_dir()` in [core/api/src/paths.rs](../../core/api/src/paths.rs) returns the directory of the running executable. In a shipped install that is `C:\Program Files\UniDTK`, where `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-ui.exe`, and `unidtk-vpn-core.exe` sit together. In a development run it is `target\release` of the checkout.
 
 Two commands use a different, fixed location on purpose. `udtk path` and `udtk tasks register` always point at `C:\Program Files\UniDTK`, even when the CLI runs from a checkout, so that a development build never registers itself in the PATH or in Task Scheduler. Section 12 explains this.
 

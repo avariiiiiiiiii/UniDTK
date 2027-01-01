@@ -15,14 +15,14 @@ Three area scans (issues grouped by label) verified every ticket against the sou
 read `core/desktop/` and `modules/*/native/` for a class of its own: the window region. A ticket is
 put in exactly one bucket:
 
-1. **Obsolete** — the mechanism it names exists only in WebView2 (`core/ui/`, `modules/*/ui/`) or in
+1. **Obsolete** — the mechanism it names exists only in the retired WebView2 page (whose `core/ui/` and `modules/*/ui/` web folders were deleted in sessions 162/175) or in
    CDP/Tauri, and the native path does not have it.
 2. **Carried over** — the same defect is reproducible in `core/desktop/` or `modules/*/native/`,
    with the exact file and line.
 3. **Fixed** — sessions 137–154 removed it; the proof is in the current source.
 4. **Open in a Rust backend** — `modules/*/rust/` or `core/kernel/`, reached through both hosts.
 
-Note: this register is the 2026-11-28 snapshot taken before the native ports of Telegram, Micrographics and Explorer were finished. Since session 175 all seven modules have a native Rune half (`modules/explorer/native` was the last), the WebView2 `ui/` folders of `telegram` and `explorer` are deleted, and the remaining visual and Explorer/CLI tickets were closed in sessions 175. The ticket lines below stay as the audit record of that snapshot.
+Note: this register is the 2026-11-28 snapshot taken before the native ports of Telegram, Micrographics and Explorer were finished. Since session 175 all seven modules have a native Rune half (`modules/explorer/native` was the last), the WebView2 `ui/` folders of `telegram` and `explorer` were deleted, and the remaining visual and Explorer/CLI tickets were closed in sessions 175. The ticket lines below stay as the audit record of that snapshot. The tree was renamed afterwards (`core/desktop` -> `core/ui`, `modules/*/native` -> `modules/*/ui`, `unidtk-shell` -> `unidtk-ui`, `unidtk-desktop.exe` -> `unidtk-ui.exe`, `unidtk-native-<id>` -> `unidtk-ui-<id>`): path mentions keep the snapshot's names, and links were retargeted to the renamed files.
 
 ## styles, core-ui, clock, glyph-bar, vpn, mp3-player (163)
 
@@ -35,7 +35,7 @@ Note: this register is the 2026-11-28 snapshot taken before the native ports of 
 
 Carried over, with proof:
 
-- Clock: `#318` fixed sample statistics ([faces.rs](../../modules/clock/native/faces.rs)),
+- Clock: `#318` fixed sample statistics ([faces.rs](../../modules/clock/ui/faces.rs)),
   `#319` ru-RU date and 24 h only, `#323` the `CMF BY NOTHING` literal, `#488`/`#516` `#333`
   digits, `#527` white glow on a light preset.
 - Glyph bar: `#311` optimistic volume not rolled back, `#315` no 10 % click step, `#316`

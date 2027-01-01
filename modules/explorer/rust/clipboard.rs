@@ -228,15 +228,26 @@ unsafe fn publish_hdrop(
     result
 }
 
+/// The bytes `CF_UNICODETEXT` expects: the text in UTF-16 with the closing NUL
+/// every string on the Windows clipboard must carry. The length is counted in
+/// UTF-16 code units, not in `char`s: a non-BMP character takes two, and a block
+/// sized by characters would truncate it.
+#[cfg(windows)]
+fn text_payload(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Puts plain Unicode text on the clipboard. Used by the kernel's widget copy
 /// action, which runs in a window that never gets OS focus.
 #[cfg(windows)]
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let payload = text_payload(text);
+    // Two bytes per code unit, the NUL included; an empty text is that NUL alone.
+    let bytes = payload.len() * std::mem::size_of::<u16>();
     unsafe {
-        let h_global = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)
+        let h_global = GlobalAlloc(GMEM_MOVEABLE, bytes)
             .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-        let outcome = publish_text(h_global, &wide);
+        let outcome = publish_text(h_global, &payload);
         release_unless_owned(outcome, || {
             let _ = GlobalFree(h_global);
         })
@@ -466,6 +477,51 @@ mod tests {
 
         assert!(outcome.is_err());
         assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn the_text_payload_is_utf16_with_a_nul_and_two_bytes_per_code_unit() {
+        let text = "C:\\😀\\Ä";
+
+        let payload = text_payload(text);
+
+        assert_eq!(payload.last(), Some(&0), "CF_UNICODETEXT must end with a NUL");
+        assert_eq!(
+            payload.len(),
+            text.encode_utf16().count() + 1,
+            "the terminator, on top of one code unit per UTF-16 unit"
+        );
+        assert!(
+            payload.len() > text.chars().count() + 1,
+            "a non-BMP character takes two code units, so counting chars would under-allocate"
+        );
+        assert_eq!(
+            payload.len() * std::mem::size_of::<u16>(),
+            payload.len() * 2,
+            "the global block is two bytes per code unit"
+        );
+        assert_eq!(String::from_utf16_lossy(&payload[..payload.len() - 1]), text);
+    }
+
+    #[test]
+    fn an_empty_text_is_a_block_holding_the_nul_alone() {
+        let payload = text_payload("");
+
+        assert_eq!(payload, vec![0], "an empty string must still be a one-unit block");
+        assert_eq!(payload.len() * std::mem::size_of::<u16>(), 2);
+    }
+
+    #[test]
+    fn a_path_list_keeps_its_carriage_returns() {
+        let text = "C:\\a.txt\r\nD:\\b.txt";
+
+        let payload = text_payload(text);
+
+        assert_eq!(String::from_utf16_lossy(&payload[..payload.len() - 1]), text);
+        assert!(
+            payload.contains(&u16::from(b'\r')),
+            "the interface joins selected paths with CRLF and the clipboard must keep them"
+        );
     }
 }
 

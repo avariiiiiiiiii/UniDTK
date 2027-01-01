@@ -1,6 +1,6 @@
 # Chapter 5. Controlling the native desktop host
 
-`udtk gui`, `udtk shot`, `udtk host`, and `udtk stop` talk to the native Rune desktop host (`unidtk-desktop.exe`) through its inspector listener. The legacy WebView2 engine and its Chrome DevTools Protocol (CDP) endpoint were retired in session 162; the last CDP code in [opt/cli/main.rs](../../opt/cli/main.rs) was removed in session 175.
+`udtk gui`, `udtk shot`, `udtk host`, and `udtk stop` talk to the native Rune desktop host (`unidtk-ui.exe`) through its inspector listener. The legacy WebView2 engine and its Chrome DevTools Protocol (CDP) endpoint were retired in session 162; the last CDP code in [opt/cli/main.rs](../../opt/cli/main.rs) was removed in session 175.
 
 The inspector contract itself — listener shape, worker slots, metadata files, token-protected writes, and GPU PNG readback — is stated once in the IPC reference ([ipc.host-inspector](../reference/ipc.md#r-ipc.host-inspector)). This chapter covers how the CLI reaches it.
 
@@ -9,7 +9,7 @@ The inspector contract itself — listener shape, worker slots, metadata files, 
 The CLI asks the kernel's `ping` over the socket door for its host status (`host.mode`, `pid`, `inspectorPort`, `attached`, `ready`).
 
 - **Supervised mode (`host.mode == "native"`).** The host runs as a child of the kernel. The CLI reads the per-PID file `%LOCALAPPDATA%\UniDTK\host-inspector.<pid>.json` and checks that its `pid`, `port`, and `supervised` flag match the `ping` reply. A mismatch or a missing port fails the command; it never falls back to a stale file.
-- **Standalone mode (no kernel or `host.mode == "web"`).** `udtk host run` launches `unidtk-desktop.exe` directly and it writes `host-standalone.json` in the same data directory. The CLI verifies that the PID is alive and still `unidtk-desktop.exe` before connecting.
+- **Standalone mode (no kernel or `host.mode == "web"`).** `udtk host run` launches `unidtk-ui.exe` directly and it writes `host-standalone.json` in the same data directory. The CLI verifies that the PID is alive and still `unidtk-ui.exe` before connecting.
 - **Web mode without a standalone host.** The error names the mode and points to `udtk host run`. A failed native request never falls through to another transport.
 
 The token that authorizes input (`click`, `drag`, `quit`, `desk`, `bench`) is read from the same metadata file and added to the request body by the CLI. Open reads (`ping`, `tree`, `frames`, `hit`, `png`) carry no token; unauthenticated writes are refused by the host. The inspector is bound to loopback only.

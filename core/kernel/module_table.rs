@@ -1,6 +1,6 @@
 //! The module table `toolchain/build.rs` generates from `modules/*/metadata.json` and
 //! `icon.svg` (`OUT_DIR/modules.json`), parsed by `unidtk_api::modules`. The entry point
-//! (`core/kernel/main.rs` on Windows, `core/desktop/android_main.rs` on Android) embeds
+//! (`core/kernel/main.rs` on Windows, `core/ui/android_main.rs` on Android) embeds
 //! that generated JSON and passes it to [`install`] before the kernel boots; unit tests
 //! fall back to reading `modules/` directly. `r[modules.metadata]`.
 

@@ -6,7 +6,7 @@
   "flatChrome": "none",
   "variants": {
     "default": "bare",
-    "themeDefaults": { "nothing-dark": "bare", "sea-glass": "disc" },
+    "themeDefaults": { "nothing-dark": "bare", "sea-glass": "disc", "liquid-glass": "disc" },
     "legacyMaterialDefaults": { "flat": "bare", "jelly": "disc" },
     "options": [
       { "id": "bare", "label": "Без подложки" },

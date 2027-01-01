@@ -90,7 +90,7 @@ impl super::Renderer {
             size,
         );
         let texture = device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some("unidtk-desktop offscreen capture"),
+            label: Some("unidtk-ui offscreen capture"),
             size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -101,7 +101,7 @@ impl super::Renderer {
         });
         let view = texture.create_view(&Default::default());
         let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("unidtk-desktop capture readback"),
+            label: Some("unidtk-ui capture readback"),
             size: staging_bytes,
             usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,

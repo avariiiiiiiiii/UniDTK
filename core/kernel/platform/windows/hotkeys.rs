@@ -404,6 +404,26 @@ fn default_hotkeys() -> Vec<HotkeyDefinition> {
     ]
 }
 
+/// The table entry a module's spec becomes; `enabled` follows the module's state.
+fn definition_from_spec(spec: &unidtk_api::HotkeySpec, enabled: bool) -> HotkeyDefinition {
+    HotkeyDefinition {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        description: spec.description.to_string(),
+        key: spec.key.to_string(),
+        vk_code: spec.vk_code,
+        win_required: spec.win,
+        ctrl_required: spec.ctrl,
+        alt_required: spec.alt,
+        shift_required: spec.shift,
+        swallow: spec.swallow,
+        enabled,
+        scope: if spec.desktop_only { HotkeyScope::Desktop } else { HotkeyScope::Global },
+        event: Some(spec.event.to_string()),
+        shows_desktop: spec.shows_desktop,
+    }
+}
+
 /// Adds the modules' hotkeys (`Module::hotkeys`) to the table the hook reads. An id
 /// already present is left as it is, so a second call changes nothing.
 pub fn register_module_hotkeys<'a>(specs: impl IntoIterator<Item = &'a unidtk_api::HotkeySpec>) {
@@ -414,22 +434,28 @@ pub fn register_module_hotkeys<'a>(specs: impl IntoIterator<Item = &'a unidtk_ap
         if table.iter().any(|entry| entry.id == spec.id) {
             continue;
         }
-        table.push(HotkeyDefinition {
-            id: spec.id.to_string(),
-            name: spec.name.to_string(),
-            description: spec.description.to_string(),
-            key: spec.key.to_string(),
-            vk_code: spec.vk_code,
-            win_required: spec.win,
-            ctrl_required: spec.ctrl,
-            alt_required: spec.alt,
-            shift_required: spec.shift,
-            swallow: spec.swallow,
-            enabled: true,
-            scope: if spec.desktop_only { HotkeyScope::Desktop } else { HotkeyScope::Global },
-            event: Some(spec.event.to_string()),
-            shows_desktop: spec.shows_desktop,
-        });
+        table.push(definition_from_spec(spec, true));
+    }
+}
+
+/// Moves a module's hotkeys with its enabled state (`r[modules.idempotent]`): disabling
+/// leaves the keys to Windows — Win+E opens the standard `explorer.exe` again — and
+/// enabling re-arms the entries, registering any spec the startup skipped because the
+/// module was disabled then. Module-agnostic: any module's specs, never a named module
+/// (`r[kernel.core-invisible]`).
+pub fn set_module_hotkeys_enabled<'a>(
+    specs: impl IntoIterator<Item = &'a unidtk_api::HotkeySpec>,
+    enabled: bool,
+) {
+    let Ok(mut table) = get_registry().write() else {
+        return;
+    };
+    for spec in specs {
+        match table.iter().position(|entry| entry.id == spec.id) {
+            Some(index) => table[index].enabled = enabled,
+            None if enabled => table.push(definition_from_spec(spec, true)),
+            None => {}
+        }
     }
 }
 
@@ -1337,6 +1363,44 @@ mod input_safety_tests {
             assert_eq!(callback(WM_KEYUP), 1, "release of a consumed key leaked");
         }
         assert_eq!(START_MASKS.with(|n| n.get()), 3);
+
+        KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
+        TEST_MODIFIERS.with(|slot| slot.set(None));
+        TEST_FOREGROUND.with(|slot| slot.set(None));
+    }
+
+    // A disabled module's hotkeys stay with Windows; enabling re-arms them.
+    #[test]
+    fn module_hotkeys_follow_the_modules_enabled_state() {
+        let _guard = crate::host_supervisor::test_lock();
+        KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
+        let explorer = unidtk_mod_explorer::create_module();
+        let specs = explorer.hotkeys();
+        let win_e = |enabled: bool| {
+            list_hotkeys()
+                .iter()
+                .find(|entry| entry.id == "win_e")
+                .is_some_and(|entry| entry.enabled == enabled)
+        };
+
+        // Enabling registers a spec the startup skipped and arms it.
+        set_module_hotkeys_enabled(specs, true);
+        assert!(win_e(true), "enabling must arm win_e");
+
+        // Disabling disarms it: the hook no longer intercepts Win+E.
+        set_module_hotkeys_enabled(specs, false);
+        assert!(win_e(false), "disabling must disarm win_e");
+        TEST_MODIFIERS.with(|slot| slot.set(Some(Modifiers { win: true, ..Modifiers::default() })));
+        TEST_FOREGROUND.with(|slot| slot.set(Some(ForegroundClass::Desktop)));
+        let callback = |msg| unsafe {
+            let record = KBDLLHOOKSTRUCT { vkCode: 0x45 /* VK_E */, scanCode: 18, ..Default::default() };
+            keyboard_hook_proc(0, WPARAM(msg as usize), LPARAM(&record as *const _ as isize)).0
+        };
+        assert_ne!(callback(WM_KEYDOWN), 1, "a disabled module's Win+E must reach Windows");
+
+        // Enabling again re-arms the same entry.
+        set_module_hotkeys_enabled(specs, true);
+        assert!(win_e(true), "re-enabling must arm win_e again");
 
         KEY_OWNERS.with(|keys| *keys.borrow_mut() = [None; 256]);
         TEST_MODIFIERS.with(|slot| slot.set(None));

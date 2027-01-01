@@ -453,6 +453,59 @@ impl AndroidPlatform for JniPlatform {
         }
     }
 
+    // -- OTA updates (self-update) --
+
+    fn app_version_code(&self) -> u32 {
+        call_static_long(&self.state, c"getAppVersionCode", c"()J", &[])
+            .clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    fn can_request_package_installs(&self) -> bool {
+        call_static_bool(
+            &self.state,
+            c"canRequestPackageInstalls",
+            c"()Z",
+            &[],
+        )
+    }
+
+    fn install_apk(&self, path: &str) -> Result<String, String> {
+        let reply = unsafe {
+            with_env(self.state.vm, String::new(), |env| {
+                let Some(mid) = static_method(
+                    env,
+                    self.state.bridge_cls,
+                    c"installApk",
+                    c"(Ljava/lang/String;)Ljava/lang/String;",
+                ) else {
+                    return "error:installApk method missing".into();
+                };
+                let Some(call) = (**env).CallStaticObjectMethodA else {
+                    return "error:CallStaticObjectMethodA missing".into();
+                };
+                let js = to_jstring(env, path);
+                let args = [jvalue { l: js }];
+                let res = call(env, self.state.bridge_cls, mid, args.as_ptr());
+                delete_local(env, js);
+                clear_exception(env);
+                let out = from_jstring(env, res);
+                delete_local(env, res);
+                out
+            })
+        };
+        if let Some(err) = reply.strip_prefix("error:") {
+            Err(if err.is_empty() {
+                reply.clone()
+            } else {
+                err.to_string()
+            })
+        } else if reply.is_empty() {
+            Err("android bridge unavailable".into())
+        } else {
+            Ok(reply)
+        }
+    }
+
     fn start_vpn(&self, config_json: &str) -> String {
         unsafe {
             with_env(self.state.vm, "error:jni unavailable".into(), |env| {

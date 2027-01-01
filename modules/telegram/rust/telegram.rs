@@ -84,6 +84,37 @@ static TELEGRAM_DB: OnceLock<Arc<dyn unidtk_api::ModuleDb>> = OnceLock::new();
 /// so no reply to an ordinary request can ever carry it.
 const EXTRA_MY_USER: u64 = 1 << 50;
 
+/// `@extra` tag space for fire-and-forget metadata fetches whose direct reply
+/// object carries no peer id of its own (basicGroupFullInfo / supergroupFullInfo):
+/// the group id travels in the low 60 bits, the kind in bits 60-61. Waiter
+/// extras from `alloc_extra` are small counters, so the spaces never collide.
+const EXTRA_META_FULL: u64 = 1 << 62;
+const EXTRA_META_KIND_BASIC: u64 = 1 << 60;
+const EXTRA_META_KIND_SUPER: u64 = 2 << 60;
+const EXTRA_META_KIND_MASK: u64 = 3 << 60;
+const EXTRA_META_ID_MASK: u64 = (1 << 60) - 1;
+
+/// Tag a fire-and-forget full-info request so its direct reply can be
+/// attributed to the right group in `handle_update`.
+fn meta_full_extra(kind: u64, group_id: i64) -> u64 {
+    EXTRA_META_FULL | kind | ((group_id as u64) & EXTRA_META_ID_MASK)
+}
+
+/// Decode the tag of a direct full-info reply; `None` for ordinary extras.
+fn decode_meta_full_extra(value: &Value) -> Option<(u64, i64)> {
+    let raw = value.get("@extra")?;
+    let extra = raw
+        .as_u64()
+        .or_else(|| raw.as_i64().map(|v| v as u64))?;
+    if extra & EXTRA_META_FULL == 0 {
+        return None;
+    }
+    Some((
+        extra & EXTRA_META_KIND_MASK,
+        (extra & EXTRA_META_ID_MASK) as i64,
+    ))
+}
+
 const DEFAULT_TELEGRAM_API_ID: &str = "38708022";
 const DEFAULT_TELEGRAM_API_HASH: &str = "0d82dab78dc08e1393ee1e609c49b41d";
 
@@ -155,6 +186,9 @@ pub struct TelegramChat {
     pub status: Option<String>,
     pub is_forum: Option<bool>,
     pub member_count: Option<i32>,
+    /// Online members right now (updateChatOnlineMemberCount); groups only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_member_count: Option<i32>,
     pub linked_community_id: Option<String>,
     pub has_subchats: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1041,6 +1075,19 @@ pub(crate) struct TelegramInner {
     users: HashMap<i64, String>,
     /// user_id → status string ("online", "recently", "last_week", "last_month", "was_online:<ts>").
     user_statuses: HashMap<i64, String>,
+    /// basic_group_id → member_count, from updateBasicGroup / getBasicGroup(FullInfo).
+    /// TDLib never puts member_count on the chat object itself.
+    basic_group_members: HashMap<i64, i32>,
+    /// supergroup_id → member_count, from updateSupergroup(FullInfo) / getSupergroup(FullInfo).
+    supergroup_members: HashMap<i64, i32>,
+    /// chat_id → online member count, from updateChatOnlineMemberCount.
+    chat_online_counts: HashMap<String, i32>,
+    /// chat_id → basic_group_id, recorded when the chat is parsed.
+    chat_basic_group_ids: HashMap<String, i64>,
+    /// chat_id → supergroup_id (reverse of `supergroup_chats`, for enrichment).
+    chat_supergroup_ids: HashMap<String, i64>,
+    /// basic_group_id → chat_id (mirror of `supergroup_chats` for basic groups).
+    basic_group_chats: HashMap<i64, String>,
     /// chat_id → title (secondary to `chats`; used for channel senders).
     chat_titles_by_id: HashMap<i64, String>,
     chats_exhausted: bool,
@@ -1147,6 +1194,12 @@ impl TelegramInner {
             messages: HashMap::new(),
             users: HashMap::new(),
             user_statuses: HashMap::new(),
+            basic_group_members: HashMap::new(),
+            supergroup_members: HashMap::new(),
+            chat_online_counts: HashMap::new(),
+            chat_basic_group_ids: HashMap::new(),
+            chat_supergroup_ids: HashMap::new(),
+            basic_group_chats: HashMap::new(),
             chat_titles_by_id: HashMap::new(),
             chats_exhausted: false,
             archive_chats_exhausted: false,
@@ -1313,6 +1366,9 @@ impl TelegramInner {
             return;
         }
         self.open_chat_id = Some(chat_id.to_string());
+        // Refresh presence / member counts for the opened chat; the replies
+        // arrive as direct objects in handle_update.
+        self.fetch_chat_metadata(chat_id);
     }
 
     fn close_chat(&mut self, chat_id: Option<&str>) {
@@ -1632,21 +1688,47 @@ impl TelegramInner {
                 }
             }
             Some("updateSupergroup") => {
-                let peer = &value["supergroup"];
-                if let (Some(group_id), Some(is_forum)) =
-                    (json_i64(peer.get("id")), peer["is_forum"].as_bool())
-                {
-                    if self.group_forums.insert(group_id, is_forum) != Some(is_forum) {
-                        self.pending_chat_emit |= self.sync_group_metadata(group_id);
-                    }
-                }
+                self.handle_supergroup(&value["supergroup"]);
             }
             Some("updateSupergroupFullInfo") => {
                 if let Some(group_id) = json_i64(value.get("supergroup_id")) {
-                    let links = group_full_links(&value["supergroup_full_info"]);
-                    if self.group_links.insert(group_id, links) != Some(links) {
-                        self.pending_chat_emit |= self.sync_group_metadata(group_id);
-                    }
+                    self.handle_supergroup_full_info(group_id, &value["supergroup_full_info"]);
+                }
+            }
+            Some("updateBasicGroup") => {
+                self.handle_basic_group(&value["basic_group"]);
+            }
+            Some("updateBasicGroupFullInfo") => {
+                if let Some(group_id) = json_i64(value.get("basic_group_id")) {
+                    self.handle_basic_group_full_info(group_id, &value["basic_group_full_info"]);
+                }
+            }
+            Some("updateChatOnlineMemberCount") => {
+                let chat_id = value.get("chat_id").map(td_id_to_string).unwrap_or_default();
+                let online = json_i64(value.get("online_member_count")).unwrap_or(-1) as i32;
+                if !chat_id.is_empty() && online >= 0 {
+                    self.handle_chat_online_count(&chat_id, online);
+                }
+            }
+            // Direct replies to the fire-and-forget metadata fetches of
+            // `fetch_chat_metadata`: no `@extra` waiter is registered, so the
+            // receiver thread routes them here. basicGroup/supergroup carry
+            // their own id; the full-info objects get it from the tagged
+            // `@extra` (see `meta_full_extra`).
+            Some("basicGroup") => {
+                self.handle_basic_group(&value);
+            }
+            Some("supergroup") => {
+                self.handle_supergroup(&value);
+            }
+            Some("basicGroupFullInfo") => {
+                if let Some((EXTRA_META_KIND_BASIC, group_id)) = decode_meta_full_extra(&value) {
+                    self.handle_basic_group_full_info(group_id, &value);
+                }
+            }
+            Some("supergroupFullInfo") => {
+                if let Some((EXTRA_META_KIND_SUPER, group_id)) = decode_meta_full_extra(&value) {
+                    self.handle_supergroup_full_info(group_id, &value);
                 }
             }
             Some("updateChatReadOutbox") => {
@@ -2068,6 +2150,7 @@ impl TelegramInner {
                     if let Some(status_obj) = value.get("status") {
                         let status = parse_user_status(status_obj);
                         self.user_statuses.insert(user_id, status.clone());
+                        self.apply_user_status_to_chats(user_id, &status);
                         self.emit(
                             "telegram-user-status",
                             json!({
@@ -2254,7 +2337,8 @@ impl TelegramInner {
         }
         if let Some(status_obj) = user.get("status") {
             let status = parse_user_status(status_obj);
-            self.user_statuses.insert(id, status);
+            self.user_statuses.insert(id, status.clone());
+            self.apply_user_status_to_chats(id, &status);
         }
     }
 
@@ -2531,6 +2615,12 @@ impl TelegramInner {
                 self.clear_folder_runtime_state(true);
                 clear_cached_folders(&self.active_account_id);
                 self.messages.clear();
+                self.basic_group_members.clear();
+                self.supergroup_members.clear();
+                self.chat_online_counts.clear();
+                self.chat_basic_group_ids.clear();
+                self.chat_supergroup_ids.clear();
+                self.basic_group_chats.clear();
                 self.cached_only_ids.clear();
                 self.chats_cached_account = None;
                 self.chats_cache_dirty = false;
@@ -2551,6 +2641,245 @@ impl TelegramInner {
         apply_group_metadata(chat, self.group_forums.get(&group_id).copied(), self.group_links.get(&group_id).copied())
     }
 
+    /// Fill member/online/status fields from the metadata maps whenever a chat
+    /// snapshot is built. TDLib never puts member_count on the chat object
+    /// itself — counts arrive via basicGroup/supergroup updates and online
+    /// counts via updateChatOnlineMemberCount — so every returned chat is
+    /// enriched here from the authoritative maps.
+    fn enrich_chat_meta(&self, chat: &mut TelegramChat) {
+        if let Some(&gid) = self.chat_basic_group_ids.get(&chat.id) {
+            if let Some(&count) = self.basic_group_members.get(&gid) {
+                chat.member_count = Some(count);
+            }
+        }
+        if let Some(&gid) = self.chat_supergroup_ids.get(&chat.id) {
+            if let Some(&count) = self.supergroup_members.get(&gid) {
+                chat.member_count = Some(count);
+            }
+        }
+        if let Some(&online) = self.chat_online_counts.get(&chat.id) {
+            chat.online_member_count = Some(online);
+        }
+        if let Some(uid) = chat.user_id.as_deref().and_then(|u| u.parse::<i64>().ok()) {
+            if let Some(status) = self.user_statuses.get(&uid) {
+                chat.status = Some(status.clone());
+            }
+        }
+    }
+
+    /// Clone + enrich + sort a chat map for return to the UI.
+    fn sorted_snapshot(&self, map: &HashMap<String, TelegramChat>) -> Vec<TelegramChat> {
+        let mut list: Vec<TelegramChat> = map.values().cloned().collect();
+        for chat in list.iter_mut() {
+            self.enrich_chat_meta(chat);
+        }
+        sorted_chats(list)
+    }
+
+    /// Mirror a user's presence into every private chat with that user so
+    /// `chats()` snapshots carry a fresh status without waiting for the next
+    /// full chat parse.
+    fn apply_user_status_to_chats(&mut self, user_id: i64, status: &str) {
+        let uid = user_id.to_string();
+        for map in [&mut self.chats, &mut self.archived_chats] {
+            for chat in map.values_mut() {
+                if chat.user_id.as_deref() == Some(uid.as_str())
+                    && chat.status.as_deref() != Some(status)
+                {
+                    chat.status = Some(status.to_string());
+                }
+            }
+        }
+    }
+
+    /// Update `member_count` on the stored chat (main or archive list).
+    /// Returns true when a stored value actually changed.
+    fn set_chat_member_count(&mut self, chat_id: &str, count: i32) -> bool {
+        let mut changed = false;
+        for map in [&mut self.chats, &mut self.archived_chats] {
+            if let Some(chat) = map.get_mut(chat_id) {
+                if chat.member_count != Some(count) {
+                    chat.member_count = Some(count);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Emit the current metadata snapshot of one chat to the UI.
+    fn emit_chat_meta(&self, chat_id: &str) {
+        let chat = self
+            .chats
+            .get(chat_id)
+            .or_else(|| self.archived_chats.get(chat_id));
+        self.emit(
+            "telegram-chat-meta",
+            json!({
+                "chatId": chat_id,
+                "memberCount": chat.and_then(|c| c.member_count),
+                "onlineMemberCount": chat.and_then(|c| c.online_member_count),
+            }),
+        );
+    }
+
+    /// updateBasicGroup / direct basicGroup reply: member_count lives here,
+    /// not on the chat object.
+    fn handle_basic_group(&mut self, bg: &Value) {
+        let Some(group_id) = json_i64(bg.get("id")).filter(|id| *id > 0) else {
+            return;
+        };
+        let Some(count) = json_i64(bg.get("member_count")).filter(|c| *c > 0) else {
+            return;
+        };
+        let count = count as i32;
+        let chat_id = self.basic_group_chats.get(&group_id).cloned();
+        let map_changed = self.basic_group_members.insert(group_id, count) != Some(count);
+        let chat_changed = chat_id
+            .as_deref()
+            .map(|cid| self.set_chat_member_count(cid, count))
+            .unwrap_or(false);
+        if map_changed || chat_changed {
+            if let Some(cid) = chat_id {
+                self.emit_chat_meta(&cid);
+            }
+        }
+    }
+
+    /// updateBasicGroupFullInfo / direct basicGroupFullInfo reply: the members
+    /// array length is a fallback count only while no explicit count is known.
+    fn handle_basic_group_full_info(&mut self, group_id: i64, full: &Value) {
+        if group_id <= 0 || self.basic_group_members.contains_key(&group_id) {
+            return;
+        }
+        let Some(members) = full.get("members").and_then(Value::as_array) else {
+            return;
+        };
+        if members.is_empty() {
+            return;
+        }
+        let count = members.len() as i32;
+        self.basic_group_members.insert(group_id, count);
+        if let Some(chat_id) = self.basic_group_chats.get(&group_id).cloned() {
+            self.set_chat_member_count(&chat_id, count);
+            self.emit_chat_meta(&chat_id);
+        }
+    }
+
+    /// updateSupergroup / direct supergroup reply: forum flag + member_count.
+    fn handle_supergroup(&mut self, sg: &Value) {
+        let Some(group_id) = json_i64(sg.get("id")).filter(|id| *id > 0) else {
+            return;
+        };
+        if let Some(is_forum) = sg.get("is_forum").and_then(Value::as_bool) {
+            if self.group_forums.insert(group_id, is_forum) != Some(is_forum) {
+                self.pending_chat_emit |= self.sync_group_metadata(group_id);
+            }
+        }
+        let Some(count) = json_i64(sg.get("member_count")).filter(|c| *c > 0) else {
+            return;
+        };
+        let count = count as i32;
+        let chat_id = self.supergroup_chats.get(&group_id).cloned();
+        let map_changed = self.supergroup_members.insert(group_id, count) != Some(count);
+        let chat_changed = chat_id
+            .as_deref()
+            .map(|cid| self.set_chat_member_count(cid, count))
+            .unwrap_or(false);
+        if map_changed || chat_changed {
+            if let Some(cid) = chat_id {
+                self.emit_chat_meta(&cid);
+            }
+        }
+    }
+
+    /// updateSupergroupFullInfo / direct supergroupFullInfo reply: linked-chat
+    /// info plus member_count.
+    fn handle_supergroup_full_info(&mut self, group_id: i64, full: &Value) {
+        if group_id <= 0 {
+            return;
+        }
+        let links = group_full_links(full);
+        if self.group_links.insert(group_id, links) != Some(links) {
+            self.pending_chat_emit |= self.sync_group_metadata(group_id);
+        }
+        let Some(count) = json_i64(full.get("member_count")).filter(|c| *c > 0) else {
+            return;
+        };
+        let count = count as i32;
+        let chat_id = self.supergroup_chats.get(&group_id).cloned();
+        let map_changed = self.supergroup_members.insert(group_id, count) != Some(count);
+        let chat_changed = chat_id
+            .as_deref()
+            .map(|cid| self.set_chat_member_count(cid, count))
+            .unwrap_or(false);
+        if map_changed || chat_changed {
+            if let Some(cid) = chat_id {
+                self.emit_chat_meta(&cid);
+            }
+        }
+    }
+
+    /// updateChatOnlineMemberCount: live online-member count of a chat.
+    fn handle_chat_online_count(&mut self, chat_id: &str, online: i32) {
+        if online < 0 {
+            return;
+        }
+        let map_changed = self.chat_online_counts.insert(chat_id.to_string(), online) != Some(online);
+        let mut chat_changed = false;
+        for map in [&mut self.chats, &mut self.archived_chats] {
+            if let Some(chat) = map.get_mut(chat_id) {
+                if chat.online_member_count != Some(online) {
+                    chat.online_member_count = Some(online);
+                    chat_changed = true;
+                }
+            }
+        }
+        if map_changed || chat_changed {
+            self.emit_chat_meta(chat_id);
+        }
+    }
+
+    /// Fire-and-forget metadata refresh for the freshly opened chat: presence
+    /// for private chats, member counts for groups. The replies arrive as
+    /// direct objects in `handle_update` (no `@extra` waiter is registered).
+    fn fetch_chat_metadata(&mut self, chat_id: &str) {
+        let user_id = self
+            .chats
+            .get(chat_id)
+            .or_else(|| self.archived_chats.get(chat_id))
+            .and_then(|chat| chat.user_id.clone())
+            .and_then(|uid| uid.parse::<i64>().ok())
+            .filter(|id| *id > 0);
+        let basic_group_id = self.chat_basic_group_ids.get(chat_id).copied();
+        let supergroup_id = self.chat_supergroup_ids.get(chat_id).copied();
+        if let Some(uid) = user_id {
+            let _ = self.send(json!({ "@type": "getUser", "user_id": uid }));
+        }
+        if let Some(gid) = basic_group_id {
+            let _ = self.send(json!({
+                "@type": "getBasicGroup",
+                "basic_group_id": gid
+            }));
+            let _ = self.send(json!({
+                "@type": "getBasicGroupFullInfo",
+                "basic_group_id": gid,
+                "@extra": meta_full_extra(EXTRA_META_KIND_BASIC, gid)
+            }));
+        }
+        if let Some(gid) = supergroup_id {
+            let _ = self.send(json!({
+                "@type": "getSupergroup",
+                "supergroup_id": gid
+            }));
+            let _ = self.send(json!({
+                "@type": "getSupergroupFullInfo",
+                "supergroup_id": gid,
+                "@extra": meta_full_extra(EXTRA_META_KIND_SUPER, gid)
+            }));
+        }
+    }
+
     fn handle_chat_update(&mut self, value: Value) {
         if let Some(chat) = value.get("chat") {
             // updateNewChat fires before the chat has a position in any list
@@ -2562,8 +2891,16 @@ impl TelegramInner {
             let mut parsed = parse_chat(chat);
             if let Some(group_id) = chat_supergroup_id(chat) {
                 self.supergroup_chats.insert(group_id, parsed.id.clone());
+                self.chat_supergroup_ids.insert(parsed.id.clone(), group_id);
                 apply_group_metadata(&mut parsed, self.group_forums.get(&group_id).copied(), self.group_links.get(&group_id).copied());
             }
+            if let Some(group_id) = chat_basic_group_id(chat) {
+                self.basic_group_chats.insert(group_id, parsed.id.clone());
+                self.chat_basic_group_ids.insert(parsed.id.clone(), group_id);
+            }
+            // Member/online counts and presence live in the metadata maps, not
+            // on the chat object — enrich the freshly parsed chat from them.
+            self.enrich_chat_meta(&mut parsed);
             let archive_only = chat
                 .get("positions")
                 .and_then(Value::as_array)
@@ -2919,7 +3256,7 @@ impl TelegramInner {
         // Message attachments: update cached messages and notify the frontend
         // with a dedicated event (telegram-chat-update only refreshes the chat
         // list, so placeholders would otherwise stay stuck).
-        let mut attachment_updates: Vec<(String, String, Option<i64>)> = Vec::new();
+        let mut attachment_updates: Vec<(String, String, Option<i64>, bool)> = Vec::new();
         let mut thumb_matches = 0usize;
         if let Some((chat_id, message_id, thread_id)) = self.attachment_file_owners.remove(&fid) {
             let cache_key = cache_key_for(&chat_id, thread_id);
@@ -2927,7 +3264,7 @@ impl TelegramInner {
                 if let Some(msg) = messages.iter_mut().find(|m| m.id == message_id) {
                     if msg.attachment_local_path.is_none() {
                         msg.attachment_local_path = Some(local_path.clone());
-                        attachment_updates.push((chat_id, message_id, thread_id));
+                        attachment_updates.push((chat_id, message_id, thread_id, false));
                     }
                 }
             }
@@ -2937,10 +3274,12 @@ impl TelegramInner {
                 if msg.attachment_file_id == Some(fid) && msg.attachment_local_path.is_none() {
                     msg.attachment_local_path = Some(local_path.clone());
                     let (chat_id, thread_id) = split_message_cache_key(cache_key);
-                    attachment_updates.push((chat_id.to_string(), msg.id.clone(), thread_id));
+                    attachment_updates.push((chat_id.to_string(), msg.id.clone(), thread_id, false));
                 }
                 if msg.thumbnail_file_id == Some(fid) && msg.thumbnail_local_path.is_none() {
                     msg.thumbnail_local_path = Some(local_path.clone());
+                    let (chat_id, thread_id) = split_message_cache_key(cache_key);
+                    attachment_updates.push((chat_id.to_string(), msg.id.clone(), thread_id, true));
                     thumb_matches += 1;
                 }
             }
@@ -2953,9 +3292,9 @@ impl TelegramInner {
             self.pending_chat_emit = true;
         }
         let attachment_count = attachment_updates.len();
-        for (chat_id, message_id, thread_id) in attachment_updates {
+        for (chat_id, message_id, thread_id, is_thumbnail) in attachment_updates {
             unidtk_api::log(format!(
-                "telegram attachment: file={fid} ready chat={chat_id} message={message_id}"
+                "telegram attachment: file={fid} ready chat={chat_id} message={message_id} thumb={is_thumbnail}"
             ));
             self.emit(
                 "telegram-attachment-ready",
@@ -2964,6 +3303,7 @@ impl TelegramInner {
                     "threadId": thread_id,
                     "messageId": message_id,
                     "path": local_path.clone(),
+                    "isThumbnail": is_thumbnail,
                 }),
             );
         }
@@ -3135,6 +3475,12 @@ impl TelegramInner {
         clear_cached_folders(&self.active_account_id);
         self.messages.clear();
         self.user_statuses.clear();
+        self.basic_group_members.clear();
+        self.supergroup_members.clear();
+        self.chat_online_counts.clear();
+        self.chat_basic_group_ids.clear();
+        self.chat_supergroup_ids.clear();
+        self.basic_group_chats.clear();
         self.downloading_files.clear();
         self.attachment_file_owners.clear();
         self.chats_exhausted = false;
@@ -3523,7 +3869,6 @@ unidtk_api::module_commands! {
         write(long) "telegram_optimize_storage" "Evict old TDLib media cache files" |this| optimize_storage(&this.rt()?);
         write(long, parallel) "telegram_open_file" "Open a downloaded Telegram media file with the default app" |this, path: String| { let _ = this; extras::open_tdlib_file(&path) };
         write(long, parallel) "telegram_reveal_file" "Show a downloaded Telegram media file in Explorer" |this, path: String| { let _ = this; extras::reveal_tdlib_file(&path) };
-        write(long) "telegram_pick_file" "Choose a local file to send as an attachment" |this| { let _ = this; extras::pick_local_file() };
     }
 }
 
@@ -3715,12 +4060,12 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
                 && !g.chats.is_empty()
                 && g.chats_cached_account.as_deref() == Some(g.active_account_id.as_str())
             {
-                return sorted_chats(g.chats.values().cloned().collect());
+                return g.sorted_snapshot(&g.chats);
             }
             return Vec::new();
         }
         if g.chats_exhausted {
-            return sorted_chats(g.chats.values().cloned().collect());
+            return g.sorted_snapshot(&g.chats);
         }
         g.account_epoch
     };
@@ -3838,13 +4183,7 @@ pub fn chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
         }
         let mut list: Vec<TelegramChat> = g.chats.values().cloned().collect();
         for chat in list.iter_mut() {
-            if let Some(uid_str) = &chat.user_id {
-                if let Ok(uid) = uid_str.parse::<i64>() {
-                    if let Some(st) = g.user_statuses.get(&uid) {
-                        chat.status = Some(st.clone());
-                    }
-                }
-            }
+            g.enrich_chat_meta(chat);
         }
         let snap = if g.authorized
             && !list.is_empty()
@@ -3878,7 +4217,7 @@ pub fn archive_chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     {
         let guard = inner.lock().unwrap();
         if guard.archive_chats_exhausted {
-            return sorted_chats(guard.archived_chats.values().cloned().collect());
+            return guard.sorted_snapshot(&guard.archived_chats);
         }
     }
 
@@ -3925,15 +4264,8 @@ pub fn archive_chats(runtime: &TelegramRuntime) -> Vec<TelegramChat> {
     ) {
         unidtk_api::log(format!("telegram: getChats (archive) failed, the list may be incomplete: {error}"));
     }
-    sorted_chats(
-        inner
-            .lock()
-            .unwrap()
-            .archived_chats
-            .values()
-            .cloned()
-            .collect(),
-    )
+    let guard = inner.lock().unwrap();
+    guard.sorted_snapshot(&guard.archived_chats)
 }
 
 pub fn chat_folders(runtime: &TelegramRuntime) -> TelegramFoldersSnapshot {
@@ -4041,6 +4373,7 @@ pub fn folder_chats(runtime: &TelegramRuntime, folder_id: i32) -> Vec<TelegramCh
             else {
                 continue;
             };
+            g.enrich_chat_meta(&mut chat);
             if let Some(&(order, pinned)) = positions.and_then(|m| m.get(&cid)) {
                 chat.order = order;
                 chat.favorite = pinned;
@@ -4061,6 +4394,7 @@ pub fn folder_chats(runtime: &TelegramRuntime, folder_id: i32) -> Vec<TelegramCh
         .iter()
         .filter_map(|(cid, &(order, pinned))| {
             let mut chat = g.chats.get(cid).or_else(|| g.archived_chats.get(cid))?.clone();
+            g.enrich_chat_meta(&mut chat);
             chat.order = order;
             chat.favorite = pinned;
             Some(chat)
@@ -4569,13 +4903,40 @@ pub fn get_chat_pinned_message(
 }
 
 /// How many pinned messages the pin bar may page through. TDLib keeps the whole
-/// list server-side; the bar only needs the newest few to offer "next pin".
-pub const MAX_PINNED_MESSAGES: u32 = 8;
+/// list server-side; users pin years-old messages, so the walk must reach deep
+/// into the history, not just the newest few.
+pub const MAX_PINNED_MESSAGES: u32 = 500;
+
+/// TDLib caps a single searchChatMessages page at 100 messages.
+const PINNED_PAGE_LIMIT: i64 = 100;
+/// Upper bound on search pages so a broken cursor can never loop forever.
+const PINNED_MAX_PAGES: usize = 40;
+/// Total wall-clock budget for the multi-page pinned walk.
+const PINNED_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+
+/// Pure cursor step for the pinned-message pagination: given one
+/// searchChatMessages reply and the cursor it was requested with, return the
+/// next `from_message_id`, or `None` when the walk must stop.
+///
+/// TDLib quirk: `searchMessagesFilterPinned` may return FEWER messages than the
+/// limit — including an empty `messages` array — on intermediate pages while
+/// `next_from_message_id != 0`, especially when pins are old or sparse in the
+/// chat history. An empty page therefore does NOT terminate the walk; only a
+/// zero or non-advancing cursor does.
+fn next_pinned_cursor(res: &Value, current_from: i64) -> Option<i64> {
+    let next = json_i64(res.get("next_from_message_id")).unwrap_or(0);
+    if next == 0 || next == current_from {
+        None
+    } else {
+        Some(next)
+    }
+}
 
 /// The pinned messages of a chat or forum topic, newest first, for the pin bar's
 /// multi-pin navigation. `getChatPinnedMessage` answers with one message only, so
-/// this asks the pinned search filter — the same query the topic branch of
-/// [`get_chat_pinned_message`] already uses.
+/// this walks the pinned search filter page by page — the same query the topic
+/// branch of [`get_chat_pinned_message`] already uses — because a single search
+/// page can come back empty while older pins still exist further back.
 pub fn get_chat_pinned_messages(
     runtime: &TelegramRuntime,
     chat_id: String,
@@ -4587,52 +4948,90 @@ pub fn get_chat_pinned_messages(
         return Err("Telegram is not authorized".into());
     }
     let cid = parse_chat_id(&chat_id);
-    let limit = clamp_pinned_limit(limit);
-    let mut req = json!({
-        "@type": "searchChatMessages",
-        "chat_id": cid,
-        "query": "",
-        "from_message_id": 0,
-        "offset": 0,
-        "limit": limit,
-        "filter": { "@type": "searchMessagesFilterPinned" }
-    });
-    if let Some(topic_id) = thread_id.filter(|&id| id != 0) {
-        req["topic_id"] = json!({ "@type": "messageTopicForum", "forum_topic_id": topic_id });
-    }
-    match td_request(inner, req, CHAT_PINNED_REQUEST_TIMEOUT) {
-        Ok(res) => {
-            let mut pins: Vec<TelegramMessage> = if let Some(found) = res["messages"].as_array() {
-                let thread = thread_id.filter(|&id| id != 0);
-                let mut guard = inner.lock().unwrap();
-                let mut list: Vec<TelegramMessage> = found
-                    .iter()
-                    .filter(|msg| {
-                        thread.is_none_or(|topic| thread_id_from_message(msg).is_none_or(|id| id == topic))
-                    })
-                    .map(|msg| guard.parse_message(msg))
-                    .collect();
-                list.truncate(limit as usize);
-                list
-            } else {
-                Vec::new()
-            };
-            // `searchChatMessages(searchMessagesFilterPinned)` can briefly return empty right after
-            // `pinChatMessage` while TDLib refreshes its local search index; fall back to
-            // `getChatPinnedMessage` for non-topic chats so the latest pin is never missed.
-            if pins.is_empty() && thread_id.filter(|&id| id != 0).is_none() {
-                if let Ok(Some(latest)) = get_chat_pinned_message(runtime, chat_id, None) {
-                    pins.push(latest);
+    let limit = clamp_pinned_limit(limit) as usize;
+    let thread = thread_id.filter(|&id| id != 0);
+    let started = Instant::now();
+    let mut pins: Vec<TelegramMessage> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut from_message_id: i64 = 0;
+    let mut pages = 0usize;
+    let mut first_error: Option<String> = None;
+
+    while pins.len() < limit && pages < PINNED_MAX_PAGES && started.elapsed() < PINNED_TOTAL_BUDGET {
+        pages += 1;
+        let mut req = json!({
+            "@type": "searchChatMessages",
+            "chat_id": cid,
+            "query": "",
+            "from_message_id": from_message_id,
+            "offset": 0,
+            "limit": PINNED_PAGE_LIMIT,
+            "filter": { "@type": "searchMessagesFilterPinned" }
+        });
+        if let Some(topic_id) = thread {
+            req["topic_id"] = json!({ "@type": "messageTopicForum", "forum_topic_id": topic_id });
+        }
+        let remaining = PINNED_TOTAL_BUDGET.saturating_sub(started.elapsed());
+        let page_timeout = CHAT_PINNED_REQUEST_TIMEOUT.min(remaining.max(Duration::from_secs(1)));
+        match td_request(inner, req, page_timeout) {
+            Ok(res) => {
+                if let Some(found) = res["messages"].as_array() {
+                    let mut guard = inner.lock().unwrap();
+                    for msg in found {
+                        // Topic filter is a safety net on top of the server-side
+                        // topic_id: never drop a pin that carries no topic id,
+                        // and never mix in pins of a different forum topic.
+                        if let Some(topic) = thread {
+                            if let Some(id) = thread_id_from_message(msg) {
+                                if id != topic {
+                                    continue;
+                                }
+                            }
+                        }
+                        let id = msg.get("id").map(td_id_to_string).unwrap_or_default();
+                        if id.is_empty() || !seen.insert(id) {
+                            continue;
+                        }
+                        pins.push(guard.parse_message(msg));
+                        if pins.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                match next_pinned_cursor(&res, from_message_id) {
+                    Some(next) => from_message_id = next,
+                    None => break,
                 }
             }
-            Ok(pins)
-        }
-        Err(err) if is_no_pinned_message_error(&err) => Ok(Vec::new()),
-        Err(err) => {
-            throttle_pin_error_log(inner, &chat_id, &err);
-            Err(format!("pinned message lookup failed: {err}"))
+            Err(err) if is_no_pinned_message_error(&err) => break,
+            Err(err) => {
+                if pages == 1 && pins.is_empty() {
+                    first_error = Some(err);
+                } else {
+                    // Later page failed after useful pins were collected:
+                    // return the partial list instead of masking it as an error.
+                    throttle_pin_error_log(inner, &chat_id, &err);
+                }
+                break;
+            }
         }
     }
+
+    if let Some(err) = first_error {
+        throttle_pin_error_log(inner, &chat_id, &err);
+        return Err(format!("pinned message lookup failed: {err}"));
+    }
+
+    // `searchChatMessages(searchMessagesFilterPinned)` can briefly return empty
+    // right after `pinChatMessage` while TDLib refreshes its local search index;
+    // fall back to `getChatPinnedMessage` for non-topic chats so the latest pin
+    // is never missed.
+    if pins.is_empty() && thread.is_none() {
+        if let Ok(Some(latest)) = get_chat_pinned_message(runtime, chat_id, None) {
+            pins.push(latest);
+        }
+    }
+    Ok(pins)
 }
 
 /// A client-supplied page size never asks TDLib for an unbounded pinned list.
@@ -4725,7 +5124,8 @@ pub fn messages_around(
             "forum_topic_id": topic_id,
             "from_message_id": mid,
             "offset": offset,
-            "limit": effective_limit
+            "limit": effective_limit,
+            "only_local": false
         }),
         None => json!({
             "@type": "getChatHistory",
@@ -4737,7 +5137,10 @@ pub fn messages_around(
         }),
     };
 
-    let response = td_request(inner, request, Duration::from_secs(5))?;
+    // Jumping to a years-old pinned message must load it from the Telegram
+    // servers (only_local: false above); a cold server fetch can take far
+    // longer than the usual 5s local-history round trip.
+    let response = td_request(inner, request, Duration::from_secs(20))?;
     let mut g = inner.lock().unwrap();
     let rows = g.parse_messages(&response).ok_or("Unexpected Telegram history response")?;
     Ok(match thread {
@@ -5607,6 +6010,11 @@ fn chat_supergroup_id(raw: &Value) -> Option<i64> {
         .then(|| json_i64(raw.pointer("/type/supergroup_id"))).flatten().filter(|id| *id > 0)
 }
 
+fn chat_basic_group_id(raw: &Value) -> Option<i64> {
+    (raw.pointer("/type/@type").and_then(Value::as_str) == Some("chatTypeBasicGroup"))
+        .then(|| json_i64(raw.pointer("/type/basic_group_id"))).flatten().filter(|id| *id > 0)
+}
+
 fn group_full_links(full: &Value) -> (Option<i64>, Option<i64>) {
     (
         json_i64(full.get("community_id")).filter(|id| *id != 0),
@@ -6445,6 +6853,12 @@ pub fn switch_account(
         inner.messages.clear();
         inner.users.clear();
         inner.user_statuses.clear();
+        inner.basic_group_members.clear();
+        inner.supergroup_members.clear();
+        inner.chat_online_counts.clear();
+        inner.chat_basic_group_ids.clear();
+        inner.chat_supergroup_ids.clear();
+        inner.basic_group_chats.clear();
         inner.chat_titles_by_id.clear();
         inner.cached_only_ids.clear();
         inner.chats_cached_account = None;
@@ -6519,6 +6933,12 @@ pub fn add_account(runtime: &TelegramRuntime) -> Result<TelegramStatus, String> 
         inner.messages.clear();
         inner.users.clear();
         inner.user_statuses.clear();
+        inner.basic_group_members.clear();
+        inner.supergroup_members.clear();
+        inner.chat_online_counts.clear();
+        inner.chat_basic_group_ids.clear();
+        inner.chat_supergroup_ids.clear();
+        inner.basic_group_chats.clear();
         inner.chat_titles_by_id.clear();
         inner.cached_only_ids.clear();
         inner.chats_cached_account = None;
@@ -6803,6 +7223,7 @@ fn parse_chat(chat: &Value) -> TelegramChat {
         status: None,
         is_forum,
         member_count,
+        online_member_count: None,
         linked_community_id,
         has_subchats,
         pinned_message_id,
@@ -8010,7 +8431,7 @@ impl TelegramModule {
         if g.chats.is_empty() {
             return Vec::new();
         }
-        sorted_chats(g.chats.values().cloned().collect())
+        g.sorted_snapshot(&g.chats)
     }
 
     fn cached_folders_snapshot(&self) -> TelegramFoldersSnapshot {
@@ -8204,10 +8625,178 @@ mod tests {
 
     #[test]
     fn pinned_page_size_is_always_bounded() {
+        assert_eq!(MAX_PINNED_MESSAGES, 500);
         assert_eq!(clamp_pinned_limit(None), MAX_PINNED_MESSAGES);
         assert_eq!(clamp_pinned_limit(Some(0)), MAX_PINNED_MESSAGES);
         assert_eq!(clamp_pinned_limit(Some(3)), 3);
         assert_eq!(clamp_pinned_limit(Some(500)), MAX_PINNED_MESSAGES);
+        assert_eq!(clamp_pinned_limit(Some(501)), MAX_PINNED_MESSAGES);
+        assert_eq!(clamp_pinned_limit(Some(u32::MAX)), MAX_PINNED_MESSAGES);
+    }
+
+    #[test]
+    fn pinned_pagination_continues_past_empty_pages_and_stops_on_stale_cursors() {
+        // TDLib quirk: an empty page with a nonzero next cursor must NOT stop
+        // the walk — old pins live further back in the history.
+        let empty_page = json!({"@type":"foundChatMessages","messages":[],"next_from_message_id":500});
+        assert_eq!(next_pinned_cursor(&empty_page, 0), Some(500));
+        // Integer and string cursors both parse.
+        let str_page = json!({"messages":[],"next_from_message_id":"700"});
+        assert_eq!(next_pinned_cursor(&str_page, 500), Some(700));
+        // Zero cursor: no more results.
+        let last_page = json!({"messages":[],"next_from_message_id":0});
+        assert_eq!(next_pinned_cursor(&last_page, 700), None);
+        // Non-advancing cursor: stop instead of looping forever.
+        let stale = json!({"messages":[],"next_from_message_id":700});
+        assert_eq!(next_pinned_cursor(&stale, 700), None);
+        // Missing cursor field means stop.
+        assert_eq!(next_pinned_cursor(&json!({"messages":[]}), 100), None);
+    }
+
+    #[test]
+    fn meta_full_extra_round_trips_kind_and_group_id() {
+        let extra = meta_full_extra(EXTRA_META_KIND_SUPER, 42);
+        let (kind, id) = decode_meta_full_extra(&json!({"@extra": extra})).unwrap();
+        assert_eq!(kind, EXTRA_META_KIND_SUPER);
+        assert_eq!(id, 42);
+        let basic = meta_full_extra(EXTRA_META_KIND_BASIC, 7);
+        assert_eq!(decode_meta_full_extra(&json!({"@extra": basic})), Some((EXTRA_META_KIND_BASIC, 7)));
+        // Ordinary waiter extras and missing extras are not metadata tags.
+        assert!(decode_meta_full_extra(&json!({"@extra": 5})).is_none());
+        assert!(decode_meta_full_extra(&json!({"@extra": EXTRA_MY_USER})).is_none());
+        assert!(decode_meta_full_extra(&json!({})).is_none());
+    }
+
+    #[test]
+    fn group_updates_refresh_member_and_online_counts() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        let mut bg_chat = TelegramChat::default();
+        bg_chat.id = "-100".into();
+        bg_chat.kind = "group".into();
+        inner.chats.insert("-100".into(), bg_chat);
+        inner.chat_basic_group_ids.insert("-100".into(), 7);
+        inner.basic_group_chats.insert(7, "-100".into());
+
+        let mut sg_chat = TelegramChat::default();
+        sg_chat.id = "-200".into();
+        sg_chat.kind = "supergroup".into();
+        inner.chats.insert("-200".into(), sg_chat);
+        inner.chat_supergroup_ids.insert("-200".into(), 42);
+        inner.supergroup_chats.insert(42, "-200".into());
+
+        inner.handle_update(json!({"@type":"updateBasicGroup","basic_group":{"id":7,"member_count":123}}));
+        assert_eq!(inner.basic_group_members.get(&7), Some(&123));
+        assert_eq!(inner.chats["-100"].member_count, Some(123));
+
+        inner.handle_update(json!({"@type":"updateSupergroup","supergroup":{"id":42,"is_forum":true,"member_count":456}}));
+        assert_eq!(inner.supergroup_members.get(&42), Some(&456));
+        assert_eq!(inner.chats["-200"].member_count, Some(456));
+        assert_eq!(inner.chats["-200"].is_forum, Some(true));
+
+        inner.handle_update(json!({"@type":"updateSupergroupFullInfo","supergroup_id":42,
+            "supergroup_full_info":{"member_count":789}}));
+        assert_eq!(inner.supergroup_members.get(&42), Some(&789));
+        assert_eq!(inner.chats["-200"].member_count, Some(789));
+
+        inner.handle_update(json!({"@type":"updateChatOnlineMemberCount","chat_id":-200,"online_member_count":17}));
+        assert_eq!(inner.chat_online_counts.get("-200"), Some(&17));
+        assert_eq!(inner.chats["-200"].online_member_count, Some(17));
+
+        // Direct fire-and-forget replies (no @extra waiter) are handled too.
+        inner.handle_update(json!({"@type":"basicGroup","id":7,"member_count":130}));
+        assert_eq!(inner.chats["-100"].member_count, Some(130));
+        inner.handle_update(json!({"@type":"supergroup","id":42,"member_count":900}));
+        assert_eq!(inner.chats["-200"].member_count, Some(900));
+
+        // A direct full-info reply is attributed via the tagged @extra.
+        let extra = meta_full_extra(EXTRA_META_KIND_SUPER, 42);
+        inner.handle_update(json!({"@type":"supergroupFullInfo","@extra":extra,"member_count":950}));
+        assert_eq!(inner.chats["-200"].member_count, Some(950));
+    }
+
+    #[test]
+    fn basic_group_full_info_member_list_is_only_a_fallback_count() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        let mut chat = TelegramChat::default();
+        chat.id = "-100".into();
+        inner.chats.insert("-100".into(), chat);
+        inner.chat_basic_group_ids.insert("-100".into(), 7);
+        inner.basic_group_chats.insert(7, "-100".into());
+
+        inner.handle_update(json!({"@type":"updateBasicGroupFullInfo","basic_group_id":7,
+            "basic_group_full_info":{"members":[{},{},{}]}}));
+        assert_eq!(inner.basic_group_members.get(&7), Some(&3));
+        assert_eq!(inner.chats["-100"].member_count, Some(3));
+
+        // An explicit count wins; later full-info updates must not shrink it.
+        inner.handle_update(json!({"@type":"updateBasicGroup","basic_group":{"id":7,"member_count":55}}));
+        inner.handle_update(json!({"@type":"updateBasicGroupFullInfo","basic_group_id":7,
+            "basic_group_full_info":{"members":[{}]}}));
+        assert_eq!(inner.chats["-100"].member_count, Some(55));
+
+        // Empty members array proves nothing.
+        let mut inner2 = TelegramInner::mock_with_config(&TelegramConfig::default());
+        inner2.handle_update(json!({"@type":"updateBasicGroupFullInfo","basic_group_id":9,
+            "basic_group_full_info":{"members":[]}}));
+        assert!(inner2.basic_group_members.get(&9).is_none());
+    }
+
+    #[test]
+    fn user_status_updates_reach_private_chats() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        let mut chat = TelegramChat::default();
+        chat.id = "5".into();
+        chat.kind = "private".into();
+        chat.user_id = Some("99".into());
+        inner.chats.insert("5".into(), chat);
+
+        inner.handle_update(json!({"@type":"updateUserStatus","user_id":99,
+            "status":{"@type":"userStatusOnline"}}));
+        assert_eq!(inner.user_statuses.get(&99).map(String::as_str), Some("online"));
+        assert_eq!(inner.chats["5"].status.as_deref(), Some("online"));
+
+        inner.handle_update(json!({"@type":"updateUserStatus","user_id":99,
+            "status":{"@type":"userStatusOffline","was_online":1700000000}}));
+        assert_eq!(inner.chats["5"].status.as_deref(), Some("was_online:1700000000"));
+
+        // A direct getUser reply refreshes the chat status through cache_user.
+        inner.handle_update(json!({"@type":"user","id":99,"first_name":"A",
+            "status":{"@type":"userStatusRecently"}}));
+        assert_eq!(inner.chats["5"].status.as_deref(), Some("recently"));
+    }
+
+    #[test]
+    fn chat_snapshots_are_enriched_from_metadata_maps() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        let mut chat = TelegramChat::default();
+        chat.id = "-100".into();
+        inner.chats.insert("-100".into(), chat);
+        inner.chat_basic_group_ids.insert("-100".into(), 7);
+        inner.basic_group_members.insert(7, 321);
+        inner.chat_online_counts.insert("-100".into(), 12);
+
+        let snap = inner.sorted_snapshot(&inner.chats);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].member_count, Some(321));
+        assert_eq!(snap[0].online_member_count, Some(12));
+    }
+
+    #[test]
+    fn new_chat_records_group_ids_and_enriches_member_count() {
+        let mut inner = TelegramInner::mock_with_config(&TelegramConfig::default());
+        inner.basic_group_members.insert(7, 88);
+        inner.handle_update(json!({"@type":"updateNewChat","chat":{
+            "id":-100,"title":"G","type":{"@type":"chatTypeBasicGroup","basic_group_id":7},
+            "positions":[],"unread_count":0}}));
+        assert_eq!(inner.chat_basic_group_ids.get("-100"), Some(&7));
+        assert_eq!(inner.basic_group_chats.get(&7).map(String::as_str), Some("-100"));
+        assert_eq!(inner.chats["-100"].member_count, Some(88));
+
+        inner.handle_update(json!({"@type":"updateNewChat","chat":{
+            "id":-200,"title":"S","type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":true},
+            "positions":[],"unread_count":0}}));
+        assert_eq!(inner.chat_supergroup_ids.get("-200"), Some(&42));
+        assert_eq!(inner.supergroup_chats.get(&42).map(String::as_str), Some("-200"));
     }
 
     #[test]
@@ -8425,6 +9014,7 @@ mod tests {
             status: None,
             is_forum: None,
             member_count: None,
+            online_member_count: None,
             linked_community_id: None,
             has_subchats: None,
             pinned_message_id: None,
@@ -8466,6 +9056,7 @@ mod tests {
             status: None,
             is_forum: None,
             member_count: None,
+            online_member_count: None,
             linked_community_id: None,
             has_subchats: None,
             pinned_message_id: None,
@@ -8752,8 +9343,7 @@ impl unidtk_api::Module for TelegramModule {
                 | "telegram_get_config"
                 | "telegram_list_accounts"
                 | "telegram_open_file"
-                | "telegram_reveal_file"
-                | "telegram_pick_file" => self.dispatch_command(cmd, args),
+                | "telegram_reveal_file" => self.dispatch_command(cmd, args),
                 "telegram_send_chat_action" => {
                     if let Some(res) = host.try_call_if_running(cmd, args, Duration::from_secs(3), false) {
                         Some(res)
@@ -8809,6 +9399,12 @@ impl unidtk_api::Module for TelegramModule {
                     } else {
                         self.dispatch_command(cmd, args)
                     }
+                }
+                "telegram_get_chat_pinned_messages" => {
+                    // Multi-page server walk: up to 25s of search pages plus a
+                    // getChatPinnedMessage fallback can outlast the default 30s
+                    // RPC timeout, so this command gets a longer leash.
+                    Some(host.call_rpc_with_timeout(cmd, args, Duration::from_secs(90)))
                 }
                 _ => {
                     if cmd == "telegram_open_chat" {

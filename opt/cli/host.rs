@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{json, Value};
-#[path = "../../core/desktop/protocol.rs"]
+#[path = "../../core/ui/protocol.rs"]
 mod protocol;
 
 pub fn host_cmd(args: &[String]) -> Result<String, String> {
@@ -58,13 +58,13 @@ fn parse_bench_args(args: &[String]) -> Result<(u64, bool), String> {
 fn run() -> Result<String, String> {
     if request(json!({ "cmd": "ping" })).is_ok() { return Err("a native host is already listening".into()); }
     let install = super::install_dir();
-    let exe = install.join("unidtk-desktop.exe");
+    let exe = install.join("unidtk-ui.exe");
     if !exe.is_file() { return Err(format!("{} is missing; run udtk build", exe.display())); }
     let mut child = super::spawn_detached(std::process::Command::new(&exe).current_dir(&install).creation_flags(super::NO_WINDOW))
         .map_err(|e| format!("start native host: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { return Err(format!("native host exited: {status}; see {}", unidtk_api::paths::logs_dir().join("unidtk-desktop.log").display())); }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { return Err(format!("native host exited: {status}; see {}", unidtk_api::paths::logs_dir().join("unidtk-ui.log").display())); }
         if let Ok(ping) = request(json!({ "cmd": "ping" })) {
             if ping["pid"] == child.id() && ping["attached"] == true { return Ok(format!("native host started: {ping}")); }
         }
@@ -181,7 +181,7 @@ pub fn doctor(args: &[String]) -> Result<String, String> {
         if hit["in_region"] != false { return Err(format!("blank desktop is intercepted: {hit}")); }
         out.push_str("  [OK] blank desktop point is outside the native input region\n");
         let original = resolve_endpoint()?;
-        let exe = super::install_dir().join("unidtk-desktop.exe");
+        let exe = super::install_dir().join("unidtk-ui.exe");
         let mut duplicate = super::spawn_detached(std::process::Command::new(&exe).creation_flags(super::NO_WINDOW)).map_err(|e| e.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -400,7 +400,7 @@ fn pid_is_live_desktop_host(pid: u32) -> bool {
         std::path::Path::new(&path)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("unidtk-desktop.exe"))
+            .is_some_and(|name| name.eq_ignore_ascii_case("unidtk-ui.exe"))
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "unidtk-ui-mp3-player"
+version = "0.1.0"
+edition = "2021"
+description = "The music player's native half: its card, library, settings and graph on the Rune desk"
+
+# A module's native half depends on the shell's widget contract (`unidtk-ui`) and on its
+# own backend crate only, never on another module (r[modules.contract-only]).
+
+[lib]
+name = "unidtk_ui_mp3_player"
+path = "lib.rs"
+
+[dependencies]
+unidtk-ui = { path = "../../../core/ui" }
+rune = { workspace = true }
+serde_json = "1"

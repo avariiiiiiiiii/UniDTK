@@ -17,7 +17,7 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | File | Role |
 | :--- | :--- |
 | [modules/micrographics/rust/micrographics.rs](../../modules/micrographics/rust/micrographics.rs) | The module: fetching, caching, the refresh thread, and the door handler. |
-| [modules/micrographics/native/lib.rs](../../modules/micrographics/native/lib.rs) | The native Rune desk half: token building, cell layout, pill backdrops, and event subscriptions. |
+| [modules/micrographics/ui/lib.rs](../../modules/micrographics/ui/lib.rs) | The native Rune desk half: token building, cell layout, pill backdrops, and event subscriptions. |
 | [modules/micrographics/metadata.json](../../modules/micrographics/metadata.json) | Module declaration: `backend: true`, `singleton: true`, the tints, and the `mgLayout` look option. |
 | [core/kernel/platform/windows/weather_location.rs](../../core/kernel/platform/windows/weather_location.rs) | The kernel side of the permission request: native Win32 foreground consent host window and WinRT `Geolocator::RequestAccessAsync`. |
 | [core/kernel/command_inventory.rs](../../core/kernel/command_inventory.rs) | Declares the kernel's `weather_location_request` as write; `weather_current` is in the module's own table. |
@@ -255,7 +255,7 @@ The reason is in the comment on `stop`. `ureq` has no cancellation, so a join co
 
 ## Tests and checks
 
-`micrographics.rs` holds 59 `#[test]` functions covering provider order and cooldowns, place-name matching, Open-Meteo field rules, permission revocation, restart restore, route changes, and non-blocking shutdown. Native composition and routing tests live in `modules/micrographics/native/` (the legacy WebView2 `modules/micrographics/tests/` scripts were retired in session 162).
+`micrographics.rs` holds 59 `#[test]` functions covering provider order and cooldowns, place-name matching, Open-Meteo field rules, permission revocation, restart restore, route changes, and non-blocking shutdown. Native composition and routing tests live in `modules/micrographics/ui/` (the legacy WebView2 `modules/micrographics/tests/` scripts were retired in session 162).
 
 ---
 

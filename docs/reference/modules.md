@@ -11,13 +11,12 @@ A module lives in `modules/<id>/`:
 ```text
 modules/<id>/
   rust/      crate unidtk-mod-<id>: the backend half
-  ui/        widget.js + metadata.json + icon.svg: the interface half
-  native/    crate unidtk-native-<id>: the widget on the native desk (shell.md)
+  ui/        crate unidtk-ui-<id>: the widget on the native desk (shell.md)
   helper/    optional second binary (vpn-helper.exe for vpn)
   tests/     the module's own tests
 ```
 
-The halves of one feature are never split across modules. A module without a backend has no `rust/` (today that is `clock`), and a module the native desk does not draw yet has no `native/`. `metadata.json` serves both interfaces. Built-in modules ship inside the application resources; there is no user `mods/` directory.
+The halves of one feature are never split across modules. A module without a backend has no `rust/` (today that is `clock`), and a module the native desk does not draw yet has no `ui/`. `metadata.json` serves both interfaces. Built-in modules ship inside the application resources; there is no user `mods/` directory.
 
 The modules are `clock`, `explorer`, `glyph-bar`, `micrographics`, `mp3-player`, `telegram`, and `vpn`. Each one is described in [modules/](../modules/README.md).
 
@@ -29,7 +28,7 @@ Modules are compiled crates, linked into the application. There are no dynamic p
 
 r[modules.contract-only]
 
-A module's backend crate (`rust/`) depends on `unidtk-api` and never on the kernel crate. Tauri host types (`AppHandle`, `Emitter`, `async_runtime`) are allowed, because a module that owns its own runtime needs them. A module's native half (`native/`) depends on the shell's widget contract (`unidtk-shell`) and on its own backend crate only ([shell.widget-contract](shell.md#r-shell.widget-contract)). `lint_modules_integrity()` in `toolchain/build.rs` fails the build when either is broken.
+A module's backend crate (`rust/`) depends on `unidtk-api` and never on the kernel crate. Tauri host types (`AppHandle`, `Emitter`, `async_runtime`) are allowed, because a module that owns its own runtime needs them. A module's native half (`ui/`) depends on the shell's widget contract (`unidtk-ui`) and on its own backend crate only ([shell.widget-contract](shell.md#r-shell.widget-contract)). `lint_modules_integrity()` in `toolchain/build.rs` fails the build when either is broken.
 
 r[modules.no-module-to-module]
 

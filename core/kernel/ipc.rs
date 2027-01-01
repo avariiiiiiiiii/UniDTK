@@ -876,8 +876,27 @@ fn handle_start_menu_list(_server: &IpcServer, _args: &Args) -> Result<serde_jso
 }
 
 fn handle_launch_shortcut(_server: &IpcServer, args: &Args) -> Result<serde_json::Value, String> {
+    let target = string_arg(args, "target")?;
     let launch_args = args.get("args").and_then(|v| v.as_str()).unwrap_or("");
-    crate::start_menu::launch(string_arg(args, "target")?, launch_args)?;
+    #[cfg(windows)]
+    {
+        // A folder — or a bare explorer.exe — launched through ShellExecuteW would
+        // open Windows' own Explorer. While the explorer module runs, folders stay
+        // inside the shell; `open_explorer_at` itself falls back to the standard
+        // explorer.exe when the module is disabled, so that case is unchanged.
+        let path = std::path::Path::new(target);
+        let is_dir = path.is_dir();
+        let bare_explorer = path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+            && (launch_args.is_empty() || std::path::Path::new(launch_args).is_dir());
+        if is_dir || bare_explorer {
+            let open_at = if is_dir { target } else { launch_args };
+            crate::open_explorer_at(&_server.app, &_server.db, Some(open_at.to_string()));
+            return Ok(serde_json::Value::Null);
+        }
+    }
+    crate::start_menu::launch(target, launch_args)?;
     Ok(serde_json::Value::Null)
 }
 

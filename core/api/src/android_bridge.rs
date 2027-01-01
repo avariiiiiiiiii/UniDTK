@@ -47,6 +47,21 @@ pub trait AndroidPlatform: Send + Sync {
     fn get_clipboard_text(&self) -> String;
     fn set_clipboard_text(&self, text: &str) -> bool;
 
+    // -- OTA updates (self-update) --
+    /// Version code of the installed launcher package, 0 when unreadable.
+    fn app_version_code(&self) -> u32 {
+        0
+    }
+    /// Whether the user granted "Install unknown apps" for this package (API 26+; true below).
+    fn can_request_package_installs(&self) -> bool {
+        false
+    }
+    /// Installs a staged APK that lives under the app's filesDir or cacheDir.
+    /// Ok("ok") / Ok("permission_required") / Err("error:...") from the Kotlin bridge.
+    fn install_apk(&self, _path: &str) -> Result<String, String> {
+        Err("APK install is unavailable".into())
+    }
+
     // -- VPN (modules/vpn) --
     /// Returns `"ok"`, `"consent_required"`, or `"error:..."`.
     fn start_vpn(&self, config_json: &str) -> String;

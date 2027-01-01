@@ -38,7 +38,7 @@ desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "
 # text/edit/selection, SVG/image codecs, media, virtual-list, layer-effects, uber-shaders,
 # and memory-inspect, while omitting desktop-shell (tray/print/spotlight/open-path),
 # terminal-grid, css-grid, app-drag, animated-icons, Windows UIA COM, and duplicate embedded fonts.
-unidtk-desktop = [
+unidtk-ui = [
   "a11y-tree",
   "animated",
   "bmp",

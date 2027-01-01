@@ -247,12 +247,13 @@ pub(crate) fn open_explorer_at(_app: &KernelHandle, db: &UniDtkDatabase, path: O
 /// the app trusts, and `tg:` is handed to the Telegram widget instead of the system handler; a
 /// local target must be an absolute path. Nothing here takes a raw message-derived string to
 /// `ShellExecuteW` without the scheme check.
-pub(crate) fn open_path_at(_app: &KernelHandle, target: String) -> Result<(), String> {
+pub(crate) fn open_path_at(app: &KernelHandle, target: String) -> Result<(), String> {
     if target.is_empty() || target.chars().any(|c| c.is_control()) {
         return Err("empty or malformed target".into());
     }
     if let Some((scheme, _)) = target.split_once(':') {
-        let scheme_ok = !scheme.is_empty()
+        // A single ASCII letter (`C:\...`) is a Windows drive prefix, not a URI scheme.
+        let scheme_ok = scheme.len() > 1
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
@@ -273,6 +274,15 @@ pub(crate) fn open_path_at(_app: &KernelHandle, target: String) -> Result<(), St
     }
     if !std::path::Path::new(&target).is_absolute() {
         return Err("a local target must be an absolute path".into());
+    }
+    // ShellExecuteW on a directory launches Windows' own explorer.exe. While the
+    // explorer module runs, folders open inside the shell instead; when it is
+    // disabled, `open_explorer_at` itself falls back to the standard explorer.exe.
+    if std::path::Path::new(&target).is_dir() {
+        if let Some(db) = app.db() {
+            open_explorer_at(app, &db, Some(target));
+            return Ok(());
+        }
     }
     start_menu::launch(&target, "")
 }
@@ -473,12 +483,6 @@ pub fn run_windows(table: &str) {
         log_line(format!("startup: state events init failed: {err}"));
         return;
     }
-    hotkeys::register_module_hotkeys(
-        registry
-            .in_start_order()
-            .iter()
-            .flat_map(|module| module.hotkeys()),
-    );
     app.set_registry(registry.clone());
 
     unidtk_api::set_emitter(|event, payload| {
@@ -542,6 +546,18 @@ pub fn run_windows(table: &str) {
     log_line("setup: desk_host=native");
     let disabled_mods = disabled_module_set(&app);
 
+    // Only enabled modules intercept their hotkeys; a disabled module's keys stay
+    // with Windows (Win+E opens the standard explorer.exe again). The kernel filters
+    // by the stored disabled list, never by naming a module (`r[kernel.core-invisible]`);
+    // enabling a module later registers its specs through `set_module_hotkeys_enabled`.
+    hotkeys::register_module_hotkeys(
+        registry
+            .in_start_order()
+            .iter()
+            .filter(|module| !disabled_mods.contains(module.id()))
+            .flat_map(|module| module.hotkeys()),
+    );
+
     for module in registry.in_start_order() {
         let id = module.id();
         if let Err(err) = module.init(module_context(&app, module, !disabled_mods.contains(id))) {
@@ -570,12 +586,9 @@ pub fn run_windows(table: &str) {
         });
     }
 
-    thread::spawn(|| {
-        match explorer::registry::install_as_default_file_manager() {
-            Ok(()) => log_line("setup: registry overlay installed"),
-            Err(e) => log_line(format!("setup: registry overlay failed: {e}")),
-        }
-    });
+    // The HKCU default-file-manager override is owned by the explorer module's
+    // lifecycle (init/resume/suspend), which respects the disabled list; the kernel
+    // never installs it unconditionally (`r[kernel.core-invisible]`).
 
     hotkeys::init();
     input::start_native_listeners();

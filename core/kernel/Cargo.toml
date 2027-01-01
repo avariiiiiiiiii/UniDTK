@@ -1,6 +1,6 @@
 [package]
 name = "unidtk-kernel"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "The invisible UniDTK microkernel shared by the Windows service binary and the Android in-process launcher"
 # `main.rs` beside `lib.rs` is the `unidtk` Windows binary of the application package
@@ -28,6 +28,12 @@ crossbeam-channel = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "5"
 base64 = "0.22"
+# OTA HTTPS + Ed25519 + SHA-256 are needed on BOTH Windows and Android
+# (pure-Rust/rustls, zero OpenSSL), so they stay in shared dependencies.
+ureq = { version = "2", features = ["socks-proxy"] }
+ring = "0.17"
+sha2 = "0.10"
+url = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 rune-core = { path = "../rune/rune-core" }
@@ -35,11 +41,7 @@ libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
-ureq = { version = "2", features = ["socks-proxy"] }
 png = "0.18"
-ring = "0.17"
-sha2 = "0.10"
-url = "2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"

@@ -82,14 +82,14 @@ jobs:
           for manifest in [
               "toolchain/Cargo.toml",
               "core/kernel/Cargo.toml",
-              "core/desktop/Cargo.toml",
+              "core/ui/Cargo.toml",
           ]:
               bump_cargo(manifest)
 
           # Sync Cargo.lock package versions for the three core manifests.
           lock_p = pathlib.Path("Cargo.lock")
           lock = lock_p.read_text(encoding="utf-8")
-          for pkg in ["unidtk", "unidtk-kernel", "unidtk-shell"]:
+          for pkg in ["unidtk", "unidtk-kernel", "unidtk-ui"]:
               lock = re.sub(
                   rf'(\[\[package\]\]\nname = "{re.escape(pkg)}"\nversion = ")[^"]+(")',
                   rf'\g<1>{ver}\g<2>',
@@ -134,7 +134,7 @@ jobs:
 
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add toolchain/Cargo.toml core/kernel/Cargo.toml core/desktop/Cargo.toml Cargo.lock toolchain/windows/installer.nsi toolchain/android/AndroidManifest.xml
+            git add toolchain/Cargo.toml core/kernel/Cargo.toml core/ui/Cargo.toml Cargo.lock toolchain/windows/installer.nsi toolchain/android/AndroidManifest.xml
             if ! git diff --cached --quiet; then
               git commit -m "chore(release): v${VERSION}"
               git push origin HEAD:main
@@ -402,7 +402,12 @@ jobs:
           Copy-Item $setupVersioned $setupStable -Force
           [IO.File]::WriteAllText($keyPath, $env:OTA_SIGNING_KEY.Trim(), (New-Object System.Text.UTF8Encoding($false)))
           try {
-            $signArgs = @("ota", "sign", $setupVersioned, "--version", $env:REL_VERSION, "--key", $keyPath, "--out", $manifest)
+            # Dual-platform manifest: the same Ed25519 signature covers the Windows
+            # installer and the Android APK (unidtk-ota-v2 payload).
+            $am = Get-Content "toolchain/android/AndroidManifest.xml" -Raw
+            $vc = [int][regex]::Match($am, 'android:versionCode="(\d+)"').Groups[1].Value
+            if ($vc -le 0) { throw "could not parse android:versionCode from AndroidManifest.xml" }
+            $signArgs = @("ota", "sign", $setupVersioned, "--version", $env:REL_VERSION, "--key", $keyPath, "--out", $manifest, "--android", $apk, "--android-version-code", "$vc")
             if (![string]::IsNullOrWhiteSpace($env:REL_NOTES)) {
               $signArgs += @("--notes", $env:REL_NOTES)
             }

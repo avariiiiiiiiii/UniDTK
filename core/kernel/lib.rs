@@ -1,5 +1,5 @@
 //! `unidtk-kernel`: the single shared microkernel library compiled once for both
-//! Windows (`core/kernel/main.rs` -> `unidtk.exe`) and Android (`core/desktop/android_main.rs`
+//! Windows (`core/kernel/main.rs` -> `unidtk.exe`) and Android (`core/ui/android_main.rs`
 //! -> `libunidtk_android.so`).
 //!
 //! All cross-platform kernel subsystems live directly in `core/kernel/*.rs` and are declared
@@ -24,7 +24,6 @@ mod module_db;
 mod module_settings;
 mod module_store;
 mod module_table;
-#[cfg(windows)]
 mod ota_manifest;
 mod panic_hook;
 pub mod platform;
@@ -145,6 +144,11 @@ pub(crate) fn apply_module_enabled(
     } else {
         module.suspend()?;
     }
+    // The module's hotkeys follow its enabled state: a disabled module's keys stay
+    // with Windows. Module-agnostic — any module's specs, never a named module
+    // (`r[kernel.core-invisible]`).
+    #[cfg(windows)]
+    crate::hotkeys::set_module_hotkeys_enabled(module.hotkeys(), enabled);
     disabled.retain(|m| m != id);
     if !enabled {
         disabled.push(id.to_string());

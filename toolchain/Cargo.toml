@@ -1,18 +1,18 @@
 [package]
 name = "unidtk"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 build = "build.rs"
 
 # Single manifest for the whole application: the native headless kernel (`unidtk`),
-# the native Rune desktop host (`unidtk-desktop`), the CLI debug bridge (`udtk`),
+# the native Rune desktop host (`unidtk-ui`), the CLI debug bridge (`udtk`),
 # the elevated VPN helper (`vpn-helper`), and the Android single-process launcher
 # library (`libunidtk_android.so`). Zero Tauri, zero WebView2, zero Gradle.
 
 [lib]
 name = "unidtk_android"
 crate-type = ["cdylib", "rlib"]
-path = "../core/desktop/android_main.rs"
+path = "../core/ui/android_main.rs"
 
 [[bin]]
 name = "unidtk"
@@ -27,8 +27,8 @@ name = "vpn-helper"
 path = "../modules/vpn/helper/main.rs"
 
 [[bin]]
-name = "unidtk-desktop"
-path = "../core/desktop/main.rs"
+name = "unidtk-ui"
+path = "../core/ui/main.rs"
 
 [[bin]]
 name = "unidtk-tg-worker"
@@ -41,18 +41,18 @@ serde_json = "1"
 # The stable module contract and unified core libraries (kernel + native Rune shell).
 unidtk-api = { path = "../core/api" }
 unidtk-kernel = { path = "../core/kernel" }
-unidtk-shell = { path = "../core/desktop" }
+unidtk-ui = { path = "../core/ui" }
 # The native UI engine, our copy of Rune (core/rune/UPSTREAM.md).
 rune = { workspace = true }
 # The modules' native halves, auto-registered via OUT_DIR/widgets.rs in both
-# core/desktop/main.rs (Windows) and core/desktop/android_main.rs (Android).
-unidtk-native-clock = { path = "../modules/clock/native" }
-unidtk-native-glyph-bar = { path = "../modules/glyph-bar/native" }
-unidtk-native-vpn = { path = "../modules/vpn/native" }
-unidtk-native-mp3-player = { path = "../modules/mp3-player/native" }
-unidtk-native-micrographics = { path = "../modules/micrographics/native" }
-unidtk-native-telegram = { path = "../modules/telegram/native" }
-unidtk-native-explorer = { path = "../modules/explorer/native" }
+# core/ui/main.rs (Windows) and core/ui/android_main.rs (Android).
+unidtk-ui-clock = { path = "../modules/clock/ui" }
+unidtk-ui-glyph-bar = { path = "../modules/glyph-bar/ui" }
+unidtk-ui-vpn = { path = "../modules/vpn/ui" }
+unidtk-ui-mp3-player = { path = "../modules/mp3-player/ui" }
+unidtk-ui-micrographics = { path = "../modules/micrographics/ui" }
+unidtk-ui-telegram = { path = "../modules/telegram/ui" }
+unidtk-ui-explorer = { path = "../modules/explorer/ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"

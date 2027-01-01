@@ -105,6 +105,13 @@ pub fn is_valid_filename(name: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 pub fn open_with_default(path: &str) -> Result<(), String> {
+    // A folder never goes to ShellExecuteW: that launches Windows' own
+    // explorer.exe. Folders stay inside the UniDTK Explorer overlay instead,
+    // whatever the HKCU override state is.
+    if Path::new(path).is_dir() {
+        unidtk_api::emit("explorer-open", serde_json::json!(path));
+        return Ok(());
+    }
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::ShellExecuteW;

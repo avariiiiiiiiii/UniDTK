@@ -9,7 +9,7 @@
   },
   "variants": {
     "default": "classic",
-    "themeDefaults": { "nothing-dark": "classic", "sea-glass": "jelly" },
+    "themeDefaults": { "nothing-dark": "classic", "sea-glass": "jelly", "liquid-glass": "jelly" },
     "legacyMaterialDefaults": { "flat": "classic", "jelly": "jelly" },
     "options": [
       { "id": "classic", "label": "Светодиоды" },

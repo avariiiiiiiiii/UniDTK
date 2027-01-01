@@ -31,8 +31,8 @@
 Every change in `UniDTK` must strictly follow the project architecture (see [`docs/reference/`](docs/reference/README.md) for the full normative contracts):
 
 1. **Strict architectural boundaries — invisible core & isolated vertical-slice modules:**
-   - Keep the core and shell module-agnostic (`r[kernel.core-invisible]`, `r[shell.widget-contract]`, `r[shell.widget-identity]`): never hardcode module IDs, behavior, or layout special cases in `core/kernel/` or `core/desktop/`.
-   - Every feature lives in its vertical slice under `modules/<id>/` (`r[modules.vertical-slice]`, `r[modules.compiled-crates]`) and talks only through `unidtk-api` and `unidtk_shell::widget` (`r[modules.contract-only]`).
+   - Keep the core and shell module-agnostic (`r[kernel.core-invisible]`, `r[shell.widget-contract]`, `r[shell.widget-identity]`): never hardcode module IDs, behavior, or layout special cases in `core/kernel/` or `core/ui/`.
+   - Every feature lives in its vertical slice under `modules/<id>/` (`r[modules.vertical-slice]`, `r[modules.compiled-crates]`) and talks only through `unidtk-api` and `unidtk_ui::widget` (`r[modules.contract-only]`).
    - **Zero module-to-module dependencies** (`r[modules.no-module-to-module]`): a module must never import, call, or borrow UI/styles/state from another module. Shared capabilities belong in `core/`.
    - Commands, settings, metadata, and lifecycle follow the module contracts (`r[modules.command-table]`, `r[modules.settings-contract]`, `r[modules.metadata]`, `r[modules.lifecycle]`, `r[modules.idempotent]`, `r[modules.states]`).
 
@@ -65,7 +65,7 @@ Every change in `UniDTK` must strictly follow the project architecture (see [`do
 
 2. **Canonical release build & live deployment (`udtk build`):**
    - **The release build and deployment are done ONLY with the single command `udtk build [-j N]`** (from the checkout, `target\release\udtk.exe`; the default thread count comes from `.cargo/config.toml` and `-j` overrides via `CARGO_BUILD_JOBS`). It is forbidden to build by hand with `cargo build`, to copy binaries into `Program Files`, or to rebuild in separate phases. `udtk build` stops the application itself, builds all native release binaries in one `cargo build --release --bins` pass, packages the standalone NSIS installer (`toolchain/windows/installer.nsi` via `makensis`, zero Tauri/WebView2), silently installs it into `C:\Program Files\UniDTK`, verifies the installation by SHA-256, restarts the application, and gates on live IPC. Self-build from `Program Files` is forbidden (ACL).
-   - Canonical binaries in a dev run: `target/release/unidtk.exe`, `target/release/udtk.exe`, `target/release/vpn-helper.exe`, `target/release/unidtk-desktop.exe`, `target/release/unidtk-tg-worker.exe`; in the shipped product — `C:\Program Files\UniDTK` (populated solely by the installer).
+   - Canonical binaries in a dev run: `target/release/unidtk.exe`, `target/release/udtk.exe`, `target/release/vpn-helper.exe`, `target/release/unidtk-ui.exe`, `target/release/unidtk-tg-worker.exe`; in the shipped product — `C:\Program Files\UniDTK` (populated solely by the installer).
    - Ensure the freshly installed build is running live (via Task Scheduler `schtasks /run /tn UniDTK` or `udtk run`).
 
 3. **Live CLI health, metrics, and log verification:**

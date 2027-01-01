@@ -23,7 +23,7 @@ The program folder is the folder that holds `unidtk.exe`. `unidtk_api::paths::in
 
 | Item | Where it is looked up | Purpose |
 | :--- | :--- | :--- |
-| `unidtk.exe`, `unidtk-desktop.exe`, `unidtk-tg-worker.exe`, `udtk.exe`, `vpn-helper.exe` | `install_dir()`, `vpn_helper_exe()` in `core/api/src/paths.rs` | The kernel, native Rune desktop host, lazy out-of-process TDLib worker, CLI, and elevated VPN helper |
+| `unidtk.exe`, `unidtk-ui.exe`, `unidtk-tg-worker.exe`, `udtk.exe`, `vpn-helper.exe` | `install_dir()`, `vpn_helper_exe()` in `core/api/src/paths.rs` | The kernel, native Rune desktop host, lazy out-of-process TDLib worker, CLI, and elevated VPN helper |
 | `unidtk-vpn-core.exe` | `singbox_exe()` in `core/api/src/paths.rs` | The VPN engine (renamed `sing-box.exe`). There is no fallback to another copy. |
 | `tdjson.dll` | `TDJSON_PATH` or `install_dir()` inside `unidtk-tg-worker.exe` (`modules/telegram/rust/telegram.rs`) | The TDLib library (loaded lazily in the worker process, never inside `unidtk.exe`) |
 | `models\discogs-maest-129e\model.onnx` | `install.join("models")` in `modules/mp3-player/rust/ai/ai_dj.rs` | The AI DJ model, when the installer places it |

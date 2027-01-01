@@ -1,6 +1,6 @@
 //! Target-OS dispatch for `unidtk-kernel` (`r[kernel.core-invisible]`).
 //!
-//! Mirrors `core/desktop/platform/` and `toolchain/{windows,android}/`: one explicit
+//! Mirrors `core/ui/platform/` and `toolchain/{windows,android}/`: one explicit
 //! `#[cfg]` switch selects the platform backend with zero `#[path]` aliasing.
 
 #[cfg(windows)]

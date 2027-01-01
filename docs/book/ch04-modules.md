@@ -20,7 +20,7 @@ modules/glyph-bar/
     icon.svg          the icon shown in the menu
 ```
 
-The two halves change together, so they share one folder, as the rule [modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice) requires. Clock has no `rust/` directory because it needs only an interface. A module the native desk draws also has `native/`, the crate `unidtk-native-<id>`. Its `WidgetType` registers how to make the tile and can register a settings pane for the shell menu. Clock, Glyph Bar and VPN have native crates. [Shell widget contract](../reference/shell.md#r-shell.widget-contract)
+The two halves change together, so they share one folder, as the rule [modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice) requires. Clock has no `rust/` directory because it needs only an interface. A module the native desk draws also has `ui/`, the crate `unidtk-ui-<id>`. Its `WidgetType` registers how to make the tile and can register a settings pane for the shell menu. Clock, Glyph Bar and VPN have native crates. [Shell widget contract](../reference/shell.md#r-shell.widget-contract)
 
 The backend is a separate crate whose `Cargo.toml` depends on the contract crate `unidtk-api` in `core/api`. [Module dependencies](../reference/modules.md#r-modules.contract-only)
 
@@ -286,7 +286,7 @@ fn main() {
 
 | Lint | What it checks | Failure |
 | :--- | :--- | :--- |
-| `lint_modules_integrity` | every `modules/<id>/rust/Cargo.toml` has its id in `core/kernel/registry.rs` and a line `unidtk-mod-<id> =` in `toolchain/Cargo.toml`; every `modules/<id>/native/Cargo.toml` has a line `unidtk-native-<id> =` there, its `WIDGET` registered in `core/desktop/main.rs`, and no dependency on another module or the kernel | `BUILD INTEGRITY ERROR` |
+| `lint_modules_integrity` | every `modules/<id>/rust/Cargo.toml` has its id in `core/kernel/registry.rs` and a line `unidtk-mod-<id> =` in `toolchain/Cargo.toml`; every `modules/<id>/ui/Cargo.toml` has a line `unidtk-ui-<id> =` there, its `WIDGET` registered in `core/ui/main.rs`, and no dependency on another module or the kernel | `BUILD INTEGRITY ERROR` |
 | `lint_ui_imports` | no page file imports `@tauri-apps/...` directly, except the bridge `unidtk-bridge.js` | `UI IMPORT ERROR` |
 | `lint_simulate_metadata` | a `simulate` entry names a real file and a function in that file | `SIMULATE METADATA ERROR` |
 | `lint_module_contracts` | `metadata.json` is valid JSON; an `embeddable` names a file that contains its render function; a container is not embeddable | a panic naming the file |

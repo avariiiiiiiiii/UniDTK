@@ -1,6 +1,6 @@
 //! Active keyboard layout tracking for desktop typing (`r[kernel.no-blocking-main-thread]`).
 //!
-//! `unidtk-desktop` is an unactivated `WS_CHILD` of Explorer's `Progman`/`WorkerW`, so the
+//! `unidtk-ui` is an unactivated `WS_CHILD` of Explorer's `Progman`/`WorkerW`, so the
 //! kernel's `WH_KEYBOARD_LL` hook translates keys with `ToUnicodeEx`. Relying only on
 //! `GetKeyboardLayout(Progman)` goes stale whenever the user switches layouts in another
 //! window or via `Win+Space`, while caching only foreign keypresses misses `Alt+Shift`,

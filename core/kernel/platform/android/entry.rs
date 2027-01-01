@@ -1,8 +1,8 @@
 //! Android in-process kernel boot, `logcat` bridge, and platform shims.
 //!
-//! Keeps `unidtk-kernel` strictly decoupled from `unidtk-shell` and native widgets:
+//! Keeps `unidtk-kernel` strictly decoupled from `unidtk-ui` and native widgets:
 //! [`boot_android`] starts the in-process kernel on a background thread and passes
-//! the three pure-Rust dispatch/subscription closures back to `core/desktop/android_main.rs`.
+//! the three pure-Rust dispatch/subscription closures back to `core/ui/android_main.rs`.
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::log_store::LogStore;
 use crate::platform::android::jni_bridge;
+use crate::platform::android::updater;
 use crate::unidtk_db::UniDtkDatabase;
 use crate::{
     desk_layout, events, ipc, logging, module_context, module_table, registry, split_log_line,
@@ -88,53 +89,6 @@ pub(crate) mod weather_location {
     use crate::KernelHandle;
     pub fn request(_app: KernelHandle) -> Result<serde_json::Value, String> {
         Ok(serde_json::json!({ "granted": true, "platform": "android" }))
-    }
-}
-
-pub(crate) mod updater {
-    use crate::unidtk_db::UniDtkDatabase;
-    pub const EVENT: &str = "ota-state";
-
-    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-    #[serde(rename_all = "camelCase")]
-    pub struct OtaConfig {
-        #[serde(default)]
-        pub auto_check: bool,
-        #[serde(default)]
-        pub last_checked_at: i64,
-    }
-
-    impl Default for OtaConfig {
-        fn default() -> Self {
-            Self {
-                auto_check: false,
-                last_checked_at: 0,
-            }
-        }
-    }
-
-    pub fn status() -> serde_json::Value {
-        serde_json::json!({
-            "phase": "idle",
-            "currentVersion": env!("CARGO_PKG_VERSION"),
-            "autoCheck": false,
-            "platform": "android",
-        })
-    }
-    pub fn check_now(_db: Option<&UniDtkDatabase>) -> Result<serde_json::Value, String> {
-        Ok(status())
-    }
-    pub fn download_now() -> Result<serde_json::Value, String> {
-        Err("OTA updates are handled via APK install on Android".into())
-    }
-    pub fn install_now() -> Result<serde_json::Value, String> {
-        Err("OTA updates are handled via APK install on Android".into())
-    }
-    pub fn set_config(
-        _db: &UniDtkDatabase,
-        _auto_check: Option<bool>,
-    ) -> Result<serde_json::Value, String> {
-        Ok(status())
     }
 }
 
@@ -289,6 +243,7 @@ where
             match UniDtkDatabase::open(&db_path).map(Arc::new) {
                 Ok(db) => {
                     app.set_db(db.clone());
+                    updater::init_from_db(&db);
                     log_line(format!("android kernel: redb ready ({})", db_path.display()));
                 }
                 Err(err) => {
@@ -425,6 +380,8 @@ where
                         }
                     }
                 });
+
+            updater::start_background_checker(app.clone());
 
             on_ready(AndroidKernelHooks {
                 dispatch,

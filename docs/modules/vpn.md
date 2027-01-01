@@ -21,8 +21,8 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | [ru_routing.rs](../../modules/vpn/rust/ru_routing.rs) | Shared Russian direct-routing policy and embedded `ru_ipv4.bin` (collapsed RIPE NCC `RU` IPv4 CIDRs, regenerated with `opt/singbox/update-ru-cidrs.ps1`). |
 | [modules/vpn/rust/settings.rs](../../modules/vpn/rust/settings.rs) | Settings updates, legacy import and the subscription cache (including automatic on-load upgrade of pre-migration cached Xray entries). |
 | [modules/vpn/helper/main.rs](../../modules/vpn/helper/main.rs) | `vpn-helper.exe`: starts and stops `unidtk-vpn-core.exe` with the rights of its scheduled task. |
-| [modules/vpn/native/lib.rs](../../modules/vpn/native/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
-| [modules/vpn/native/settings.rs](../../modules/vpn/native/settings.rs) | The native menu pane for the subscription, auto-connect, and the home server. |
+| [modules/vpn/ui/lib.rs](../../modules/vpn/ui/lib.rs) | The native half: the VPN panel on the Rune desk, in its own card and compact in a host's nesting zone ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
+| [modules/vpn/ui/settings.rs](../../modules/vpn/ui/settings.rs) | The native menu pane for the subscription, auto-connect, and the home server. |
 | [scheduler-tasks/UniDTKSingboxTask.xml](../../scheduler-tasks/UniDTKSingboxTask.xml) | Task `UniDTKSingbox`, which runs `vpn-helper.exe start`. |
 | [scheduler-tasks/UniDTKVpnStopTask.xml](../../scheduler-tasks/UniDTKVpnStopTask.xml) | Task `UniDTKVpnStop`, which runs `vpn-helper.exe stop`. |
 | [core/api/src/paths.rs](../../core/api/src/paths.rs) | Where binaries and state files live. |

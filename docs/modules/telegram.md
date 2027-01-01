@@ -16,10 +16,10 @@ The current client is a native Rune panel backed by a lazy TDLib worker. The loa
 | :--- | :--- |
 | [modules/telegram/rust/telegram.rs](../../modules/telegram/rust/telegram.rs) | TDLib, worker state, forum pages, linked chats and history. |
 | [modules/telegram/rust/interaction.rs](../../modules/telegram/rust/interaction.rs) | Scoped receipt, permissions, retry and public-link operations. |
-| [modules/telegram/native/lib.rs](../../modules/telegram/native/lib.rs) | Navigation, state transitions and requests to the worker. |
-| [modules/telegram/native/model.rs](../../modules/telegram/native/model.rs) | Conversation identity, draft scope, history, topic list and cursor. |
-| [modules/telegram/native/view.rs](../../modules/telegram/native/view.rs) | The dock strip, two-pane Rune surface, selection and actions. |
-| [modules/telegram/native/visual_tests.rs](../../modules/telegram/native/visual_tests.rs) | Real Rune layout, synthetic interaction and optional GPU capture. |
+| [modules/telegram/ui/lib.rs](../../modules/telegram/ui/lib.rs) | Navigation, state transitions and requests to the worker. |
+| [modules/telegram/ui/model.rs](../../modules/telegram/ui/model.rs) | Conversation identity, draft scope, history, topic list and cursor. |
+| [modules/telegram/ui/view.rs](../../modules/telegram/ui/view.rs) | The dock strip, two-pane Rune surface, selection and actions. |
+| [modules/telegram/ui/visual_tests.rs](../../modules/telegram/ui/visual_tests.rs) | Real Rune layout, synthetic interaction and optional GPU capture. |
 | [core/api/src/paths.rs](../../core/api/src/paths.rs) | Locations of the data directory and the TDLib folder. |
 
 Native binaries sit in the repository's `opt/` folder. [toolchain/build.rs](../../toolchain/build.rs) copies them next to the built executable: the `copy_native_binaries` function scans `opt/tdlib-native/win32-x64`, `opt/onnxruntime`, and `opt/singbox` for `*.dll` and `*.exe` files. The TDLib folder contains `tdjson.dll`, `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `z.dll`, loaded lazily inside `unidtk-tg-worker.exe`.
@@ -213,7 +213,7 @@ Sending a local attachment picks the file through the shell's in-shell picker (`
 
 ## Step 8: The verification record
 
-Use the release unit suites for `unidtk-mod-telegram` and `unidtk-native-telegram`. The `test-fixtures` development feature constructs an isolated Rune host with a synthetic account. It does not open the inspector listener, production desktop or TDLib. The optional ignored `capture_synthetic_widget` test takes `UNIDTK_FIXTURE_PNG_DIR` pointing to an empty scratch directory. Rune snapshots are not live `udtk shot --host` captures.
+Use the release unit suites for `unidtk-mod-telegram` and `unidtk-ui-telegram`. The `test-fixtures` development feature constructs an isolated Rune host with a synthetic account. It does not open the inspector listener, production desktop or TDLib. The optional ignored `capture_synthetic_widget` test takes `UNIDTK_FIXTURE_PNG_DIR` pointing to an empty scratch directory. Rune snapshots are not live `udtk shot --host` captures.
 
 For installed verification, first review the entire checkout: `udtk build` installs and restarts the suite, not just this widget. After an approved installation, use the normal dock entry on the unlocked desktop. Verify a known read-only conversation, a forum, a linked chat, and a long history at several scales. Never forward, edit or remove a real message as a test. Keep screenshots synthetic or private. See [the session log](../sessions.md) for what actually ran.
 

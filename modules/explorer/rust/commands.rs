@@ -91,6 +91,22 @@ impl unidtk_api::Module for ExplorerModule {
         if !ctx.enabled() {
             unidtk_api::log("explorer: disabled — search engine stays empty");
         }
+        // The HKCU default-file-manager override follows the enabled state, so a
+        // module that is switched off leaves the standard Windows Explorer alone.
+        sync_registry_override(ctx.enabled());
+        Ok(())
+    }
+
+    /// Enabling on the fly: `init` reinstalls the HKCU override through the enabled
+    /// context (`r[modules.idempotent]`).
+    fn resume(&self, ctx: unidtk_api::ModuleContext) -> Result<(), String> {
+        self.init(ctx)
+    }
+
+    /// Switching the module off removes the HKCU override, so Windows immediately
+    /// opens folders and drives with the standard `explorer.exe` again.
+    fn suspend(&self) -> Result<(), String> {
+        sync_registry_override(false);
         Ok(())
     }
 
@@ -134,6 +150,54 @@ impl unidtk_api::Module for ExplorerModule {
     }
 }
 
+/// The newest HKCU override state asked for; writers coalesce onto it so a quick
+/// off/on switch can never apply a stale state after a newer one.
+#[cfg(windows)]
+static REGISTRY_PENDING: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+/// Serializes the override writes themselves.
+#[cfg(windows)]
+static REGISTRY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The HKCU default-file-manager override follows the module's enabled state
+/// (`r[modules.idempotent]`): installed while the module runs, removed the moment
+/// it is switched off so Windows restores the standard `explorer.exe`. The write
+/// runs on a tiny background thread because startup reaches this on the main
+/// thread (`r[kernel.no-blocking-main-thread]`); a state that arrives while a
+/// write runs is picked up by the next drain, so the last request always wins.
+#[cfg(windows)]
+fn sync_registry_override(enabled: bool) {
+    *REGISTRY_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+    if std::thread::Builder::new()
+        .name("explorer-registry-sync".into())
+        .spawn(apply_registry_override)
+        .is_err()
+    {
+        // Out of threads: better a slow write than a stale override.
+        apply_registry_override();
+    }
+}
+
+/// Drains the newest requested state under the write lock.
+#[cfg(windows)]
+fn apply_registry_override() {
+    let _write = REGISTRY_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        let next = REGISTRY_PENDING.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(enabled) = next else { break };
+        let result = if enabled {
+            crate::registry::install_as_default_file_manager()
+        } else {
+            crate::registry::uninstall_as_default_file_manager()
+        };
+        if let Err(error) = result {
+            unidtk_api::log(format!("explorer: registry sync failed: {error}"));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_registry_override(_enabled: bool) {}
+
 // The answers keep the shapes of the Tauri commands of the same names.
 
 /// Runs an async command body on the blocking thread the kernel dispatches on.
@@ -160,6 +224,7 @@ unidtk_api::module_commands! {
         write "copy_to_clipboard" "Put paths on the clipboard, to copy or cut" |this, paths: Vec<String>, cut: bool| crate::commands::copy_to_clipboard(paths, cut);
         read_ui "paste_from_clipboard" "Paths on the clipboard" |this| crate::commands::paste_from_clipboard();
         write "clear_clipboard" "Empty the clipboard" |this| crate::commands::clear_clipboard();
+        write "set_clipboard_text" "Copy plain text to the clipboard" |this, text: String| crate::commands::set_clipboard_text(text);
         read_ui "file_exists" "Whether a path exists" |this, path: String| crate::commands::file_exists(path);
         read_ui "get_file_info" "Size, dates and attributes of a path" |this, path: String| crate::commands::get_file_info(path);
         read_ui "format_file_size" "A byte count for people" |this, bytes: u64| Ok(crate::commands::format_file_size(bytes));
@@ -340,6 +405,12 @@ pub fn paste_from_clipboard() -> Result<Vec<String>, String> {
 pub fn clear_clipboard() -> Result<(), String> {
     crate::clipboard::clear_clipboard();
     Ok(())
+}
+
+/// Plain text onto the clipboard: the joined paths of "Copy path" and the MD5 /
+/// SHA-256 rows of the details panel, which the interface sends as `text`.
+pub fn set_clipboard_text(text: String) -> Result<(), String> {
+    crate::clipboard::copy_text_to_clipboard(&text)
 }
 
 pub fn file_exists(path: String) -> Result<bool, String> {
@@ -583,5 +654,35 @@ mod tests {
         let module = ExplorerModule::new();
         let reply = module.dispatch_command("explorer_tabs_get", &json!({})).unwrap();
         assert_eq!(reply, Err("explorer is not ready".to_string()));
+    }
+
+    #[test]
+    fn text_copying_is_a_ui_only_write_command() {
+        let spec = ExplorerModule::COMMANDS
+            .iter()
+            .find(|spec| spec.name == "set_clipboard_text")
+            .expect("the interface copies paths and hashes through set_clipboard_text");
+
+        assert_eq!(spec.args, "text ");
+        assert!(spec.is_write(), "putting text on the clipboard changes state");
+        assert!(
+            !spec.on_socket(),
+            "the unauthenticated door must not reach the clipboard"
+        );
+    }
+
+    #[test]
+    fn text_copying_reads_its_text_argument() {
+        let module = module_with_store();
+
+        // No argument: the reply names what is missing, proving the table and the
+        // dispatch agree without touching the machine's clipboard.
+        let reply = module
+            .dispatch_command("set_clipboard_text", &json!({}))
+            .expect("the command is registered");
+        assert!(
+            reply.unwrap_err().contains("text"),
+            "the failure must name the missing argument"
+        );
     }
 }

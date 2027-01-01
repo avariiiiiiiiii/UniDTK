@@ -1,4 +1,4 @@
-//! Native desktop host lifecycle supervisor (`unidtk-desktop.exe`).
+//! Native desktop host lifecycle supervisor (`unidtk-ui.exe`).
 //!
 //! Spawns the native Rune host inside an explicit Win32 Job Object
 //! (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
@@ -348,7 +348,7 @@ pub fn sibling_host_exe() -> Result<PathBuf, String> {
     let dir = exe
         .parent()
         .ok_or_else(|| "current_exe has no parent directory".to_string())?;
-    Ok(dir.join("unidtk-desktop.exe"))
+    Ok(dir.join("unidtk-ui.exe"))
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -648,13 +648,13 @@ fn spawn_and_watch(
         .map_err(|e| format!("spawn host-waiter: {e}"))?;
 
     crate::log_line(format!(
-        "host_supervisor: {} unidtk-desktop pid={pid} gen={generation}",
+        "host_supervisor: {} unidtk-ui pid={pid} gen={generation}",
         if start_sent { "started" } else { "prewarmed" }
     ));
     Ok((pid, generation))
 }
 
-/// Launches `unidtk-desktop.exe --supervised` on a dedicated background thread at
+/// Launches `unidtk-ui.exe --supervised` on a dedicated background thread at
 /// millisecond 0 of kernel startup so `CreateProcessW`, binary load, and DX12 GPU
 /// init overlap completely with `redb` open, module init, and WS startup.
 pub fn prewarm_host_async() {
@@ -727,7 +727,7 @@ pub fn start_host(ws_port: Option<u16>, ws_token: Option<String>) -> Result<(), 
                     guard.start_sent = true;
                     drop(guard);
                     crate::log_line(format!(
-                        "host_supervisor: started prewarmed unidtk-desktop pid={pid} gen={generation}"
+                        "host_supervisor: started prewarmed unidtk-ui pid={pid} gen={generation}"
                     ));
                     return Ok(());
                 }
@@ -993,7 +993,7 @@ mod tests {
         );
     }
 
-    /// The host parses this exact line (`core/desktop/tests.rs`, `a_wheel_line_from_the_kernel_parses`).
+    /// The host parses this exact line (`core/ui/tests.rs`, `a_wheel_line_from_the_kernel_parses`).
     #[test]
     fn a_wheel_is_one_line_the_host_can_read() {
         let line = encode_control(&ControlMessage::Wheel { generation: 2, x: -40, y: 612, delta: -120, touchpad: true }).unwrap();

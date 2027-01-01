@@ -548,7 +548,7 @@ fn cli_commands() -> serde_json::Value {
                 { "name": "gui", "args": "[--json] [--force] [--host] <step>...", "desc": "Drive the native desktop host: tree | click:<key-or-path> | drag:<key-or-path>:<dx>:<dy>" },
                 { "name": "shot", "args": "[path] [--output path] [--json] [-q]", "desc": "Capture a native host screenshot (PNG via the host inspector), saves to Pictures/Screenshots by default" },
                 { "name": "cdp-list", "desc": "Retired WebView2 CDP command; points to `udtk host`" },
-                { "name": "host", "args": "[run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|drag <x> <y> <dx> <dy>|desk <id> <field>=<value>...|quit]", "desc": "Inspect and drive the native desktop host (unidtk-desktop) through its inspector door" },
+                { "name": "host", "args": "[run|ping|tree|frames|bench [seconds] [--force]|shot [path]|hit <x> <y>|click <x> <y> [--force]|drag <x> <y> <dx> <dy>|desk <id> <field>=<value>...|quit]", "desc": "Inspect and drive the native desktop host (unidtk-ui) through its inspector door" },
                 { "name": "autostart", "args": "[status|enable|disable]", "desc": "Manage the logon autostart task (UniDTK)" },
                 { "name": "tasks", "args": "[status|register [name]|unregister <name>|cleanup-old]", "desc": "Manage Windows Task Scheduler tasks" },
                 { "name": "prewarm", "args": "[--data <dir>]", "desc": "Sequentially warm UniDTK binaries, DX12/Intel driver DLLs, and redb files into the OS page cache" },
@@ -913,7 +913,7 @@ fn run_installer_and_verify(
         "unidtk.exe",
         "udtk.exe",
         "vpn-helper.exe",
-        "unidtk-desktop.exe",
+        "unidtk-ui.exe",
         unidtk_api::paths::TG_WORKER_EXE_NAME,
         "wintun.dll",
         unidtk_api::paths::VPN_CORE_EXE_NAME,
@@ -976,7 +976,7 @@ fn stop_verdict(left: &[u32], killed: usize) -> Result<String, String> {
 
 /// Sends a session-local `WM_CLOSE` to the running native kernel window so it
 /// flushes `unidtk.redb`/`unidtk_logs.redb`, removes the tray icon, and tears
-/// down its supervised `unidtk-desktop.exe` cleanly before exit.
+/// down its supervised `unidtk-ui.exe` cleanly before exit.
 fn request_kernel_graceful_close() -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -1046,12 +1046,23 @@ fn stop_cmd() -> Result<String, String> {
     stop_verdict(&left, killed)
 }
 
-/// PIDs of processes whose executable lives under `dir` (not including us).
+/// Desk-host image names a previous install may still be running under: the host was
+/// `unidtk-desktop.exe` before the `unidtk-ui` rename. `udtk stop` clears them too, so the
+/// first upgrade over an old install releases every file that install still holds open.
+const LEGACY_HOST_EXE_NAMES: &[&str] = &["unidtk-desktop.exe"];
+
+/// PIDs of processes whose executable lives under `dir`, plus a desk host still running
+/// under one of `LEGACY_HOST_EXE_NAMES` (not including us).
 fn list_processes_from(dir: &std::path::Path) -> Vec<u32> {
     let self_pid = std::process::id();
     let dir_str = format!("{}\\", dir.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase());
+    let legacy = LEGACY_HOST_EXE_NAMES
+        .iter()
+        .map(|name| format!("$_.Name -ieq '{}'", name.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(" -or ");
     let script = format!(
-        "$p=Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith('{}') }} | Select-Object -ExpandProperty ProcessId; $p | Where-Object {{ $_ -ne {spid} }}",
+        "$p=Get-CimInstance Win32_Process | Where-Object {{ ($_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith('{}')) -or ({legacy}) }} | Select-Object -ExpandProperty ProcessId; $p | Where-Object {{ $_ -ne {spid} }}",
         dir_str.replace('\'', "''"),
         spid = self_pid
     );
@@ -1383,7 +1394,7 @@ pub(crate) fn forge_home_for(root: &std::path::Path) -> Option<PathBuf> {
         .filter(|d| d.join("backend").is_dir())
 }
 
-/// Builds all native release binaries (`unidtk`, `unidtk-desktop`, `udtk`,
+/// Builds all native release binaries (`unidtk`, `unidtk-ui`, `udtk`,
 /// `unidtk-tg-worker`, `vpn-helper`) in one pass (zero Tauri). When `use_forge`
 /// is true, invokes the Zero-LLVM `forge` driver with `FORGE_EXPERIMENTAL_WINDOWS=1`
 /// and `FORGE_TURBO=true` instead of LLVM `cargo`.
@@ -1509,7 +1520,7 @@ fn run_makensis(root: &std::path::Path) -> Result<String, String> {
 }
 
 /// Builds the ordered list of files for `udtk prewarm`, strictly ordered by
-/// cold-boot critical path (`unidtk.exe` -> `unidtk-desktop.exe` -> `unidtk.redb`
+/// cold-boot critical path (`unidtk.exe` -> `unidtk-ui.exe` -> `unidtk.redb`
 /// -> VPN binaries -> DX12/DComp DLLs -> Intel GPU driver DLLs -> `unidtk_logs.redb` last).
 fn build_prewarm_file_list(
     install: &std::path::Path,
@@ -1518,7 +1529,7 @@ fn build_prewarm_file_list(
 ) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = vec![
         install.join("unidtk.exe"),
-        install.join("unidtk-desktop.exe"),
+        install.join("unidtk-ui.exe"),
         data_dir.join("unidtk.redb"),
         install.join("vpn-helper.exe"),
         install.join(unidtk_api::paths::VPN_CORE_EXE_NAME),
@@ -3150,7 +3161,7 @@ USAGE:
   udtk prewarm [--data <dir>]             Warm binaries, DX12/Intel DLLs, and redb into OS page cache
   udtk doc [--check]                      Open the project book; --check finds what rotted in it
   udtk path [status|ensure|remove]
-  udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]|verify <manifest>]
+  udtk ota [status|sign <installer> [--version X.Y.Z] [--notes TEXT] [--android <apk>] [--android-version-code <N>] [--out PATH] [--key PATH]|verify <manifest>]
   udtk build [-windows|--windows] [-android|--android] [-forge|--forge] [-pack|--pack] [-j N] | stop | run [-windows|--windows] [-android|--android] [args...]"
         .to_string()
 }
@@ -3158,6 +3169,34 @@ USAGE:
 fn default_ota_key_path() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or_else(|| "cannot resolve user home directory".to_string())?;
     Ok(home.join(".unidtk").join("ota-signing.key"))
+}
+
+/// Parses `android:versionCode="N"` out of an AndroidManifest.xml text.
+fn parse_android_version_code(xml: &str) -> Option<u32> {
+    let marker = "android:versionCode=\"";
+    let start = xml.find(marker)? + marker.len();
+    let rest = &xml[start..];
+    let end = rest.find('"')?;
+    rest[..end].trim().parse::<u32>().ok()
+}
+
+/// Auto-detects the APK `versionCode` from `toolchain/android/AndroidManifest.xml`,
+/// walking up from the current directory (the release workflow runs at the repo root).
+fn detect_android_version_code() -> Option<u32> {
+    let mut dir = std::env::current_dir().ok()?;
+    for _ in 0..8 {
+        let candidate = dir
+            .join("toolchain")
+            .join("android")
+            .join("AndroidManifest.xml");
+        if let Ok(xml) = std::fs::read_to_string(&candidate) {
+            return parse_android_version_code(&xml);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
 }
 
 fn ota_cmd(args: &[String]) -> Result<String, String> {
@@ -3173,17 +3212,24 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
             let manifest: ota_manifest::OtaManifest = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid manifest JSON: {e}"))?;
             ota_manifest::verify_manifest(&manifest)?;
-            Ok(format!(
+            let mut out = format!(
                 "manifest OK: v{} ({}, {} bytes, sha256={}, Ed25519 verified)",
                 manifest.version,
                 manifest.installer.filename,
                 manifest.installer.size,
                 manifest.installer.sha256
-            ))
+            );
+            if let Some(apk) = &manifest.android {
+                out.push_str(&format!(
+                    "\n  android OK: {} ({} bytes, versionCode={}, sha256={})",
+                    apk.filename, apk.size, apk.version_code, apk.sha256
+                ));
+            }
+            Ok(out)
         }
         "sign" => {
             let installer_arg = args.get(2).ok_or_else(|| {
-                "usage: udtk ota sign <installer.exe> [--version X.Y.Z] [--notes TEXT] [--out PATH] [--key PATH]"
+                "usage: udtk ota sign <installer.exe> [--version X.Y.Z] [--notes TEXT] [--android <apk>] [--android-version-code <N>] [--out PATH] [--key PATH]"
                     .to_string()
             })?;
             let installer_path = PathBuf::from(installer_arg);
@@ -3197,6 +3243,8 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
                 .to_string();
             let mut version = env!("CARGO_PKG_VERSION").to_string();
             let mut notes = String::new();
+            let mut android_apk: Option<PathBuf> = None;
+            let mut android_version_code: Option<u32> = None;
             let mut out_path = installer_path
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
@@ -3221,6 +3269,24 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
                             .get(i)
                             .ok_or_else(|| "--notes requires a value".to_string())?
                             .clone();
+                    }
+                    "--android" => {
+                        i += 1;
+                        android_apk = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| "--android requires a value".to_string())?,
+                        ));
+                    }
+                    "--android-version-code" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--android-version-code requires a value".to_string())?;
+                        android_version_code = Some(
+                            raw.trim()
+                                .parse::<u32>()
+                                .map_err(|_| format!("invalid --android-version-code: {raw}"))?,
+                        );
                     }
                     "--out" => {
                         i += 1;
@@ -3260,6 +3326,43 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
             let url = format!(
                 "https://github.com/avariiiiiiiiii/UniDTK/releases/download/{tag}/{filename}"
             );
+
+            // Optional Android APK asset of the same release (switches the signed
+            // payload to `unidtk-ota-v2`); without it the manifest stays v1.
+            let android = match &android_apk {
+                Some(apk_path) => {
+                    if !apk_path.is_file() {
+                        return Err(format!("android apk not found: {}", apk_path.display()));
+                    }
+                    let apk_filename = apk_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| "invalid apk filename".to_string())?
+                        .to_string();
+                    let apk_size = std::fs::metadata(apk_path)
+                        .map_err(|e| format!("stat {}: {e}", apk_path.display()))?
+                        .len();
+                    let apk_sha256 = sha256_of(apk_path)?;
+                    let version_code = match android_version_code {
+                        Some(code) => code,
+                        None => detect_android_version_code().ok_or_else(|| {
+                            "cannot auto-detect android:versionCode from toolchain/android/AndroidManifest.xml — pass --android-version-code <N>".to_string()
+                        })?,
+                    };
+                    let apk_url = format!(
+                        "https://github.com/avariiiiiiiiii/UniDTK/releases/download/{tag}/{apk_filename}"
+                    );
+                    Some(ota_manifest::OtaAndroidAsset {
+                        filename: apk_filename,
+                        url: apk_url,
+                        size: apk_size,
+                        sha256: apk_sha256,
+                        version_code,
+                    })
+                }
+                None => None,
+            };
+
             let published_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let mut manifest = ota_manifest::OtaManifest {
                 version,
@@ -3272,6 +3375,7 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
                     size,
                     sha256,
                 },
+                android,
                 signature: String::new(),
             };
             ota_manifest::sign_manifest_with_seed(&mut manifest, &seed)?;
@@ -3283,14 +3387,21 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("serialize manifest: {e}"))?;
             std::fs::write(&out_path, format!("{json_text}\n"))
                 .map_err(|e| format!("write {}: {e}", out_path.display()))?;
-            Ok(format!(
+            let mut summary = format!(
                 "signed OTA manifest written to {}\n  version: v{}\n  installer: {} ({} bytes)\n  sha256: {}",
                 out_path.display(),
                 manifest.version,
                 manifest.installer.filename,
                 manifest.installer.size,
                 manifest.installer.sha256
-            ))
+            );
+            if let Some(apk) = &manifest.android {
+                summary.push_str(&format!(
+                    "\n  android: {} ({} bytes, versionCode={})\n  android sha256: {}",
+                    apk.filename, apk.size, apk.version_code, apk.sha256
+                ));
+            }
+            Ok(summary)
         }
         other => Err(format!(
             "unknown ota subcommand '{other}' (expected status | sign | verify)"
@@ -3301,6 +3412,26 @@ fn ota_cmd(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
+
+    #[test]
+    fn ota_sign_parses_android_version_code_from_manifest_xml() {
+        assert_eq!(
+            super::parse_android_version_code(
+                "<manifest package=\"com.unidtk.launcher\" android:versionCode=\"10200\" android:versionName=\"0.2.0\">"
+            ),
+            Some(10200)
+        );
+        assert_eq!(
+            super::parse_android_version_code("android:versionCode=\"7\""),
+            Some(7)
+        );
+        assert_eq!(super::parse_android_version_code("<manifest/>"), None);
+        assert_eq!(
+            super::parse_android_version_code("android:versionCode=\"abc\""),
+            None
+        );
+        assert_eq!(super::parse_android_version_code("android:versionCode=\"\""), None);
+    }
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -3648,7 +3779,7 @@ mod tests {
             &names[..6],
             &[
                 "unidtk.exe",
-                "unidtk-desktop.exe",
+                "unidtk-ui.exe",
                 "unidtk.redb",
                 "vpn-helper.exe",
                 unidtk_api::paths::VPN_CORE_EXE_NAME,

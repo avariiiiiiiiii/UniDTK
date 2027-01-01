@@ -82,6 +82,7 @@
 - [Plan: a kernel that knows no module](dev/plan-kernel-cleanup.md)
 - [Native MP3 player downloads plan](dev/plan-native-mp3-downloads.md)
 - [Zero-LLVM `rustc_codegen_asm` plan](dev/plan-asm-codegen.md)
+- [Liquid Glass v2 optical polish plan](dev/plan-liquid-glass-v2.md)
 
 # History
 

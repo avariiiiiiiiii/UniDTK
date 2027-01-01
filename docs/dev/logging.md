@@ -22,7 +22,7 @@ The first version of this work was a task note: replace the plain `shell.log` fi
 | [core/kernel/panic_hook.rs](../../core/kernel/panic_hook.rs) | Panic reports, written with a synchronous flush. |
 | [core/kernel/ipc.rs](../../core/kernel/ipc.rs) | The socket door: `frontend_log` and `log_stats` for the CLI. |
 | [core/api/src/lib.rs](../../core/api/src/lib.rs) | `unidtk_api::log`, the function modules call. |
-| [core/desktop/platform/windows/desktop_host.rs](../../core/desktop/platform/windows/desktop_host.rs) | `note()`, the native Rune host's diagnostic log (`unidtk-desktop.log`), alongside `frontend_log` over the UI WebSocket door. |
+| [core/ui/platform/windows/desktop_host.rs](../../core/ui/platform/windows/desktop_host.rs) | `note()`, the native Rune host's diagnostic log (`unidtk-ui.log`), alongside `frontend_log` over the UI WebSocket door. |
 | [opt/cli/main.rs](../../opt/cli/main.rs) | The `udtk logs` command. |
 
 On disk there are two files:
@@ -40,7 +40,7 @@ There are four producers, and they all end up at the same function, `enqueue`.
 
 **Modules** call `unidtk_api::log(message)`. This function forwards the text to a hook that the kernel installs at startup, with `set_logger(|message| log_line(message))`. So a module's line takes the same path as a kernel line.
 
-**The UI door (`frontend_log`)** accepts frontend log messages over the authenticated WebSocket door (`handle_frontend_log` in [core/kernel/ipc.rs](../../core/kernel/ipc.rs), calling `crate::logging::log_frontend(&message)`). The native desktop host also writes startup and GPU diagnostics directly to `unidtk-desktop.log`.
+**The UI door (`frontend_log`)** accepts frontend log messages over the authenticated WebSocket door (`handle_frontend_log` in [core/kernel/ipc.rs](../../core/kernel/ipc.rs), calling `crate::logging::log_frontend(&message)`). The native desktop host also writes startup and GPU diagnostics directly to `unidtk-ui.log`.
 
 **The panic hook** calls `log_backend("panic", summary)` and then `logging::flush()`, so the report is written even if the process is about to die.
 

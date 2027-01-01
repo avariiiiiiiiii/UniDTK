@@ -4,8 +4,10 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
@@ -16,8 +18,11 @@ import java.io.IOException
  *
  * The URI carries the absolute path (`content://com.unidtk.launcher.fileprovider/f/storage/...`),
  * and [openFile] resolves it back through [File.getCanonicalFile] and refuses anything that does not
- * live under `/storage/emulated/0` or this application's `filesDir` - so `../` sequences, symlinks
- * and `content://` guesses cannot escape the two allowed roots. Write modes are refused entirely.
+ * live under `/storage/emulated/0`, this application's `filesDir` or its `cacheDir` - so `../` sequences,
+ * symlinks and `content://` guesses cannot escape the allowed roots. Write modes are refused entirely.
+ *
+ * [query] answers the `OpenableColumns` row Android's package installer asks for on `content://`
+ * APK URIs before it shows the install confirmation.
  */
 class UniDtkFileProvider : ContentProvider() {
 
@@ -46,7 +51,29 @@ class UniDtkFileProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor? = null
+    ): Cursor? {
+        val file = resolve(uri) ?: return null
+        // Android's PackageInstaller queries these columns on content:// APK URIs before it
+        // will show the install confirmation dialog.
+        val columns: Array<String> = if (projection == null) {
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        } else {
+            arrayOf(*projection)
+        }
+        val cursor = MatrixCursor(columns)
+        val row = ArrayList<Any?>(columns.size)
+        for (column in columns) {
+            row.add(
+                when (column) {
+                    OpenableColumns.DISPLAY_NAME -> file.name
+                    OpenableColumns.SIZE -> file.length()
+                    else -> null
+                },
+            )
+        }
+        cursor.addRow(row)
+        return cursor
+    }
 
     @Suppress("UNUSED_PARAMETER")
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
@@ -81,7 +108,7 @@ class UniDtkFileProvider : ContentProvider() {
 
     private fun isUnderAllowedRoot(file: File, context: Context): Boolean {
         val target = file.path
-        val roots = arrayOf(SHARED_ROOT, filesRoot(context))
+        val roots = arrayOf(SHARED_ROOT, filesRoot(context), cacheRoot(context))
         for (root in roots) {
             if (root.isEmpty()) continue
             if (target == root) return true
@@ -98,6 +125,7 @@ class UniDtkFileProvider : ContentProvider() {
         private const val MODE_READ = "r"
         private const val SHARED_ROOT = "/storage/emulated/0"
         private const val FALLBACK_MIME = "application/octet-stream"
+        private const val MIME_APK = "application/vnd.android.package-archive"
 
         /** Builds the provider URI for an absolute path. */
         @JvmStatic
@@ -110,6 +138,9 @@ class UniDtkFileProvider : ContentProvider() {
         fun mimeTypeFor(file: File): String {
             val extension = file.extension.lowercase()
             if (extension.isEmpty()) return FALLBACK_MIME
+            // The system package installer refuses a content:// APK whose MIME type is not the
+            // package-archive one, and MimeTypeMap does not always know "apk".
+            if (extension == "apk") return MIME_APK
             val resolved = try {
                 MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
             } catch (_: Throwable) {
@@ -122,6 +153,18 @@ class UniDtkFileProvider : ContentProvider() {
             return try {
                 context.filesDir?.canonicalPath.orEmpty()
             } catch (_: IOException) {
+                ""
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        private fun cacheRoot(context: Context): String {
+            return try {
+                context.cacheDir?.canonicalPath.orEmpty()
+            } catch (_: IOException) {
+                ""
+            } catch (_: Throwable) {
                 ""
             }
         }

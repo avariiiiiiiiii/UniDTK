@@ -17,10 +17,10 @@ Every mechanism here is taken from the code. Line numbers refer to the files as 
 | File | Role |
 | :--- | :--- |
 | [modules/clock/metadata.json](../../modules/clock/metadata.json) | Name, `specialType`, tint slot, `container` flag, ten face variants, and `"chrome": "bare"` for the native desk. |
-| [modules/clock/native/lib.rs](../../modules/clock/native/lib.rs) | The native half: the widget on the Rune desk, its dashboard layout, the flight of its face, the face switcher of arrange mode ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
-| [modules/clock/native/faces.rs](../../modules/clock/native/faces.rs) and [dashboard.rs](../../modules/clock/native/dashboard.rs) | The ten faces, the month calendar, and the connection badge. |
+| [modules/clock/ui/lib.rs](../../modules/clock/ui/lib.rs) | The native half: the widget on the Rune desk, its dashboard layout, the flight of its face, the face switcher of arrange mode ([shell.widget-contract](../reference/shell.md#r-shell.widget-contract)). |
+| [modules/clock/ui/faces.rs](../../modules/clock/ui/faces.rs) and [dashboard.rs](../../modules/clock/ui/dashboard.rs) | The ten faces, the month calendar, and the connection badge. |
 
-*(The legacy WebView2 files `modules/clock/ui/*`, `modules/clock/tests/*`, and `core/ui/*` were removed in session 162 after the native Rune port replaced them.)* The native desk ([core/desktop/shell.rs](../../core/desktop/shell.rs)) hosts the clock widget directly and animates its expand/collapse into the dashboard through [core/desktop/surface.rs](../../core/desktop/surface.rs) ([surfaces](../reference/surfaces.md#r-motion.shared-flight)).
+*(The legacy WebView2 page files (then at `modules/clock/ui/`, `modules/clock/tests/`, and `core/ui/`) were removed in session 162 after the native Rune port replaced them; those `ui/` names now denote the native Rune halves.)* The native desk ([core/ui/shell.rs](../../core/ui/shell.rs)) hosts the clock widget directly and animates its expand/collapse into the dashboard through [core/ui/surface.rs](../../core/ui/surface.rs) ([surfaces](../reference/surfaces.md#r-motion.shared-flight)).
 
 The module is a vertical slice, so everything it draws lives under `modules/clock/` ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)). It has no backend, so its only state is the desk configuration ([modules.states](../reference/modules.md#r-modules.states)).
 
@@ -217,7 +217,7 @@ The module has no network, no disk and no backend of its own, so this table cove
 
 ## Step 9: Tests
 
-Native unit tests live in [modules/clock/native/lib.rs](../../modules/clock/native/lib.rs) and `core/desktop/tests.rs` (the legacy WebView2 `runtime.ps1` / `ui.ps1` harness scripts were removed with WebView2 in session 162). Live expand/collapse and frame-timing verification runs through `udtk host` and `udtk shot`.
+Native unit tests live in [modules/clock/ui/lib.rs](../../modules/clock/ui/lib.rs) and `core/ui/tests.rs` (the legacy WebView2 `runtime.ps1` / `ui.ps1` harness scripts were removed with WebView2 in session 162). Live expand/collapse and frame-timing verification runs through `udtk host` and `udtk shot`.
 
 ---
 

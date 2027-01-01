@@ -578,7 +578,7 @@ where
         stream,
         |req: &tungstenite::handshake::server::Request,
          resp: tungstenite::handshake::server::Response| {
-            // Native desktop host (`unidtk-desktop`) never sends an `Origin` header,
+            // Native desktop host (`unidtk-ui`) never sends an `Origin` header,
             // whereas web browsers always attach one. Rejecting any upgrade carrying
             // `Origin` blocks cross-site WebSocket hijacking (#368).
             if req.headers().contains_key("origin") {

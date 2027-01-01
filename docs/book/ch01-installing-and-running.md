@@ -10,7 +10,7 @@ Filename: install layout (abridged, from `C:\Program Files\UniDTK`)
 
 ```text
 unidtk.exe           the kernel: window, IPC, storage
-unidtk-desktop.exe   native Rune desktop host
+unidtk-ui.exe   native Rune desktop host
 unidtk-tg-worker.exe lazy out-of-process TDLib worker
 udtk.exe             the command-line bridge
 vpn-helper.exe       GUI-subsystem helper that starts and stops the VPN
@@ -110,7 +110,7 @@ The first step stops the running application, so its DLLs are not locked. The se
 
 The third step is one call to `cargo tauri build --bundles nsis`, run in `toolchain/`. Tauri builds all three binaries and then the NSIS installer in a single pass. The `-j N` option of `udtk build` sets the environment variable `CARGO_BUILD_JOBS`, which overrides the thread count in `.cargo/config.toml`. Thin LTO needs a lot of memory, so the thread count matters on a small machine.
 
-The fourth step runs the installer silently with `/S` and waits for it. A freshly written installer is often held for a few seconds by a virus scanner, so the call retries on a sharing violation. After the install, the function compares the SHA-256 hash of `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-desktop.exe`, `unidtk-tg-worker.exe`, `onnxruntime.dll`, `wintun.dll`, and `unidtk-vpn-core.exe` in `Program Files` against the copies in `target\release`. The hashes come from `certutil`. A mismatch is an error, not a warning.
+The fourth step runs the installer silently with `/S` and waits for it. A freshly written installer is often held for a few seconds by a virus scanner, so the call retries on a sharing violation. After the install, the function compares the SHA-256 hash of `unidtk.exe`, `udtk.exe`, `vpn-helper.exe`, `unidtk-ui.exe`, `unidtk-tg-worker.exe`, `onnxruntime.dll`, `wintun.dll`, and `unidtk-vpn-core.exe` in `Program Files` against the copies in `target\release`. The hashes come from `certutil`. A mismatch is an error, not a warning.
 
 The fifth step restarts the application through the same scheduled task the logon uses. If Windows refuses to start the task from a shell that is not elevated, the function starts `unidtk.exe` directly. Then it sends `ping` every half second for up to thirty seconds. The build is not finished until the ping answers, which is the same gate the first checks use.
 

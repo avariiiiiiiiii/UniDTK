@@ -22,4 +22,4 @@ This chapter describes how `mp3-player` decodes and plays local audio tracks in 
 
 ## Native UI popups
 
-The Rune half draws its library/settings/graph overlays on the shell's canonical `surface::Morph` (`r[shell.one-morph](../reference/shell.md#r-shell.one-morph)`). The playlist right-click menu in `modules/mp3-player/native/library.rs` is a shell-owned local popup: it opens from the clicked tile/point patch in canvas coordinates, keeps its snapshot while folding back on Escape, outside press, cancel, rename or delete, and retargets from its live box when the confirm state changes its content.
+The Rune half draws its library/settings/graph overlays on the shell's canonical `surface::Morph` (`r[shell.one-morph](../reference/shell.md#r-shell.one-morph)`). The playlist right-click menu in `modules/mp3-player/ui/library.rs` is a shell-owned local popup: it opens from the clicked tile/point patch in canvas coordinates, keeps its snapshot while folding back on Escape, outside press, cancel, rename or delete, and retargets from its live box when the confirm state changes its content.

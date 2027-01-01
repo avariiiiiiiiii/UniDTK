@@ -2,16 +2,16 @@
 
 This chapter explains the `explorer` module as it works on the native Rune desk. It follows one request from `Win+E` or a desk folder shortcut through the shell's widget contract into the virtualized list, then through the Rust command table to Win32 and the Shell. After reading it you can follow any Explorer action from a key press to the call that performs it.
 
-The module follows the vertical-slice layout. The Rust half in `modules/explorer/rust/` does the Windows work; the native half in `modules/explorer/native/` owns the overlay state, tabs, rendering, and keyboard handling. The two halves meet only through named commands ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)).
+The module follows the vertical-slice layout. The Rust half in `modules/explorer/rust/` does the Windows work; the native half in `modules/explorer/ui/` owns the overlay state, tabs, rendering, and keyboard handling. The two halves meet only through named commands ([modules.vertical-slice](../reference/modules.md#r-modules.vertical-slice)).
 
 ## Files involved
 
 | File | Role |
 | :--- | :--- |
-| [lib.rs](../../modules/explorer/native/lib.rs) | `unidtk-native-explorer`: the `Explorer` widget, its events, keyboard shortcuts, tabs, search, preview, clipboard, and file operations. |
-| [model.rs](../../modules/explorer/native/model.rs) | Pure state (`Tab`, `Model`), natural sorting, path math, names, and byte formatting. |
-| [view.rs](../../modules/explorer/native/view.rs) | Rune rendering: tab bar, toolbar, sidebar, `virtual_rows` list/grid/search, preview pane, status bar, and context menu. |
-| [icons.rs](../../modules/explorer/native/icons.rs) | Inline stroke SVGs for the UI chrome plus the old WebView file/folder icon mapping (`icons/file-types/`, `icons/folders/`), tinted with theme ink tokens. |
+| [lib.rs](../../modules/explorer/ui/lib.rs) | `unidtk-ui-explorer`: the `Explorer` widget, its events, keyboard shortcuts, tabs, search, preview, clipboard, and file operations. |
+| [model.rs](../../modules/explorer/ui/model.rs) | Pure state (`Tab`, `Model`), natural sorting, path math, names, and byte formatting. |
+| [view.rs](../../modules/explorer/ui/view.rs) | Rune rendering: tab bar, toolbar, sidebar, `virtual_rows` list/grid/search, preview pane, status bar, and context menu. |
+| [icons.rs](../../modules/explorer/ui/icons.rs) | Inline stroke SVGs for the UI chrome plus the old WebView file/folder icon mapping (`icons/file-types/`, `icons/folders/`), tinted with theme ink tokens. |
 | [commands.rs](../../modules/explorer/rust/commands.rs) | The module, its 49-command table, and the functions behind it: listing, drives, places, clipboard, operations, search, thumbnails. |
 | [fs.rs](../../modules/explorer/rust/fs.rs), [files.rs](../../modules/explorer/rust/files.rs) | Directory listing; file info, shell open, create, rename, copy, delete. |
 | [preview.rs](../../modules/explorer/rust/preview.rs) | Preview metadata and the cached `get_image_thumbnail` decoder. |
@@ -19,7 +19,7 @@ The module follows the vertical-slice layout. The Rust half in `modules/explorer
 | [hashing.rs](../../modules/explorer/rust/hashing.rs), [archive.rs](../../modules/explorer/rust/archive.rs) | Hashes and ZIP archives. |
 | [drives.rs](../../modules/explorer/rust/drives.rs), [registry.rs](../../modules/explorer/rust/registry.rs), [window.rs](../../modules/explorer/rust/window.rs) | Drive enumeration, the per-user file-manager verbs, and command-line path parsing. |
 | [metadata.json](../../modules/explorer/metadata.json), [icon.svg](../../modules/explorer/icon.svg) | Module identity and icon, next to the module like every other native module. |
-| [widget.rs](../../core/desktop/widget.rs), [shell.rs](../../core/desktop/shell.rs), [desk_cards.rs](../../core/desktop/desk_cards.rs) | The `overlay_only` widget type, `Widget::key`, `Act::open_canvas_overlay`, and shortcut routing. |
+| [widget.rs](../../core/ui/widget.rs), [shell.rs](../../core/ui/shell.rs), [desk_cards.rs](../../core/ui/desk_cards.rs) | The `overlay_only` widget type, `Widget::key`, `Act::open_canvas_overlay`, and shortcut routing. |
 | [main.rs](../../core/kernel/main.rs), [ipc.rs](../../core/kernel/ipc.rs) | The `open_explorer` command and the `explorer-open` event. |
 
 The legacy `modules/explorer/ui/` folder was retired in session 175; the module page and the installer no longer carry it.
@@ -30,13 +30,13 @@ The legacy `modules/explorer/ui/` folder was retired in session 175; the module 
 
 The explorer is a full-canvas overlay on the native desk, not a window of its own. Nothing puts its id into the kernel: the shell learns that it mounts without a card from the widget contract.
 
-- `unidtk_native_explorer::WIDGET` sets `overlay_only: true`, registers one kernel event (`explorer-open`), and has no resting `content()` ([modules/explorer/native/lib.rs](../../modules/explorer/native/lib.rs)). The shell's `sync` loop mounts every enabled `overlay_only` widget even though `desk.card(id)` is `None`, and keeps it in `widgets` so it receives its events ([core/desktop/shell.rs](../../core/desktop/shell.rs)).
+- `unidtk_ui_explorer::WIDGET` sets `overlay_only: true`, registers one kernel event (`explorer-open`), and has no resting `content()` ([modules/explorer/ui/lib.rs](../../modules/explorer/ui/lib.rs)). The shell's `sync` loop mounts every enabled `overlay_only` widget even though `desk.card(id)` is `None`, and keeps it in `widgets` so it receives its events ([core/ui/shell.rs](../../core/ui/shell.rs)).
 - The host exposes `Host::widget::<T>` for `virtual_rows` builders that need live widget fields (such as the rename `TextEdit`) next to `Host::widget_view`.
 
 Four entry points converge on the same `explorer-open` event:
 
 1. **`Win+E`.** The backend's `hotkeys()` declares `Win+E` with `shows_desktop: true`; the kernel minimises windows and emits `explorer-open` with an empty path.
-2. **The `open_explorer` command.** Desk folder shortcuts and the "Explorer" shortcut call `open_explorer { path }`; the kernel emits `explorer-open` with that path ([desk_cards.rs](../../core/desktop/desk_cards.rs)).
+2. **The `open_explorer` command.** Desk folder shortcuts and the "Explorer" shortcut call `open_explorer { path }`; the kernel emits `explorer-open` with that path ([desk_cards.rs](../../core/ui/desk_cards.rs)).
 3. **The command line and the registry verbs.** The single-instance handler and `parse_open_arg` in [window.rs](../../modules/explorer/rust/window.rs) turn `open "%1"`, a drive path, or `/select,<file>` into the same event.
 4. **Any caller of `open_explorer` over IPC.** The write command is served only on the UI door, as before.
 
@@ -50,7 +50,7 @@ The shell clamps the canvas overlay inside the desk with a 16 pt margin (`canvas
 
 Every navigation runs the same chain:
 
-1. `navigate(raw_path)` in [lib.rs](../../modules/explorer/native/lib.rs) normalises the input (`c` and `c:` become `C:\`), pushes it to the tab's history, clears the old selection and error, and bumps its navigation generation.
+1. `navigate(raw_path)` in [lib.rs](../../modules/explorer/ui/lib.rs) normalises the input (`c` and `c:` become `C:\`), pushes it to the tab's history, clears the old selection and error, and bumps its navigation generation.
 2. `scan_active` sends `scan_directory { path }` with a 20 s timeout through `Act::call_within`.
 3. The kernel dispatches `scan_directory` from the command table, marked `read_ui(long, parallel)` so a slow disk never blocks the UI door or other widgets ([commands.rs](../../modules/explorer/rust/commands.rs)).
 4. `fs::scan_directory_async` runs the blocking `std::fs::read_dir` on the async runtime's blocking pool.
@@ -63,7 +63,7 @@ A failed scan stores the Rust message in `tab.error`; the center pane then shows
 
 ## Step 3: Sorting
 
-Sorting lives in [model.rs](../../modules/explorer/native/model.rs) (`natural_cmp`, `sort_items`) and is applied to each listing and when a column header is clicked:
+Sorting lives in [model.rs](../../modules/explorer/ui/model.rs) (`natural_cmp`, `sort_items`) and is applied to each listing and when a column header is clicked:
 
 - folders always come before files;
 - names compare naturally, so `file2` sorts before `file10`;
@@ -76,7 +76,7 @@ The pair is saved through `explorer_sort_set` and restored at startup with `expl
 
 ## Step 4: Rendering a listing
 
-[view.rs](../../modules/explorer/native/view.rs) draws the whole overlay with schema-v5 theme tokens (r[theme.tokens-only](../reference/desk.md#r-theme.tokens-only)): a tab bar, toolbar, sidebar, center pane, optional preview pane, and a status bar with item counts and selected bytes.
+[view.rs](../../modules/explorer/ui/view.rs) draws the whole overlay with schema-v5 theme tokens (r[theme.tokens-only](../reference/desk.md#r-theme.tokens-only)): a tab bar, toolbar, sidebar, center pane, optional preview pane, and a status bar with item counts and selected bytes.
 
 The overlay opens in Grid view like the old WebView default; the toolbar switches between list and grid:
 
@@ -198,7 +198,7 @@ Escape first closes the context menu, then cancels rename, then leaves address e
 
 **The commands.** The module declares 49 commands in [commands.rs](../../modules/explorer/rust/commands.rs) (`unidtk_api::module_commands!`). Reads that touch the disk or files are marked `long` and/or `parallel` (`scan_directory`, `scan_directory_full`, `get_drives`, `get_folder_size`, hashes, archives, `get_text_preview`, `get_image_thumbnail`, `copy_path`, `delete_to_recycle_bin`, `build_search_index`). `read_only` socket commands stay limited to `explorer_sort_get`; drives, user places, open tabs, file contents, and mutations stay on the authenticated UI door (r[ipc.socket-read-only](../reference/ipc.md#r-ipc.socket-read-only)).
 
-**The contract.** The Rust crate depends on `unidtk-api` only (no Tauri, no kernel). The native crate `unidtk-native-explorer` depends on `unidtk-shell` and `rune` only (r[modules.contract-only](../reference/modules.md#r-modules.contract-only), r[modules.no-module-to-module](../reference/modules.md#r-modules.no-module-to-module)). `toolchain/build.rs` checks that the native crate is declared in `toolchain/Cargo.toml` and registered in `core/desktop/main.rs`.
+**The contract.** The Rust crate depends on `unidtk-api` only (no Tauri, no kernel). The native crate `unidtk-ui-explorer` depends on `unidtk-ui` and `rune` only (r[modules.contract-only](../reference/modules.md#r-modules.contract-only), r[modules.no-module-to-module](../reference/modules.md#r-modules.no-module-to-module)). `toolchain/build.rs` checks that the native crate is declared in `toolchain/Cargo.toml` and registered in `core/ui/main.rs`.
 
 **Lifecycle.** `init` captures the module store even when the module is disabled; the search engine stays empty when disabled. `shutdown` returns immediately. On reconnect (`on_connected`) an open overlay refreshes its current folder; `overlay_closed` clears transient state and the search index (r[modules.lifecycle](../reference/modules.md#r-modules.lifecycle)).
 
