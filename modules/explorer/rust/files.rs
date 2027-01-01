@@ -77,30 +77,62 @@ pub fn get_file_type_name(ext: &str) -> &'static str {
 }
 
 pub fn is_valid_filename(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("Filename cannot be empty".to_string());
-    }
-
-    if name.len() > 255 {
-        return Err("Filename too long".to_string());
-    }
-
-    let invalid_chars = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-    for ch in name.chars() {
-        if invalid_chars.contains(&ch) {
-            return Err(format!("Invalid character: {}", ch));
+    let invalid_char: char = ' ';
+    let forbidden_chars: [char; 9] = ['<', '>', ':', '/', '\"', '\\', '|', '?', '*'];
+    let mut contain_forbidden_chars: bool = false;
+    let mut contained_forbidden_char_was: char = ' ';
+    for i in name.chars() {
+        if forbidden_chars.contains(&i) {
+            contain_forbidden_chars = true;
+            contained_forbidden_char_was = i;
+            break;
         }
     }
-
-    let reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
-    let upper = name.to_uppercase();
-    for r in &reserved {
-        if upper == *r {
-            return Err(format!("Reserved name: {}", r));
+    let upper: String = name.to_uppercase().to_string();
+    let reserved_names: [String; 22] = [
+        "CON".to_string(),
+        "PRN".to_string(),
+        "AUX".to_string(),
+        "NUL".to_string(),
+        "COM1".to_string(),
+        "COM2".to_string(),
+        "COM3".to_string(),
+        "COM4".to_string(),
+        "COM5".to_string(),
+        "COM6".to_string(),
+        "COM7".to_string(),
+        "COM8".to_string(),
+        "COM9".to_string(),
+        "LPT1".to_string(),
+        "LPT2".to_string(),
+        "LPT3".to_string(),
+        "LPT4".to_string(),
+        "LPT5".to_string(),
+        "LPT6".to_string(),
+        "LPT7".to_string(),
+        "LPT8".to_string(),
+        "LPT9".to_string(),
+    ];
+    let mut was_reserved_name: bool = false;
+    let mut reserved_name_was: String = String::new();
+    for i in reserved_names {
+        if upper == i {
+            was_reserved_name = true;
+            reserved_name_was = i.to_string();
+            break;
         }
     }
-
-    Ok(())
+    let is_valid: Result<(), String> = match name {
+        s if s.len() == 0 => Err("Filename cannot be empty".to_string()),
+        s if s.len() > 255 => Err("Filename too long".to_string()),
+        s if contain_forbidden_chars => Err(format!(
+            "Invalid character: {}",
+            contained_forbidden_char_was
+        )),
+        s if was_reserved_name => Err(format!("Reserved name: {}", reserved_name_was)),
+        _ => Ok(()),
+    };
+    is_valid
 }
 
 #[cfg(windows)]
