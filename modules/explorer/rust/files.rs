@@ -43,20 +43,18 @@ pub fn get_file_info(path: &str) -> Result<FileInfo, String> {
 }
 
 pub fn format_size(size: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    let mut size_f = size as f64;
-    let mut unit_index = 0;
-
-    while size_f >= 1024.0 && unit_index < UNITS.len() - 1 {
-        size_f /= 1024.0;
-        unit_index += 1;
-    }
-
-    if unit_index == 0 {
-        format!("{} {}", size, UNITS[unit_index])
-    } else {
-        format!("{:.1} {}", size_f, UNITS[unit_index])
-    }
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    const TB: u64 = GB * 1024;
+    let output_size: String = match size {
+        0..KB => format!("{} B", size as f64),
+        KB..MB => format!("{:.1} KB", size as f64 / KB as f64),
+        MB..GB => format!("{:.1} MB", size as f64 / MB as f64),
+        GB..TB => format!("{:.1} GB", size as f64 / GB as f64),
+        TB.. => format!("{:.1} TB", size as f64 / TB as f64),
+    };
+    output_size
 }
 
 pub fn get_file_type_name(ext: &str) -> &'static str {
