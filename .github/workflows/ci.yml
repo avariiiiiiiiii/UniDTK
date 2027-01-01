@@ -35,6 +35,21 @@ jobs:
           cargo build --release -p unidtk --bin udtk -j 2
           .\target\windows\release\udtk.exe doc --check
 
-      - name: Workspace release tests (-j 1 for LTO RAM budget)
+      - name: Set up forge v0.3.0 (Zero-LLVM engine; pinned tag + manifest git_sha check)
         shell: pwsh
-        run: cargo test --release --workspace -j 1
+        run: |
+          $tag = "v0.3.0"
+          $asset = "forge-$tag-x86_64-pc-windows-msvc.tar.gz"
+          curl.exe -q -fsSL --retry 3 -o $asset "https://github.com/0xtlt/forge/releases/download/$tag/$asset"
+          if ($LASTEXITCODE -ne 0) { throw "forge download failed" }
+          New-Item -ItemType Directory -Force "$HOME\.forge" | Out-Null
+          tar.exe -xzf $asset -C "$HOME\.forge"
+          if ($LASTEXITCODE -ne 0) { throw "forge extract failed" }
+          $m = Get-Content "$HOME\.forge\manifest.json" -Raw
+          if ($m -notmatch '"version":\s*"v0\.3\.0"') { throw "unexpected forge version" }
+          if ($m -notmatch '8c138bdd015732478a8384ad46eb0735d962d50d') { throw "forge git_sha mismatch" }
+          & "$HOME\.forge\bin\forge.exe" --version
+
+      - name: Workspace release tests (forge Zero-LLVM via the canonical udtk bridge)
+        shell: pwsh
+        run: .\target\windows\release\udtk.exe doctor -test -forge -j 2
