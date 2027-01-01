@@ -15,6 +15,9 @@ const BODY: &str = "Синтетический текст для выделен�
 static TYPES: &[&WidgetType] = &[&WIDGET];
 
 fn fixture(loading: bool, dark: bool) -> Host {
+    // The player door gates against the real machine cache root; keep these
+    // visual tests hermetic on machines that never ran the app (CI runners).
+    super::player::ensure_cache_root_exists();
     let widget = Telegram::default();
     {
         let mut m = widget.model.borrow_mut();

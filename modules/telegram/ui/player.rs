@@ -236,6 +236,18 @@ fn cache_root() -> Option<PathBuf> {
     None
 }
 
+/// Test-only: the media gates above resolve the REAL machine cache root
+/// (`%LOCALAPPDATA%\UniDTK\tdlib`). A machine that never ran the app (a fresh CI
+/// runner) lacks that directory, so `trusted_file`'s `canonicalize` fails with
+/// `Unavailable` and the gate tests fail for purely environmental reasons.
+/// Create it so those tests stay hermetic everywhere; production never calls this.
+#[cfg(test)]
+pub(crate) fn ensure_cache_root_exists() {
+    if let Some(root) = cache_root() {
+        let _ = std::fs::create_dir_all(&root);
+    }
+}
+
 pub(super) fn trusted_still(raw: &str, outgoing_source: bool) -> Result<String, PlaybackError> {
     let cache = cache_root().ok_or(PlaybackError::Unavailable)?;
     trusted_file(&cache, Path::new(raw), |p| Kind::Still.accepts(p), outgoing_source)?;
@@ -669,6 +681,9 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            // `trusted_media_path` gates against the real machine cache root; create
+            // it so these tests stay hermetic on machines that never ran the app.
+            ensure_cache_root_exists();
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let root = std::env::temp_dir()
