@@ -83,7 +83,11 @@ fn advance(rt: &mut Runtime<Host>) {
 
 fn rect(rt: &Runtime<Host>, key: &str) -> [f32; 4] {
     rt.presented(key)
-        .unwrap_or_else(|| panic!("missing Rune layout element {key}"))
+        .unwrap_or_else(|| {
+            let elements = rt.elements();
+            let keys: Vec<&str> = elements.iter().filter_map(|e| e.key.as_deref()).collect();
+            panic!("missing Rune layout element {key}; keyed elements present: {keys:?}")
+        })
         .0
 }
 

@@ -73,10 +73,19 @@ impl Host {
         };
         // Sample the shell's real morph near the requested visual progress. As in card::view,
         // only its clip changes; the widget is always laid out at its final size inside it.
+        // The motion is pinned to non-reduced: under the system's reduced-motion setting every
+        // duration is 1 ms (`Motion::duration`), the time-based search below cannot resolve the
+        // progress crossing, and the sampled pose would land anywhere in [progress, 1] — making
+        // fixture views depend on the OS animation setting (CI runners ship with animations off).
+        // Production morphs still honour reduced motion; only the fixture sampling is pinned.
+        let motion = crate::motion::Motion {
+            reduced: false,
+            ..self.motion
+        };
         let now = Instant::now();
         let morph = Morph::open(
             id,
-            &self.motion,
+            &motion,
             frame,
             tile,
             theme.radius_card,
