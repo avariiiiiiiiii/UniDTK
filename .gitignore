@@ -41,6 +41,9 @@ unidtk_*.png
 .obsidian/
 .commandcode/
 scratch/
+# ...except the rune-layout engine's stack-arena module: real source that the
+# bare `scratch/` rule above was swallowing (E0583 on every clean CI checkout)
+!core/rune/rune-layout/src/scratch/
 
 # AI DJ model: fetched at install time into AppData (model_fetch), never in git
 opt/models/discogs-maest-129e/model.onnx.data
